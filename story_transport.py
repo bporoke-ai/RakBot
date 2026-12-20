@@ -4,6 +4,7 @@ import time
 
 from story_gps import point
 from story_kiosk import START
+from story_routes import routes
 from story_shop import parking_marker
 
 ENTER_CAR = {"enter_first", "enter_style_car", "enter_second_car", "enter_return_car"}
@@ -106,7 +107,8 @@ class StoryTransport:
         if point(stand):
             pins = {p for p in pins if math.dist(p[:2], stand[:2]) > 3}
         recorded = point(stand) and math.dist(stand, START) <= 3
-        if recorded and math.dist(pos, PARKING) <= 25:
+        at_bay = not pins and math.dist(pos, PARKING) <= 0.45
+        if at_bay or (recorded and math.dist(pos, PARKING) <= 25):
             target = PARKING
         elif len(pins) == 1:
             target = pins.pop()
@@ -231,7 +233,11 @@ class StoryTransport:
                 marked = any(math.dist(location, p) <= 2.5 for p in pins)
                 spawned = (self.before_call is not None and key not in self.before_call
                            and math.dist(pos, location) <= 8)
-                if not marked or (self.before_call is not None and not spawned):
+                # A fresh call can briefly have no icon. Accept only a new
+                # vehicle at the filmed parking bay after a successful call.
+                recorded = (not pins and spawned and actions.parking_called
+                            and math.dist(location, routes()["drive_shop.vehicle"]["points"][0]) <= 1.5)
+                if not (marked or recorded) or (self.before_call is not None and not spawned):
                     continue
             else:
                 continue
@@ -249,7 +255,9 @@ class StoryTransport:
             live = api.getvehicle(key)
             here = point(api.getbotposition())
             target = position_of(live)
-            if not here or not target or live.get("model_id") != model or math.dist(here, target) > 3:
+            if (not here or not target or live.get("model_id") != model or live.get("vehicle_id") != key
+                    or math.dist(here, target) > 3 or math.dist(target, location) > 1.5
+                    or api.getbotinterior() != 0 or api.getbotsyncstate() != "onfoot" or not current()):
                 return False
             result = api.setbotvehicle(key, seat_id=0)
             if result is not False:

@@ -3,9 +3,11 @@ import math
 import unittest
 from unittest.mock import Mock
 
-from story_gps import DRIVE_TASKS
+from story_actions import StoryActions
+from story_gps import DRIVE_TASKS, LiveGPSDriver
+from story_log import format_story_log
 from story_guard import MILESTONES
-from story_routes import RecordedRoute, routes
+from story_routes import INDOOR_LEGS, RecordedRoute, routes
 
 CAR = (17, 1)
 
@@ -13,6 +15,7 @@ CAR = (17, 1)
 class Client:
     def __init__(self, key):
         self.pos = routes()[key]["points"][0]
+        self.interior = int(key in INDOOR_LEGS)
         self.sync = "vehicle" if key.endswith(".vehicle") else "onfoot"
         self.target = None
         self.moves = []
@@ -20,6 +23,9 @@ class Client:
 
     def getbotsyncstate(self):
         return self.sync
+
+    def getbotinterior(self):
+        return self.interior
 
     def getbotposition(self):
         return self.pos
@@ -53,7 +59,7 @@ class TestRecordedRoute(unittest.TestCase):
             points = leg["points"]
             self.assertEqual(len(samples), len(points), key)
             self.assertGreaterEqual(len(points), 2)
-            self.assertEqual(samples, sorted(samples), key)
+            self.assertEqual(samples, sorted(set(samples)), key)
             self.assertTrue(all(0 < xyz[2] < 1100 for xyz in points))
             for a, b in zip(points, points[1:]):
                 driving = key.endswith(".vehicle")
@@ -82,7 +88,7 @@ class TestRecordedRoute(unittest.TestCase):
                     api.arrive()
                 self.assertEqual(runner.finish, leg["finish"])
                 self.assertEqual(busy, runner.finish != "handoff")
-                self.assertLessEqual(math.dist(api.pos, leg["points"][-1]), 1.1 if mode == "vehicle" else .45)
+                self.assertLessEqual(math.dist(api.pos, leg["points"][-1]), .18)
 
     def test_pause_resume_and_stage_change(self):
         api = Client("drive_shop.vehicle")
@@ -176,3 +182,172 @@ class TestRecordedRoute(unittest.TestCase):
         self.assertTrue(runner.tick(api, "return_first", True, CAR))
         self.assertEqual(api.stops, [1])
         self.assertEqual(len(api.moves), 1)
+
+    def test_exit_hud_lags_behind_the_walk_to_the_car(self):
+        for stage, walk, boarding in (("exit_shop", "drive_style.walk", "enter_style_car"),
+                                      ("exit_shop", "drive_style.walk", "drive_style"),
+                                      ("exit_second_shop", "enter_second_car.walk", "enter_second_car"),
+                                      ("exit_mine", "enter_return_car.walk", "enter_return_car")):
+            for interior_first in (True, False):
+                with self.subTest(stage=stage, boarding=boarding, interior_first=interior_first):
+                    api = Client(stage + ".walk")
+                    runner = RecordedRoute()
+                    runner.tick(api, stage, True, CAR)
+                    self.assertIsNotNone(api.target)
+                    outside = routes()[walk]["points"][0]
+                    for event in (interior_first, not interior_first):
+                        if event:
+                            api.interior = 0
+                            runner.on_transfer(api, interior=0)
+                        else:
+                            api.pos = outside
+                            runner.on_transfer(api, position=outside)
+                        self.assertTrue(runner.tick(api, stage, True, CAR))
+                        if api.interior or api.pos != outside:
+                            self.assertIsNone(api.target, "must wait for both position and world")
+                    self.assertEqual(runner.key, walk)
+                    self.assertIsNotNone(api.target)
+                    for _ in routes()[walk]["points"]:
+                        api.arrive()
+                        self.assertTrue(runner.tick(api, stage, True, CAR))
+                        if runner.finish:
+                            break
+                    self.assertIsNone(api.target)
+                    self.assertIn("машины", runner.status)
+                    self.assertTrue(runner.tick(api, stage, True, CAR))
+                    self.assertFalse(runner.tick(api, boarding, True, CAR))
+                    self.assertIsNone(api.target, "must not walk back when caption catches up")
+
+    def test_fuel_call_walks_to_pump_before_the_canister_task(self):
+        api = Client("leave_fuel.vehicle")
+        runner = RecordedRoute()
+        for _ in routes()["leave_fuel.vehicle"]["points"]:
+            runner.tick(api, "leave_fuel", True, CAR)
+            if runner.finish:
+                break
+            api.arrive()
+        self.assertEqual(runner.finish, "exit")
+        api.sync = "onfoot"
+        for _ in range(len(routes()["canister.walk"]["points"]) + 1):
+            self.assertTrue(runner.tick(api, "leave_fuel", True, CAR))
+            if runner.finish:
+                break
+            api.arrive()
+        self.assertEqual(runner.key, "canister.walk")
+        self.assertTrue(runner.awaiting_task)
+        self.assertIn("канистру", runner.status)
+        self.assertTrue(runner.tick(api, "canister", True, CAR))
+        self.assertIsNone(runner.awaiting_task)
+        self.assertEqual(runner.finish, "interact")
+        self.assertIsNone(api.target)
+
+    def test_early_hud_change_on_ramp_does_not_reverse_or_cut_the_turn(self):
+        first = routes()["drive_arzamas.vehicle"]
+        second = routes()["drive_mine.vehicle"]
+        self.assertEqual(first["points"][-1], second["points"][0])
+        self.assertEqual(first["pcap_seconds"][-1], second["pcap_seconds"][0])
+        api = Client("drive_arzamas.vehicle")
+        runner = RecordedRoute()
+        until = next(i for i, t in enumerate(first["pcap_seconds"]) if t > 556)
+        for _ in first["points"]:
+            runner.tick(api, "drive_arzamas", True, CAR)
+            if runner.index >= until:
+                break
+            api.arrive()
+        original = api.target
+        runner.tick(api, "drive_mine", True, CAR)
+        self.assertEqual(api.target, original)
+        self.assertFalse(api.stops)
+        for _ in first["points"]:
+            if api.target:
+                api.arrive()
+            runner.tick(api, "drive_mine", True, CAR)
+            if runner.key == "drive_mine.vehicle":
+                break
+        self.assertEqual(api.pos, tuple(second["points"][0]))
+        self.assertEqual(api.target, tuple(second["points"][1]))
+        self.assertFalse(api.stops)
+
+    def test_join_facing_forward_and_keep_recorded_path_despite_far_gps(self):
+        api = Client("leave_fuel.vehicle")
+        a, b = routes()["leave_fuel.vehicle"]["points"][:2]
+        api.pos = tuple(.7*x + .3*y for x,y in zip(a, b))
+        gps = LiveGPSDriver()
+        gps.enter(api, "leave_fuel")
+        gps.goal = (2300, -1900, 21)
+        runner = RecordedRoute()
+        self.assertTrue(runner.tick(api, "leave_fuel", True, CAR, gps=gps))
+        self.assertEqual(api.target, tuple(b))
+        self.assertFalse(gps.owned)
+
+    def test_fallback_gps_completes_one_step_before_joining_recorded_road(self):
+        stage = "leave_fuel"
+        api = Client("leave_fuel.vehicle")
+        x, y, z = api.pos
+        api.pos = (x+21, y, z)
+        gps = LiveGPSDriver()
+        runner = RecordedRoute()
+        self.assertFalse(runner.tick(api, stage, True, CAR, gps=gps))
+        live = dict(stage=stage, race=((x, y, z), (x-2, y, z)))
+        gps.tick(api, stage, api.pos, True, live)
+        self.assertTrue(gps.owned)
+        api.pos = (x+4, y, z)
+        self.assertFalse(runner.tick(api, stage, True, CAR, gps=gps))
+        self.assertEqual(len(api.moves), 1)
+        api.arrive()
+        self.assertTrue(runner.tick(api, stage, True, CAR, gps=gps))
+        self.assertFalse(gps.owned)
+        self.assertEqual(api.target, tuple(routes()["leave_fuel.vehicle"]["points"][1]))
+        self.assertFalse(api.stops)
+
+    def test_recover_once_without_skipping_a_point(self):
+        api = Client("parking.walk")
+        runner = RecordedRoute()
+        runner.tick(api, "parking", True, CAR)
+        api.target = None
+        runner.tick(api, "parking", True, CAR)
+        self.assertEqual(api.moves, [api.moves[0], api.moves[0]])
+        api.target = None
+        runner.tick(api, "parking", True, CAR)
+        self.assertTrue(runner.failed)
+        self.assertEqual(len(api.moves), 2)
+
+    def test_correct_world_and_height_are_required(self):
+        api = Client("uniform.walk")
+        runner = RecordedRoute()
+        api.interior = 0
+        self.assertTrue(runner.tick(api, "uniform", True, CAR))
+        self.assertFalse(api.moves)
+        api.interior = 1
+        api.pos = (*api.pos[:2], api.pos[2]+8)
+        self.assertFalse(runner.tick(api, "uniform", True, CAR))
+        self.assertFalse(api.moves)
+
+    def test_dig_site_waits_for_mining_or_delivery_instead_of_another_label(self):
+        api = Client("dig.walk")
+        api.pos = routes()["dig.walk"]["points"][-1]
+        runner = RecordedRoute()
+        self.assertFalse(runner.tick(api, "uniform", True, CAR, hired=True))
+        actions = StoryActions()
+        actions.enter("uniform")
+        actions.sent.add("dialog")
+        label = dict(text="Место добычи руды", position=(541, 525, 999))
+        actions.tick_mine(api, "uniform", [label], api.pos, True, at_dig_site=True)
+        self.assertFalse(api.moves)
+        self.assertIn("на месте добычи", actions.status)
+
+    def test_log_distance_includes_turns_and_retains_next_point_on_pause(self):
+        api = Client("enter_mine.walk")
+        runner = RecordedRoute()
+        runner.tick(api, "enter_mine", True, CAR)
+        runner.tick(api, "enter_mine", False, CAR)
+        status = runner.snapshot(api.pos)
+        expected = sum(math.dist(a, b) for a, b in zip(routes()[runner.key]["points"],
+                                                         routes()[runner.key]["points"][1:]))
+        self.assertEqual(status["remaining"], round(expected, 1))
+        self.assertGreater(status["remaining"], math.dist(api.pos, status["goal"]))
+        details = {"character": {"position": api.pos}, "story_route": status}
+        log = format_story_log(1, {"online": True}, details, True)
+        self.assertIn("Конец участка · 2378.58", log)
+        self.assertIn("Цель движения · 2380.60", log)
+        self.assertIn(f"осталось {expected:.1f} м", log)

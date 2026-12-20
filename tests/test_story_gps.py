@@ -11,7 +11,8 @@ class API:
         self.target=args
         self.calls.append(("move",args,kwargs))
         return 1
-    def StopMoveToCoord(self):
+    def StopMoveToCoord(self, movement_id):
+        assert movement_id == 1
         self.target=None
         self.calls.append(("stop",))
 

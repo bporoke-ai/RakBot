@@ -106,6 +106,13 @@ class KioskTests(unittest.TestCase):
         self.api.pickup_interact.assert_called_once_with(18)
         self.api.SendPickup.assert_not_called()
 
+    def test_existing_character_midway_to_kiosk_joins_next_segment_without_icons(self):
+        self.run_state = KioskRun()
+        self.api.getbotposition.return_value = tuple((a+b)/2 for a, b in zip(PATH[1], PATH[2]))
+        self.tick()
+        self.assertEqual(self.api.MoveToCoord.call_args.args, PATH[2])
+        self.assertTrue(self.run_state.recorded)
+
     def test_stale_npc_and_distant_targets(self):
         self.assertEqual(kiosk_target(START, {}, [], {}, START, START), (None, None, None))
         self.assertEqual(kiosk_target((0, 0, 0), {}, [], {}, PATH[-1]), (None, None, None))

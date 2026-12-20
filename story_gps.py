@@ -70,16 +70,19 @@ class LiveGPSDriver:
         self.expected = None
         self.reached = False
         self.radius = ARRIVAL
-        self.owned = False
+        self.move_id = None
         self.failed = None
         self.goal = None
         self.status = "GPS: ожидание метки"
 
+    @property
+    def owned(self):
+        return self.move_id is not None
+
     def stop(self, api):
-        if self.owned:
-            if api.getbottargetposition() is not None:
-                api.StopMoveToCoord()
-            self.owned = False
+        movement, self.move_id = self.move_id, None
+        if movement is not None and api.getbottargetposition() is not None:
+            api.StopMoveToCoord(movement_id=movement)
 
     def enter(self, api, stage):
         if stage != self.stage:
@@ -159,8 +162,8 @@ class LiveGPSDriver:
             return None
         result = api.MoveToCoord(*target, mode="vehicle", stop_on_dialog=True,
                                  completion_distance=0.8, randomization=0)
-        if result is False:
+        if type(result) is not int:
             return self._fail(api,"GPS: движок отклонил движение")
-        self.owned = True
+        self.move_id = result
         self.status = "GPS: движение к серверной дорожной метке " + str(target)
         return self.status

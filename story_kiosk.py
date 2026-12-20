@@ -5,6 +5,7 @@ import re
 import time
 
 from game_interaction import CONTEXT_INTERACTION
+from slava_routes import segment_distance
 from story_gps import point
 from tutorial import KIOSK_TASK, kiosk_marker, normalize, slava_positions
 
@@ -526,10 +527,17 @@ class KioskRun:
             self.stop(api)
             self.standing_at = None
             return "Киоск · жду управления персонажем на улице"
-        if math.dist(pos, START) <= 3:
-            self.recorded = True
-        elif math.dist(pos, PATH[-1]) <= COUNTER_ARRIVAL:
+        if math.dist(pos, PATH[-1]) <= COUNTER_ARRIVAL:
             self.recorded, self.path_index = True, len(PATH)
+        elif self.path_index == 0 and self.destination is None:
+            # The server can restore the kiosk task halfway from Slava to
+            # the counter. Select the segment only once, before moving.
+            gap, index = min((segment_distance(pos, a, b), i)
+                             for i, (a, b) in enumerate(zip((START, *PATH), PATH)))
+            if gap <= 1.25:
+                self.recorded, self.path_index = True, index
+            elif math.dist(pos, START) <= 3:
+                self.recorded = True
         target, pickup, source = kiosk_target(pos, icons, labels, api.getallpickups(),
                                               checkpoint, self.previous, self.recorded)
         if now < self.next_try:

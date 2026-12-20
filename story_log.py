@@ -22,7 +22,17 @@ def location_lines(details, stage):
         lines.extend("• " + clean(event, 140) for event in shop.get("events", [])[-5:])
     if pos:
         lines.append(f"Позиция · {coordinates(pos)} · интерьер {character.get('interior', '?')}")
-    if target:
+    route = details.get("story_route") or {}
+    goal = point(route.get("goal"))
+    if goal:
+        left = route.get("remaining")
+        label = f"По маршруту · точка {route.get('index')}/{route.get('total')}"
+        if type(left) in (int, float) and math.isfinite(left):
+            label += f" · осталось {left:.1f} м"
+        lines.append(label)
+        lines.append("Конец участка · " + coordinates(goal))
+        target = target or point(route.get("target"))
+    if target and target != goal:
         lines.append("Цель движения · " + coordinates(target, pos))
     return lines
 

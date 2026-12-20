@@ -378,6 +378,7 @@ class StoryActions:
         self.mine = MineController()
         self.fuel_requested = False
         self.answered_dialog = None
+        self.parking_called = False
         self.order_file = None
         self.trace_food_request = None
         self.kiosk_delivered = None
@@ -485,6 +486,8 @@ class StoryActions:
             result = api.SendDialogResponse(**choice)
             if result is not False:
                 self.answered_dialog = dict(dialog)
+                if stage == "parking" and key == "dialog":
+                    self.parking_called = True
             return result
         return self._once(key, respond, label, dialog_hint=(key == "food_hint"))
 
@@ -940,7 +943,7 @@ class StoryActions:
             self.status=note or self.route.failed
         return note
 
-    def tick_mine(self, api, stage, labels, position, ready, checkpoint=None):
+    def tick_mine(self, api, stage, labels, position, ready, checkpoint=None, *, at_dig_site=False):
         """Continue the mining portion only after the actual hiring dialog.
         A server task transition, never a timer, authorizes delivery.
         """
@@ -959,6 +962,9 @@ class StoryActions:
                 self.status = "Раскопка руды · кнопка не передана движку"
             return note
         if not ready or api.getbottargetposition() is not None or not valid_point(position):
+            return None
+        if at_dig_site:
+            self.status = "Шахта · на месте добычи, жду прогресс или задание сдать руду"
             return None
         matches = [l["position"] for l in labels if isinstance(l,dict)
                  and clean(l.get("text"))=="место добычи руды" and valid_point(l.get("position"))

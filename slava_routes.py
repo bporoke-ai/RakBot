@@ -67,14 +67,16 @@ ALTERNATE_SPAWN = SpawnRoute(3, "1000164969.mp4", (-2432.52, 191.57, 26.13), (
 ))
 
 
-def segment_distance(p, start, end):
+def segment_projection(p, start, end):
     delta = [b - a for a, b in zip(start, end)]
     projection = sum((x - a) * d for x, a, d in zip(p, start, delta))
     length_squared = sum(d * d for d in delta)
-    if not length_squared:
-        return math.dist(p, start)
-    fraction = max(0.0, min(1.0, projection / length_squared))
-    return math.dist(p, [a + fraction * d for a, d in zip(start, delta)])
+    fraction = max(0.0, min(1.0, projection / length_squared)) if length_squared else 0.0
+    return tuple(a + fraction * d for a, d in zip(start, delta))
+
+
+def segment_distance(p, start, end):
+    return math.dist(p, segment_projection(p, start, end))
 
 
 def locate(position):

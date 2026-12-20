@@ -630,3 +630,42 @@ class ShopTests(unittest.TestCase):
             self.assertIsNone(self.visit.prepare(self.api, "drive_shop", pos, goal=goal, route=path))
         path.tick(self.api, "drive_shop", True, None, door_target=self.door)
         self.assertEqual(self.api.MoveToCoord.call_args.args, self.door)
+
+    def test_only_new_vehicle_in_filmed_bay_without_marker_after_accepted_call(self):
+        dialog = dict(dialog_id=8, dialog_style=2, dialog_title="Вызов транспорта",
+                      dialog_info="1. Ласточка дяди Славы\tБесплатно\tВызвать",
+                      dialog_button1="Выбрать", dialog_button2="")
+        bay = routes()["drive_shop.vehicle"]["points"][0]
+        def car(key):
+            return dict(vehicle_id=key, model_id=1, **dict(zip("xyz", bay)))
+
+        for case in ("ok", "existing", "two", "other", "rejected", "conflict", "changed"):
+            with self.subTest(case=case):
+                self.api.reset_mock()
+                actions = StoryActions()
+                transport = StoryTransport()
+                self.api.getbotsyncstate.return_value = "onfoot"
+                self.api.getbotposition.return_value = routes()["enter_first.walk"]["points"][-1]
+                self.api.getallvehicles.return_value = {8: car(8)} if case == "existing" else {}
+                transport.remember(self.api)
+                self.api.GetDialog.return_value = dialog
+                self.api.SendDialogResponse.return_value = case != "rejected"
+                actions.tick_dialog(self.api, "parking", dialog)
+                self.assertEqual(actions.parking_called, case != "rejected")
+                actions.enter("enter_first")
+                vehicle = car(8)
+                if case == "other":
+                    vehicle["x"] -= 2.4
+                fleet = {8: vehicle}
+                if case == "two":
+                    fleet[9] = car(9)
+                self.api.getallvehicles.return_value = fleet
+                self.api.getvehicle.return_value = vehicle if case != "changed" else car(13)
+                marker = (bay[0]+4, *bay[1:]) if case == "conflict" else None
+                transport.enter(actions, self.api, "enter_first", marker, {})
+                if case == "ok":
+                    self.api.setbotvehicle.assert_called_once_with(8, seat_id=0)
+                    self.assertEqual(transport.car, (8, 1))
+                else:
+                    self.api.setbotvehicle.assert_not_called()
+                    self.assertIsNone(transport.car)
