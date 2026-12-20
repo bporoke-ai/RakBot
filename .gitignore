@@ -1,0 +1,15 @@
+.bbot/
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.pcap
+*.pcapng
+*.mp4
+*.zip
+account*.json
+pending.json
+control_request.json
+spawn_request.json
+*.log

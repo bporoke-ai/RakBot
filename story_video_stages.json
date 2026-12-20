@@ -1,0 +1,198 @@
+[
+  {
+    "id": "approach",
+    "task": "Подойти к дяде Славе",
+    "part": 1,
+    "seconds": 15,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "kiosk",
+    "task": "Перекусить в уличном киоске",
+    "part": 1,
+    "seconds": 25,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "return_first",
+    "task": "Вернуться к дяде Славе",
+    "part": 1,
+    "seconds": 33,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "parking",
+    "task": "Подойти к парковке автомобилей",
+    "part": 1,
+    "seconds": 40,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "enter_first",
+    "task": "Сесть в 'ласточку' дяди Славы",
+    "part": 1,
+    "seconds": 52,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "drive_shop",
+    "task": "Отправиться в магазин '24/7'",
+    "part": 1,
+    "seconds": 92,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "medkit_buy",
+    "task": "Купить аптечку",
+    "part": 1,
+    "seconds": 118,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "medkit_use",
+    "task": "Откройте инвентарь и примените аптечку",
+    "part": 1,
+    "seconds": 128,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "exit_shop",
+    "task": "Выйти из магазина",
+    "part": 1,
+    "seconds": 138,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "drive_style",
+    "task": "Отправиться в Стайлинг-центр",
+    "part": 1,
+    "seconds": 184,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "drive_fuel",
+    "task": "Ехать на заправку",
+    "part": 1,
+    "seconds": 276,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "refuel",
+    "task": "Заправить автомобиль",
+    "part": 1,
+    "seconds": 290,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "leave_fuel",
+    "task": "Отъехать от заправки",
+    "part": 1,
+    "seconds": 297,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "canister",
+    "task": "Купить канистру с бензином",
+    "part": 1,
+    "seconds": 310,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "enter_shop",
+    "task": "Войти в магазин '24/7'",
+    "part": 1,
+    "seconds": 322,
+    "clip": "1000164969.mp4"
+  },
+  {
+    "id": "repair_buy",
+    "task": "Купить ремонтный набор",
+    "part": 2,
+    "seconds": 4,
+    "clip": "1000164970.mp4"
+  },
+  {
+    "id": "exit_second_shop",
+    "task": "Выйти из магазина '24/7'",
+    "part": 2,
+    "seconds": 15,
+    "clip": "1000164970.mp4"
+  },
+  {
+    "id": "enter_second_car",
+    "task": "Сесть в автомобиль",
+    "part": 2,
+    "seconds": 22,
+    "clip": "1000164970.mp4"
+  },
+  {
+    "id": "drive_arzamas",
+    "task": "Отправиться в Арзамас",
+    "part": 2,
+    "seconds": 52,
+    "clip": "1000164970.mp4"
+  },
+  {
+    "id": "drive_mine",
+    "task": "Отправиться к шахте",
+    "part": 2,
+    "seconds": 86,
+    "clip": "1000164970.mp4"
+  },
+  {
+    "id": "enter_mine",
+    "task": "Войти в шахту",
+    "part": 2,
+    "seconds": 238,
+    "clip": "1000164970.mp4"
+  },
+  {
+    "id": "uniform",
+    "task": "Переодеться в рабочую форму",
+    "part": 2,
+    "seconds": 269,
+    "clip": "1000164970.mp4"
+  },
+  {
+    "id": "deliver_ore",
+    "task": "Сдайте руду на ленту",
+    "part": 2,
+    "seconds": 309,
+    "clip": "1000164970.mp4"
+  },
+  {
+    "id": "quit_mine",
+    "task": "Уволиться с работы и сдать форму",
+    "part": 3,
+    "seconds": 12,
+    "clip": "1000164971.mp4"
+  },
+  {
+    "id": "exit_mine",
+    "task": "Выйти из шахты",
+    "part": 3,
+    "seconds": 21,
+    "clip": "1000164971.mp4"
+  },
+  {
+    "id": "enter_return_car",
+    "task": "Сесть в автомобиль",
+    "part": 3,
+    "seconds": 45,
+    "clip": "1000164971.mp4"
+  },
+  {
+    "id": "return_final",
+    "task": "Вернуться к дяде Славе",
+    "part": 3,
+    "seconds": 78,
+    "clip": "1000164971.mp4"
+  },
+  {
+    "id": "gift",
+    "task": "Нажми [Получить], чтобы открыть свой подарок",
+    "part": 3,
+    "seconds": 273,
+    "clip": "1000164971.mp4"
+  }
+]
