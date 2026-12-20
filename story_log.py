@@ -14,7 +14,8 @@ def location_lines(details, stage):
         lines.append("Пауза · сервер заблокировал управление")
     if details.get("story_engine") and stage in ("enter_first", "start_engine", "drive_shop", "medkit_buy"):
         lines.append(clean(details["story_engine"]))
-    if shop and stage in ("drive_shop", "medkit_buy", "enter_shop", "repair_buy"):
+    if shop and stage in ("drive_shop", "medkit_buy", "medkit_use", "exit_shop",
+                          "enter_shop", "repair_buy", "exit_second_shop"):
         if not shop.get("inside"):
             door = point(shop.get("target"))
             if door:

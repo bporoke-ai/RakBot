@@ -1,8 +1,12 @@
 """Stage-scoped snapshots for menus which have no dedicated PyRakBR callback."""
+import math
+import re
 import time
 from dataclasses import dataclass, field
 
+from story_gps import point
 from story_guard import task_key
+from story_routes import routes
 from story_styling import LINES, TutorialGarage, line_duration
 from story_kiosk import FOOD_GUIDE_ID, GUIDE_ID, KIOSK_GUIDE_INTERFACE, close_tutorial_guide
 
@@ -33,10 +37,13 @@ class StoryPrompt:
     def send(self, api):
         if self.kind == "line":
             return api.session.send_json(114, {"c": 1}, packet_name="interface_npc_dialog_response")
-        if self.kind.startswith("notice_") and self.values[0] == -1 and self.due:
+        if self.kind == "shop_progress" or (self.kind.startswith("notice_") and self.values[0] == -1 and self.due):
             return api.session.send_json(13, {"b": self.values[1], "s": -1, "t": 1},
                                          packet_name="interface_notification_response")
         if self.kind == "guide":
+            if self.due and self.values[0] in ("22", "24"):
+                name = "interface_medkit_hint_close" if self.values[0] == "22" else "interface_tutorial_hint_close"
+                return api.session.send_json(KIOSK_GUIDE_INTERFACE, {"c": 1}, packet_name=name)
             return close_tutorial_guide(api)
         if self.kind == "call":
             return api.send_call_notification_response(notification_type=self.values[0], button=1)
@@ -47,7 +54,6 @@ class StoryPrompt:
 class StoryMenus:
     def __init__(self):
         self.stage = None
-        self.inventory_open = False
         self.reset()
 
     def reset(self):
@@ -61,13 +67,21 @@ class StoryMenus:
         self.cases = []
         self.prizes = []
         self.inventory = None
+        self.inventory_open = False
+        self.personal_inventory = False
         self.medkit_notice = False
+        self.shop_call_wait = False
 
     def enter(self, stage):
         if self.stage != stage:
             # The car guide is sent just BEFORE the task changes from parking
             # to boarding. The medkit guide arrives while still on medkit_buy.
             guide = self.prompts.get("guide")
+            progress = self.prompts.get("shop_progress") if stage == "medkit_buy" else None
+            keep_inventory = (self.stage, stage) in {("medkit_buy", "medkit_use"), ("medkit_use", "exit_shop")}
+            keep_call = self.stage == "exit_shop" and stage == "enter_style_car"
+            previous = self.inventory, self.inventory_open, self.personal_inventory
+            old_call = self.slava_answered, self.line_counts, self.prompts
             healed = self.stage == "medkit_use" and stage == "exit_shop" and self.medkit_notice
             # The fuel GUI and the quest caption can arrive in either order.
             fuel = self.menu if self.stage == "drive_fuel" and stage == "refuel" else None
@@ -75,10 +89,42 @@ class StoryMenus:
             self.reset()
             self.stage = stage
             self.medkit_notice = healed
+            if keep_inventory:
+                self.inventory, self.inventory_open, self.personal_inventory = previous
+            if keep_call:
+                self.slava_answered, self.line_counts, prompts = old_call
+                self.prompts.update({k: v for k, v in prompts.items() if k in ("line", "call")})
+            if progress and not progress.sent:
+                self.prompts["shop_progress"] = progress
             if fuel is not None:
                 self.menu, self.source = dict(fuel), source
-            if stage and guide is not None and not guide.sent:
-                self.prompts["guide"] = guide
+            if stage and guide is not None:
+                related = (guide.values[0], stage) in (("22", "medkit_use"), ("24", "exit_second_shop"))
+                if related or (not guide.due and not guide.sent):
+                    self.prompts["guide"] = guide
+
+    @property
+    def shop_guide_pending(self):
+        guide = self.prompts.get("guide")
+        # Hint 24 keeps the second exit locked until its own close event.
+        return bool(guide and guide.due and (not guide.sent or guide.values[0] == "24"))
+
+    def shop_destination(self, xyz):
+        if (self.shop_call_wait and point(xyz)
+                and math.dist(xyz, routes()["drive_shop.vehicle"]["points"][-1]) <= 35):
+            self.shop_call_wait = False
+
+    def shop_instruction(self, text):
+        if not self.shop_call_wait:
+            return
+        line = task_key(text)
+        if not line.startswith("дядя слава:"):
+            return
+        if ("аккуратней там за рулем" in line and "чтоб ни царапины" in line
+                or ("магазин" in line
+                    and re.search(r"\b(езжай|езжайте|поезжай|поезжайте|отправляйся|отправляйтесь|продолжай|продолжайте|ехать|отправиться)\b", line)
+                    and not re.search(r"\b(не|нельзя|остановись|остановитесь|погоди|подожди)\b", line))):
+            self.shop_call_wait = False
 
     @property
     def slava_call(self):
@@ -93,9 +139,11 @@ class StoryMenus:
             self.prompts[key] = prompt
 
     def next_prompt(self, interior=None):
-        for name in ("guide", "call", "line", "notice_2", "notice_1", "notice_0"):
+        for name in ("guide", "call", "line", "shop_progress", "notice_2", "notice_1", "notice_0"):
             prompt = self.prompts.get(name)
             if prompt and not prompt.sent and time.monotonic() >= prompt.due:
+                if name == "call" and self.stage in ("exit_shop", "enter_style_car") and interior != 0:
+                    continue
                 if name == "call" and self.garage.arrived:
                     if not self.garage.closed or self.garage.failed or interior != 0:
                         continue
@@ -111,6 +159,17 @@ class StoryMenus:
                 and not data.get("c") and data.get("t") == 3 and not data.get("k")
                 and text == MEDKIT_NOTICE):
             self.medkit_notice = True
+        if closed:
+            progress = self.prompts.get("shop_progress")
+            if progress and (button is None or button == progress.values[1]):
+                self.prompts.pop("shop_progress")
+        elif (self.stage == "drive_shop" and text == "прогресс сохранен" and data.get("o") == 1
+              and data.get("t") == 3 and not data.get("k") and source == -1
+              and type(button) is int and 0 <= button < 2**31):
+            self._show("shop_progress", "24/7 · подтверждение сохранения прогресса", source, button)
+            if not self.prompts["shop_progress"].due:
+                self.prompts["shop_progress"].due = time.monotonic() + 1.9
+            return
         if closed and button is None:
             for key in list(self.prompts):
                 if key.startswith("notice_"):
@@ -153,9 +212,19 @@ class StoryMenus:
                 if self.stage == "kiosk" and str(key) == str(FOOD_GUIDE_ID):
                     self.prompts.pop("guide", None)
                     return
+                if ((self.stage in ("medkit_buy", "medkit_use") and str(key) != "22") or
+                        (self.stage in ("repair_buy", "exit_second_shop") and str(key) != "24")):
+                    self.prompts.pop("guide", None)
+                    return
                 if ((type(key) is int and 0 <= key < 2**31 or isinstance(key, str) and GUIDE_ID.fullmatch(key))
                         and type(page) is int and page >= 0):
                     self._show("guide", f"Закрытие подсказки {key}", str(key), page)
+                    guide = self.prompts["guide"]
+                    if not guide.due:
+                        if str(key) == "22" and self.stage in ("medkit_buy", "medkit_use"):
+                            guide.due = time.monotonic() + 2.9
+                        elif str(key) == "24" and self.stage in ("repair_buy", "exit_second_shop"):
+                            guide.due = time.monotonic() + 3
                 else:
                     self.prompts.pop("guide", None)
         elif interface == getattr(ids, "CALL_NOTIFICATION", None):
@@ -166,11 +235,13 @@ class StoryMenus:
             text = task_key(data.get("s")).replace("звонок от ", "звонок ")
             if (opening and self.stage != "kiosk" and caller and task_key(data.get("b")) == "ответить"
                     and (any(s in text for s in caller[1]) or
-                         (not text and header == "дядя слава"
-                          and self.stage in LINES))
+                         (header == "дядя слава" and self.stage in ("drive_shop", "exit_shop", "enter_style_car")) or
+                         (not text and header == "дядя слава" and self.stage in LINES))
                     and type(data.get("t")) is int and 0 <= data["t"] <= 255):
                 if self.garage.arrived and (not self.garage.closed or self.garage.failed
                                             or header != "дядя слава" or self.slava_answered):
+                    return
+                if self.stage in ("drive_shop", "exit_shop", "enter_style_car") and self.slava_answered:
                     return
                 self._show("call", "Ответ на звонок " + caller[0], data["t"], header)
                 if self.garage.closed and not self.prompts["call"].due:
@@ -182,9 +253,15 @@ class StoryMenus:
                 self.prompts.pop("line", None)
             elif opening:
                 stage = "after_paint" if self.garage.closed else self.stage
+                if stage == "enter_style_car":
+                    stage = "exit_shop"
                 index = self.line_counts.get(stage, 0)
+                if stage == "drive_shop":
+                    self.shop_instruction(data.get("t"))
                 duration = line_duration(stage, index, data)
                 if duration and (stage == "drive_style" or self.slava_answered):
+                    if stage == "drive_shop":
+                        self.shop_call_wait = False
                     self._show("line", "Завершение реплики Славы", stage, index)
                     if not self.prompts["line"].due:
                         self.prompts["line"].due = time.monotonic() + duration
@@ -192,6 +269,15 @@ class StoryMenus:
                     self.prompts.pop("line", None)
         elif interface == getattr(ids, "NOTIFICATION", None):
             self._notice(data, closed)
+
+    def start_prompt(self, prompt):
+        # A game reply can arrive synchronously while the sender is running.
+        # Arm the call before sending, so that a new destination clears it.
+        prompt.sent = True
+        if (prompt.kind == "call" and prompt.values[1] == "дядя слава"
+                and self.stage in ("drive_shop", "exit_shop", "enter_style_car")):
+            self.slava_answered = True
+            self.shop_call_wait = self.stage == "drive_shop"
 
     def sent_prompt(self, prompt):
         if self.prompts.get(prompt.kind) is not prompt:
@@ -206,22 +292,25 @@ class StoryMenus:
         # A partial change is not a fresh list. Never use a pre-move slot or
         # open /inv over a trade window. Only a new personal snapshot unlocks use.
         action = data.get("t")
-        if data.get("c") == 1 or data.get("open") is False or action in (16, 34):
-            self.inventory_open = False
+        if data.get("c") == 1 or data.get("o") == 0 or data.get("open") is False or action in (16, 34):
+            self.inventory_open = self.personal_inventory = False
             self.inventory = None
         elif action == 17 or type(data.get("i", 0)) is not int or data.get("i", 0) != 0:
             self.inventory_open = True
+            self.personal_inventory = False
             self.inventory = None
         elif data.get("o") == 1:
-            self.inventory_open = True
+            self.inventory_open = self.personal_inventory = True
             rows = data.get("it")
             self.inventory = (list(rows) if isinstance(rows, list)
-                              and self.stage in ("medkit_use", "canister_use", "repair_use") else None)
+                              and self.stage in ("medkit_buy", "medkit_use", "canister_use", "repair_use") else None)
         elif "it" in data or (action is not None and action not in (20, 33)):
             self.inventory = None
 
     def receive(self, interface, data, ids):
         closed = data.get("c") == 1 and data.get("o") != 1
+        if interface in (KIOSK_GUIDE_INTERFACE, getattr(ids, "CALL_NOTIFICATION", None)) and data.get("o") == 0:
+            closed = True
         if self.stage == "drive_style" and interface == 28:
             if self.garage.arrived and not self.garage.closed:
                 self.slava_answered = False

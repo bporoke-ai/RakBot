@@ -66,6 +66,7 @@ class RecordedRoute:
         self.retries = 0
         self.goal = None
         self.awaiting_task = None
+        self.parking = None
 
     def _stop_owned(self, api, movement):
         if movement is not None:
@@ -131,7 +132,7 @@ class RecordedRoute:
         return {"leg": self.key, "index": current + 1, "total": total,
                 "target": target, "goal": self.goal, "remaining": left}
 
-    def tick(self, api, stage, ready, car, *, hired=False, door_target=None, gps=None):
+    def tick(self, api, stage, ready, car, *, hired=False, door_target=None, parking_target=None, gps=None):
         """Return True while the recording owns movement or its arrival action.
 
         A pause preserves the cursor. A new task or change of transport selects
@@ -165,7 +166,7 @@ class RecordedRoute:
             self.index = None
             self.failed = False
             self.transferred = False
-            self.finish = self.status = self.goal = None
+            self.finish = self.status = self.goal = self.parking = None
             self.retries = 0
         leg = routes().get(key)
         if not leg:
@@ -195,6 +196,17 @@ class RecordedRoute:
 
         pos = point(api.getbotposition())
         points = leg["points"]
+        if key == "drive_shop.vehicle":
+            # A live parking icon often becomes a door icon as soon as the
+            # car reaches the bay. Do not drive back to the recorded stop.
+            if (pos and parking_target and math.dist(pos, points[-1]) <= 15
+                    and math.dist(pos, parking_target) <= 15
+                    and abs(pos[2] - parking_target[2]) <= 3):
+                self.parking = parking_target
+            if self.parking is not None:
+                points = points[:-1] + [self.parking]
+                if self.finish and pos and math.dist(pos, self.parking) > 0.8:
+                    self.index, self.finish = len(points) - 1, None
         if door_target is not None:
             points = points[:-1] + [door_target]
             if self.finish and pos and math.dist(pos, door_target) > DOOR_TOLERANCE:

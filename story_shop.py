@@ -8,36 +8,56 @@ from story_routes import DOOR_TOLERANCE, routes
 
 SHOP_STAGES = {"drive_shop": "drive_shop", "medkit_buy": "drive_shop",
                "enter_shop": "enter_shop", "repair_buy": "enter_shop"}
-MEDKIT_COUNTER = (1547.13, 414.24, 1001.04)
-SHOP_EXIT = (1544.05, 416.30, 1001.04)
+# RakSAMP first-shop anchors. Pickups and item slots always come from this visit.
+FIRST_DOOR = (2310.625, -1911.559448, 22.008751)
+SECOND_DOOR = (2241.53, -1796.38, 21.76)
+MEDKIT_COUNTER = (1547.1553955, 414.3533325, 1001.0393066)
+SHOP_EXIT = (1544.0500488, 416.29599, 1001.039978)
 SHOP_EXITS = {"exit_shop", "exit_second_shop"}
 ENTRY_WAIT = 10
+EXIT_RETRY_DELAY = 1.2
+MENU_WAIT = 2.0
 
 
 def parking_marker(goal):
-    # The parking icon (2307.18, -1918.46) is 1.18 m from the older car stop.
-    return goal is not None and math.dist(goal, routes()["drive_shop.vehicle"]["points"][-1]) <= 2
+    stop = routes()["drive_shop.vehicle"]["points"][-1]
+    return (point(goal) is not None and math.dist(goal, stop) <= 12
+            and abs(goal[2] - stop[2]) <= 3 and math.dist(goal, FIRST_DOOR) > 4)
 
 
 def shop_marker(feed):
-    """Prefer the current 24/7 icon over a checkpoint left from driving."""
-    door = routes()["drive_shop.walk"]["points"][-1]
-    pins = {p for p in feed.icons.values() if math.dist(p, door) <= 1}
-    if len(pins) == 1:
-        return pins.pop()
-    parking = next((p for p in feed.icons.values() if parking_marker(p)), None)
+    """Prefer a unique door over the approach pin. Never follow a stale parking checkpoint."""
+    doors = {p for p in feed.icons.values() if math.dist(p, FIRST_DOOR) <= 4
+             and abs(p[2] - FIRST_DOOR[2]) <= 1.6}
+    if doors:
+        return doors.pop() if len(doors) == 1 else None
+    parking = {p for p in feed.icons.values() if parking_marker(p)}
     if parking:
-        return parking
+        return parking.pop() if len(parking) == 1 else None
     goal = feed.snapshot()["goal"]
-    # Only an active icon can keep the driver waiting at the recorded stop.
     return None if parking_marker(goal) else goal
 
 
-def shop_pickup(api, pos, *, leaving=False):
-    """Identify only the current task's streamed pickup, never a captured ID."""
-    anchor, model = (SHOP_EXIT, 19132) if leaving else (MEDKIT_COUNTER, 1314)
-    if not point(pos) or math.dist(pos, anchor) > 1.5:
-        return None
+def cashier_marker(icons):
+    """Match a single cashier marker and exclude the exit in the same interior."""
+    matches = set()
+    for row in (icons or {}).values():
+        if not isinstance(row, dict) or row.get("type") != 85 or row.get("style") != 0:
+            continue
+        xyz = point(row.get("position"))
+        if (xyz and math.dist(xyz, MEDKIT_COUNTER) <= 3 and math.dist(xyz, SHOP_EXIT) > 1.5
+                and abs(xyz[2] - MEDKIT_COUNTER[2]) <= 1.5):
+            matches.add(xyz)
+    return matches.pop() if len(matches) == 1 else MEDKIT_COUNTER
+
+
+def shop_object(api, *, leaving):
+    """Resolve both ID and position from one unambiguous current pickup."""
+    anchor, model, radius = (SHOP_EXIT, 19132, 2.0) if leaving else (MEDKIT_COUNTER, 1314, 0.8)
+    return pickup_near(api, anchor, model, radius)
+
+
+def pickup_near(api, anchor, model, radius):
     pickups = api.getallpickups()
     if not isinstance(pickups, dict):
         return None
@@ -48,13 +68,29 @@ def shop_pickup(api, pos, *, leaving=False):
                 or row.get("model_id") != model or row.get("spawn_type") != 23):
             continue
         xyz = point([row.get(axis) for axis in "xyz"])
-        if xyz and math.dist(xyz, anchor) <= 0.8 and math.dist(xyz, pos) <= 1.5:
-            matches.append(key)
+        if xyz and math.dist(xyz, anchor) <= radius:
+            matches.append((key, xyz))
     return matches[0] if len(matches) == 1 else None
+
+
+def shop_pickup(api, pos, *, leaving=False):
+    anchor, radius = (SHOP_EXIT, 2.9) if leaving else (MEDKIT_COUNTER, 1.5)
+    if not point(pos) or math.dist(pos, anchor) > radius:
+        return None
+    match = shop_object(api, leaving=leaving)
+    if match and math.dist(pos, match[1]) <= (0.9 if leaving else 1.5):
+        return match[0]
+    return None
 
 
 def counter_pickup(api, pos):
     return shop_pickup(api, pos)
+
+
+def at_cashier(api):
+    pos = point(api.getbotposition())
+    return (api.getbotinterior() == 1 and api.getbotsyncstate() == "onfoot"
+            and pos is not None and math.dist(pos, MEDKIT_COUNTER) <= 3.0)
 
 
 class ShopVisit:
@@ -63,9 +99,10 @@ class ShopVisit:
         self.door = tuple(routes()[entrance + ".walk"]["points"][-1])
         self.arrived = None
         self.inside = False
-        self.pin_visible = False
+        self.pin_visible = self.pin_seen = False
         self.progress_saved = False
         self.retried = False
+        self.entry_requested = False
         self.stepping_back = False
         self.events = []
         self._update_door(position, goal)
@@ -75,10 +112,12 @@ class ShopVisit:
         if self.entrance != "drive_shop":
             return
         recorded = routes()["drive_shop.walk"]["points"][-1]
-        visible = goal is not None and math.dist(goal, recorded) <= 1
+        visible = (point(goal) is not None and math.dist(goal, FIRST_DOOR) <= 4
+                   and abs(goal[2] - FIRST_DOOR[2]) <= 1.6)
         if self.pin_visible != visible:
             self.note("Получена метка двери 24/7" if visible else "Метка двери снята, жду переноса")
         if visible:
+            self.pin_seen = True
             if self.arrived is not None and (not self.pin_visible or
                                              (position and math.dist(position, goal) > DOOR_TOLERANCE)):
                 self.arrived = None
@@ -117,6 +156,16 @@ class ShopVisit:
         # In the capture the pin disappears 2.003 s before the interior arrives.
         # Stop a retreat if the game accepted the door, but let the final
         # inward step reach the marker even on the second approach.
+        # The two recorded entrances differ by 40 cm. If no icon ever
+        # appeared, take the last step to the RakSAMP threshold once.
+        if (self.entrance == stage == "drive_shop" and not self.pin_seen and not self.progress_saved
+                and self.arrived is not None and not self.retried and time.monotonic() - self.arrived >= ENTRY_WAIT
+                and math.dist(pos, self.door) <= DOOR_TOLERANCE and math.dist(pos, FIRST_DOOR) < 1
+                and api.getbottargetposition() is None):
+            self.door = FIRST_DOOR
+            self.retried = True
+            self.arrived = None
+            self.note("Метка не появилась, делаю последний шаг к порогу 24/7")
         can_retry = self.pin_visible and not self.progress_saved and stage == self.entrance
         if self.stepping_back and math.dist(pos, self.door) >= 2.5:
             self.stepping_back = False
@@ -133,8 +182,8 @@ class ShopVisit:
             self.note("Метка остаётся у двери, повторяю подход один раз")
         return None
 
-    def stand(self, api):
-        """The server moves the player into the store on proximity alone."""
+    def stand(self, api, *, stage=None, current=None):
+        """Allow automatic transfers first. Only the second store also has an entry pickup."""
         pos = point(api.getbotposition())
         if not pos or api.getbotinterior() != 0 or api.getbottargetposition() is not None:
             return "24/7 · жду остановки на входе"
@@ -147,6 +196,17 @@ class ShopVisit:
             self.arrived = now
             self.note("Персонаж у метки входа в 24/7, координаты отправлены")
         elapsed = now - self.arrived
+        if (stage == self.entrance == "enter_shop" and not self.entry_requested
+                and not self.progress_saved and elapsed >= EXIT_RETRY_DELAY):
+            entry = pickup_near(api, SECOND_DOOR, 19132, 2)
+            if (entry and math.dist(pos, entry[1]) <= 1.5 and math.dist(pos, SECOND_DOOR) <= 2
+                    and current is not None and current() and api.getbotinterior() == 0
+                    and api.getbotsyncstate() == "onfoot" and api.getbottargetposition() is None):
+                self.entry_requested = True
+                accepted = api.SendPickup(entry[0])
+                self.note(f"Второй 24/7 · точка входа {entry[0]} · "
+                          + ("запрос отклонён" if accepted is False else "запрос отправлен"))
+                return self.events[-1]
         if elapsed >= ENTRY_WAIT:
             reason = ("прогресс сохранён" if self.progress_saved else
                       "метка входа отсутствует" if not self.pin_visible else "метка входа активна")

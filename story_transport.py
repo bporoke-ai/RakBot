@@ -47,6 +47,8 @@ class StoryTransport:
         self.engine_status = None
         self.engine_error = None
         self.shop_stop_at = None
+        self.parking_since = None
+        self.left_at = None
 
     def first_engine(self, api, stage):
         """Gate both GPS and recorded driving. /e toggles, so never retry blindly."""
@@ -276,18 +278,32 @@ class StoryTransport:
         return not race or (point(race[0]) is not None and math.dist(pos, race[0]) <= 3)
 
     def exit_at_shop(self, actions, api, goal):
+        if "leave_car" in actions.sent:
+            return
+        now = time.monotonic()
+        if api.getbottargetposition() is not None:
+            self.parking_since = self.shop_stop_at = None
+            return
         if parking_marker(goal):
             self.shop_stop_at = None
-            actions.status = "24/7 · видна метка парковки, жду метку двери"
-            return
-        # Let the last vehicle position settle, including when the server
-        # sends remove + replacement in separate updates or provides no GPS.
-        now = time.monotonic()
-        if self.shop_stop_at is None:
-            self.shop_stop_at = now
-        if now - self.shop_stop_at < SHOP_STOP_DELAY:
-            actions.status = "24/7 · остановился перед выходом из машины"
-            return
+            here = point(api.getbotposition())
+            if not here or math.dist(here, goal) > 0.8:
+                self.parking_since = None
+                actions.status = "24/7 · жду остановки на метке парковки"
+                return
+            if self.parking_since is None:
+                self.parking_since = now
+            if now - self.parking_since < 2:
+                actions.status = "24/7 · на парковке, жду метку двери"
+                return
+        else:
+            # Some servers replace the parking pin with the door. Others
+            # leave the HUD unchanged until the actual interior transfer.
+            if self.shop_stop_at is None:
+                self.shop_stop_at = now
+            if now - self.shop_stop_at < (SHOP_STOP_DELAY if goal else 2.0):
+                actions.status = "24/7 · остановился перед выходом из машины"
+                return
         return self.exit(actions, api)
 
     def exit(self, actions, api):
@@ -297,4 +313,9 @@ class StoryTransport:
             # setbotvehicle(0) clears the live seat immediately, before the interior event.
             if actions.stage in ("drive_shop", "medkit_buy"):
                 self.parked = self.car
-            return actions._once("leave_car", lambda: api.setbotvehicle(0), "Выход из сюжетной машины")
+            def leave():
+                result = api.setbotvehicle(0)
+                if result is not False and actions.stage in ("drive_shop", "medkit_buy"):
+                    self.left_at = time.monotonic()
+                return result
+            return actions._once("leave_car", leave, "Выход из сюжетной машины")

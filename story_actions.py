@@ -12,7 +12,8 @@ from story_gps import LiveGPSDriver
 from story_mine import MineController
 from story_kiosk import GUIDE_MENU_WAIT, FOOD_GUIDE_ID, HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row, hint_button
 from story_interfaces import MenuControls
-from story_shop import MEDKIT_COUNTER, SHOP_EXIT, SHOP_EXITS, shop_pickup
+from story_shop import (EXIT_RETRY_DELAY, MEDKIT_COUNTER, MENU_WAIT, SHOP_EXIT, SHOP_EXITS,
+                        cashier_marker, shop_object, shop_pickup)
 
 BUY_TASKS = {"medkit_buy": ("аптечка",),
              "repair_buy": ("ремонтный набор",)}
@@ -61,7 +62,7 @@ def packed_medkit(items):
     if not items or len(items) % 5 or any(type(v) is not int for v in items):
         return None
     slots = items[2::5]
-    if min(slots) < 0 or len(set(slots)) != len(slots):
+    if min(slots) < 0 or max(slots) >= 256 or len(set(slots)) != len(slots):
         return None
     matches = [i for i in range(0, len(items), 5) if items[i] == MEDKIT_ID]
     if len(matches) != 1 or items[matches[0] + 1] <= 0:
@@ -105,6 +106,8 @@ def named_inventory_item(items, name, cfg):
                 or any(type(row[k]) is not int or row[k] <= 0 for k in ("count", "quantity", "qty") if k in row)):
             return None
         match = ids[0], slots[0]
+    if match and name == "аптечка" and match[1] >= 256:
+        return None
     return match
 
 
@@ -172,6 +175,19 @@ class MedkitUse:
         self.confirmed_at = None
         self.notice = False
         self.advanced = False
+        self.close_sent = False
+        self.close_error = False
+
+    def close_inventory(self, api):
+        """Close the personal inventory once after the game advances to exit."""
+        if self.close_sent or self.close_error:
+            return
+        self.close_sent = True
+        try:
+            ok = api.session.send_json(33, {"t": 16}, packet_name="interface_inventory_close")
+        except Exception:
+            ok = False
+        self.close_error = not ok
 
     def observe(self, api, stage, notice):
         if stage not in ("medkit_use", "exit_shop"):
@@ -192,6 +208,10 @@ class MedkitUse:
         result = [f"Аптечка · слот {self.slot}"]
         if self.notice:
             result.append("игра подтвердила применение")
+        if self.close_error:
+            result.append("не удалось закрыть инвентарь")
+        elif self.close_sent:
+            result.append("отправлено закрытие инвентаря")
         if self.advanced:
             result.append("получено задание на выход")
         elif time.monotonic() - self.requested_at >= INVENTORY_WAIT:
@@ -266,6 +286,11 @@ def dialog_choice(stage, dialog, food_max_cost=100):
         for i, row in enumerate(rows):
             line = re.sub(r"^\d+[.)]\s*", "", clean(row))
             for product in BUY_TASKS[stage]:
+                # RakSAMP also receives a list of product names without a
+                # price column. If a price is supplied, keep checking it.
+                if line == product:
+                    matches.append(i)
+                    continue
                 if not line.startswith(product + " "):
                     continue
                 price = PRICE.fullmatch(line[len(product):].strip())
@@ -379,6 +404,9 @@ class StoryActions:
         self.fuel_requested = False
         self.answered_dialog = None
         self.parking_called = False
+        self.shop_opened_at = None
+        self.exit_attempts = 0
+        self.exit_next = 0.0
         self.order_file = None
         self.trace_food_request = None
         self.kiosk_delivered = None
@@ -411,6 +439,9 @@ class StoryActions:
             self.sent = self.sent_by_stage.setdefault(stage, set())
             self.route = None
             self.inventory_requested_at = None
+            self.shop_opened_at = None
+            self.exit_attempts = 0
+            self.exit_next = 0.0
             self.status = STAGE_STATUS.get(stage, "Жду метку задания")
             if stage in ("approach", "return_first") and self.order_file is not None:
                 self.order_file.unlink(missing_ok=True)
@@ -459,6 +490,16 @@ class StoryActions:
                            else " · запрос отправлен, жду подтверждения")
         return self.status
 
+    def shop_dialog_shown(self, stage, dialog_id, style, title, info, button1, button2):
+        """An identical second-store list is new only after another live show event."""
+        if (stage != "repair_buy" or self.stage != stage or "dialog" in self.sent
+                or not self.sent.intersection({"shop", "buy_command"}) or clean(title) != SHOP_TITLE):
+            return
+        shown = dict(dialog_id=dialog_id, dialog_style=style, dialog_title=title,
+                     dialog_info=info, dialog_button1=button1, dialog_button2=button2)
+        if self.answered_dialog and all(self.answered_dialog.get(k, "") == v for k, v in shown.items()):
+            self.answered_dialog = None
+
     def pending_dialog(self, dialog):
         # GetDialog returns the last snapshot even after a successful response.
         return active_dialog(dialog) and dialog != self.answered_dialog
@@ -501,53 +542,85 @@ class StoryActions:
         self.status = "24/7 · координаты отправлены, жду ответ игры"
         return True
 
-    def _shop_pickup(self, api, *, leaving=False):
-        # Read the live pickup after the position update. A transfer or a
-        # dialog can happen during the update, and IDs change on every visit.
-        pickup = shop_pickup(api, api.getbotposition(), leaving=leaving)
-        if pickup is None:
-            return None
-        target = SHOP_EXIT if leaving else MEDKIT_COUNTER
-        if (not standing_at(api, target, 1.5, inside=True) or self.pending_dialog(api.GetDialog())):
-            return None
-        label = "Выход из 24/7" if leaving else "Открытие 24/7 у прилавка"
-        return self._once("shop", lambda: api.SendPickup(pickup), f"{label} · ID {pickup}")
-
     def tick_shop_exit(self, api, stage):
-        if self.disconnected or stage not in SHOP_EXITS:
+        """The path ends at the streamed door. Never re-use its ID after a reload."""
+        if self.disconnected or stage not in SHOP_EXITS or api.getbotinterior() != 1:
             return None
         self.enter(stage)
-        if "shop" not in self.sent and self._shop_position(api, SHOP_EXIT, 0.8):
-            return self._shop_pickup(api, leaving=True)
+        now = time.monotonic()
+        limit = 2 if stage == "exit_shop" else 1
+        if self.exit_attempts >= limit or now < self.exit_next:
+            if self.exit_attempts >= limit and now >= self.exit_next:
+                self.status = f"24/7 · выход не подтверждён · попыток {self.exit_attempts}"
+            return None
+        match = shop_object(api, leaving=True)
+        target = match[1] if match else SHOP_EXIT
+        if not self._shop_position(api, target, 0.9):
+            return None
+        # Sync may cause an interior transfer or replace the pickup.
+        if (not match or shop_object(api, leaving=True) != match
+                or not standing_at(api, target, 0.9, inside=True) or self.pending_dialog(api.GetDialog())):
+            self.status = "24/7 · жду единственную активную точку выхода"
+            return None
+        self.exit_attempts += 1
+        self.exit_next = now + EXIT_RETRY_DELAY
+        return self._once("exit_" + str(self.exit_attempts), lambda: api.SendPickup(match[0]),
+                          f"Выход из 24/7 · ID {match[0]} · попытка {self.exit_attempts}/{limit}")
 
-    def tick_shop(self, api, stage, labels, position, ready):
+    def tick_shop(self, api, stage, labels, position, ready, *, icons=None):
         if self.disconnected or stage not in BUY_TASKS or not ready or not valid_point(position):
             return None
         self.enter(stage)
-        if "dialog" in self.sent or "shop" in self.sent or api.getbottargetposition() is not None:
+        if ("dialog" in self.sent or "buy_command" in self.sent or api.getbottargetposition() is not None
+                or api.getbotinterior() != 1 or api.getbotsyncstate() != "onfoot"
+                or self.pending_dialog(api.GetDialog())):
             return None
-        if math.dist(position, MEDKIT_COUNTER) <= 1.5:
+        counter = cashier_marker(icons)
+        local = math.dist(position, MEDKIT_COUNTER) <= 6
+        if stage == "medkit_buy" and local and math.dist(position, counter) > 2:
+            return self._once("counter", lambda: api.MoveToCoord(
+                *counter, mode="walk", randomization=0, stop_on_dialog=True, completion_distance=1.0),
+                "Подход к списку товаров 24/7")
+
+        # The existing pickup flow may open the dialog without a command.
+        # Give it time to arrive before falling back to the recorded /buy.
+        if "shop" in self.sent:
+            if self.shop_opened_at is None or time.monotonic() - self.shop_opened_at < MENU_WAIT:
+                return None
+        elif math.dist(position, MEDKIT_COUNTER) <= 1.5:
+            pickup = shop_pickup(api, position)
             if not self._shop_position(api, MEDKIT_COUNTER, 1.5):
                 return None
-            pickup_note = self._shop_pickup(api)
-            if pickup_note or self.pending_dialog(api.GetDialog()):
-                return pickup_note
-        # The command is visible on the counter's 3D label at 02:01 of part 1.
+            if pickup is not None:
+                if (shop_pickup(api, api.getbotposition()) != pickup
+                        or not standing_at(api, MEDKIT_COUNTER, 1.5, inside=True)
+                        or self.pending_dialog(api.GetDialog())):
+                    return None
+                self.shop_opened_at = time.monotonic()
+                return self._once("shop", lambda: api.SendPickup(pickup),
+                                  f"Открытие 24/7 у прилавка · ID {pickup}")
+
         counters = [l["position"] for l in labels if isinstance(l, dict)
                     and clean(l.get("text")) in ("список товаров введите /buy", "список товаров введите: /buy")
-                    and valid_point(l.get("position")) and math.dist(position, l["position"]) <= 15]
-        if len(counters) != 1:
+                    and valid_point(l.get("position")) and math.dist(position, l["position"]) <= 15
+                    and (not local or math.dist(l["position"], MEDKIT_COUNTER) <= 2.5)]
+        if stage == "medkit_buy" and local:
+            target, radius = counter, 2.0
+        elif len(counters) == 1:
+            x, y, z = counters[0]
+            if abs(position[2] - z) > 3:
+                return None
+            target, radius = (x, y, position[2]), 1.5
+        else:
             self.status = "24/7 · ищу надпись «Список товаров» с /buy"
             return None
-        x, y, z = counters[0]
-        if abs(position[2] - z) > 3:
-            return None
-        if math.dist(position[:2], (x, y)) > 1.5:
-            return self._once("counter", lambda: api.MoveToCoord(x, y, position[2], mode="walk",
+        if math.dist(position, target) > radius:
+            return self._once("counter", lambda: api.MoveToCoord(*target, mode="walk",
                               randomization=0, stop_on_dialog=True, completion_distance=0.6),
                               "Подход к прилавку 24/7")
-        if self._shop_position(api, (x, y, position[2]), 1.5):
-            return self._once("shop", lambda: api.sendchat("/buy"), "Открытие магазина 24/7")
+        if (self._shop_position(api, target, radius) and not self.pending_dialog(api.GetDialog())
+                and api.getbotinterior() == 1 and not self.disconnected):
+            return self._once("buy_command", lambda: api.sendchat("/buy"), "Открытие магазина 24/7")
 
     def tick_inventory(self, api, stage, items, inventory_open, *, current=None):
         if self.disconnected or stage not in ITEM_TASKS:
@@ -618,7 +691,7 @@ class StoryActions:
 
         def use_once():
             args = {"position": slot}
-            if medkit and type(items[0]) is int:
+            if medkit and (type(items[0]) is int or item_id == MEDKIT_ID):
                 args["old_position"] = slot
             result = api.inventory_action(item_id, action, **args)
             if medkit and result is not False:

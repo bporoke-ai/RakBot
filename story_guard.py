@@ -13,7 +13,7 @@ def task_key(text):
     return normalize(text).replace("ё", "е").replace("’", "'").replace("“", "'").replace("”", "'")
 
 OPTIONAL_TASKS = {
-    "start_engine": ({"enter_first"}, ("Заведите двигатель автомобиля",)),
+    "start_engine": ({"enter_first"}, ("Заведите двигатель автомобиля", "Завести мотор")),
     # This same caption is also used after the second shop and after the mine.
     "enter_style_car": ({"exit_shop"}, ("Сесть в автомобиль",)),
     "canister_use": ({"canister", "enter_shop"}, ("Использовать канистру с бензином", "Заправить автомобиль из канистры")),
@@ -50,6 +50,10 @@ class StoryGuard:
         self.optional_stage = None
         anchor = MILESTONES[self.index]["id"]
         key = key.replace("магазин 24/7", "магазин '24/7'").replace("магазина 24/7", "магазина '24/7'")
+        if key == "отправьтесь в магазин '24/7'":
+            key = "отправиться в магазин '24/7'"
+        elif key == "войдите в магазин '24/7'":
+            key = "войти в магазин '24/7'"
         if anchor == "drive_shop" and key == "войти в магазин '24/7'":
             # The car and the walk to the first shop share one milestone.
             self.unmapped = None
