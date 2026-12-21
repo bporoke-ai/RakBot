@@ -4,6 +4,7 @@ import time
 
 from game_interaction import sync_standing
 from story_gps import point
+from story_reference_routes import tracks
 from story_routes import DOOR_TOLERANCE, routes
 
 SHOP_STAGES = {"drive_shop": "drive_shop", "medkit_buy": "drive_shop",
@@ -17,6 +18,18 @@ SHOP_EXITS = {"exit_shop", "exit_second_shop"}
 ENTRY_WAIT = 10
 EXIT_RETRY_DELAY = 1.2
 MENU_WAIT = 2.0
+
+
+def waiting_for_shop_call(menus, api):
+    """The call is triggered on the northbound bend before the first store."""
+    if api.getbotsyncstate() != "vehicle" or api.getbotinterior() != 0:
+        return False
+    if menus.slava_answered:
+        return menus.shop_call_wait
+    pos = point(api.getbotposition())
+    gate = tracks()["first_shop"]["points"][21]
+    # Both recordings cross this point, with slightly different sampling.
+    return bool(pos and pos[1] >= gate[1] - 0.2 and math.dist(pos, gate) <= 12)
 
 
 def parking_marker(goal):

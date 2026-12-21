@@ -21,6 +21,9 @@ WALK_TASKS = SLAVA_TASKS | {
     "купить ремонтный набор",
     "купить канистру с бензином",
     "сдайте руду на ленту",
+    "сдать руду на ленту",
+    "сдать руду на пункт",
+    "сдайте руду на пункт",
     "войти в шахту",
     "переодеться в рабочую форму",
     "уволиться с работы и сдать форму",
@@ -59,7 +62,8 @@ def walk_target(task, checkpoint, position, sync_state, frozen):
     if not all(type(v) in (float, int) and math.isfinite(v) for v in (*position, *point)):
         return None
     distance = math.dist(position, point)
-    if not 1.0 < distance <= 40 or abs(position[2] - point[2]) > 4:
+    limit = 100 if normalize(task) == "вернуться к дяде славе" else 40
+    if not 1.0 < distance <= limit or abs(position[2] - point[2]) > 4:
         return None
     return point
 
@@ -76,19 +80,19 @@ def slava_positions(labels):
                 yield pos
 
 
-def slava_marker(icons, labels, position=None):
+def slava_marker(icons, labels, position=None, *, radius=40):
     """Find a unique server marker corroborated by the named NPC's 3D label."""
     matches = list(slava_positions(labels))
     if position is not None:
         if xyz(position) is None:
             return None
-        matches = [point for point in matches if math.dist(position, point) <= 40
+        matches = [point for point in matches if math.dist(position, point) <= radius
                    and abs(position[2] - point[2]) <= 4]
     if len(matches) != 1:
         return None
     candidates = []
     for marker in icons.values():
-        if marker.get("type") != 85 or marker.get("style") != 0:
+        if not isinstance(marker, dict) or marker.get("type") != 85 or marker.get("style") != 0:
             continue
         point = marker.get("position")
         if not isinstance(point, (tuple, list)) or len(point) != 3:
@@ -111,6 +115,23 @@ def slava_map_target(task, icons, labels, position, sync_state, frozen):
     # Approach the same point used for the interaction radius. A floating
     # name label can be over a metre away from the floor marker.
     return walk_target(task, match[0], position, sync_state, frozen)
+
+
+def slava_return_target(task, icons, labels, position, sync_state, frozen, previous_point=None):
+    """Allow a longer return only to a current pin backed by this session's NPC."""
+    if normalize(task) != "вернуться к дяде славе":
+        return None
+    match = slava_marker(icons, labels, position, radius=100)
+    if match:
+        return walk_target(task, match[0], position, sync_state, frozen)
+    if xyz(previous_point) is None:
+        return None
+    pins = [xyz(row.get("position")) for row in icons.values() if isinstance(row, dict)
+            and row.get("type") == 85 and row.get("style") == 0]
+    nearby = [pin for pin in pins if pin and math.dist(pin, previous_point) <= 4]
+    if len(nearby) == 1:
+        return walk_target(task, nearby[0], position, sync_state, frozen)
+    return None
 
 
 def slava_interaction_ready(task, icons, labels, position, route_goal=None, return_goal=None):

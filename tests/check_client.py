@@ -19,6 +19,7 @@ from story_kiosk import KioskRun, PATH
 from story_routes import INDOOR_LEGS, RecordedRoute, routes
 from story_guard import MILESTONES
 from story_shop import MEDKIT_COUNTER, SECOND_DOOR, SHOP_EXIT
+from story_report import slava_report
 
 
 def check_movement(Bot):
@@ -115,6 +116,10 @@ class StoryTrip:
         self.lines = iter(("Алло! Ну что там, жить будешь?", "Слушай, раз уж я тебе свою",
                            "Сгоняй в сервис и освежи ей краску."))
         self.lines_sent = 0
+        self.call = None
+        self.balance = 800
+        self.painted = False
+        self.gift = None
         self.stage = None
         self.done = False
 
@@ -146,6 +151,7 @@ class StoryTrip:
         api.getallvehicles = lambda: self.fleet
         api.getvehicle = self.fleet.get
         api.getallpickups = lambda: self.pickups
+        api.getbotmoney = lambda: self.balance
         api.SendPickup = Mock(return_value=True)
         api.send_call_notification_response = Mock(return_value=True)
         api.getall3dtextlabels = lambda: {
@@ -178,6 +184,91 @@ class StoryTrip:
 
     def sent(self, interface):
         return [c.args[1] for c in self.api.session.send_json.call_args_list if c.args[0] == interface]
+
+    def show_dialog(self, title, body, first="Да", second="Нет"):
+        self.dialog = dict(dialog_id=8, dialog_style=0, dialog_title=title, dialog_info=body,
+                           dialog_button1=first, dialog_button2=second)
+        self.events.emit("onShowDialog", self.api, 8, 0, title, body, first, second)
+
+    def pickup(self, key, model, leg):
+        self.pickups = {key: dict(model_id=model, spawn_type=23, **dict(zip("xyz", routes()[leg]["points"][-1])))}
+
+    def phone(self, lines):
+        """Supply one line at a time, waiting for an actual acknowledgement."""
+        answers = self.api.send_call_notification_response.call_count
+        if self.call is None:
+            self.call = answers, len(self.sent(114)), 0
+            self.ui(39, c=1)
+            self.ui(65, o=1, t=7, h="Дядя Слава", b="Ответить",
+                    s="Нажмите 'Ответить' для ответа на звонок дяди Славы.")
+            return False
+        before, offset, index = self.call
+        if answers == before:
+            return False
+        assert answers == before + 1
+        self.api.send_call_notification_response.assert_called_with(notification_type=7, button=1)
+        if len(self.sent(114)) != offset + index:
+            return False
+        if index == len(lines):
+            self.call = None
+            return True
+        self.ui(114, o=1, t="Дядя Слава: " + lines[index], d=1)
+        self.call = before, offset, index + 1
+        return False
+
+    def garage_step(self):
+        if not self.painted:
+            if not self.at("drive_style.vehicle"):
+                return
+            if not self.interior:
+                self.ui(13, o=1, t=3, i="Прогресс сохранён", s=-1, b=0)
+                self.ui(28, o=1, m=800)
+                self.interior = 1
+                self.events.emit("OnSetInterior", self.api, 1)
+            elif self.sent(28):
+                assert self.sent(28) == [{"d": "FF000000", "m": 0, "t": 1}]
+                self.ui(28, c=1)
+                self.painted = True
+                self.transfer(0, "drive_fuel.vehicle")
+        elif self.phone(("Алло! Блин, я же совсем забыл!", "Там в “Ласточке” бензина – что воробей напрыскал.",
+                         "Срочно езжай на заправку, а то встанешь посередине дороги!")):
+            self.task("drive_fuel")
+
+    def gift_step(self):
+        if self.gift == "card" and self.sent(127):
+            assert self.sent(127) == [{"cmd": 4, "pg": 1, "id": 4}]
+            self.ui(127, cmd=4, pg=1, id=4)
+            self.ui(128, o=1, tit="Сезонный билет гонщика")
+            self.gift = "popup"
+        elif self.gift == "popup" and self.sent(128):
+            assert self.sent(128) == [{"c": 1}]
+            self.ui(73, o=1, t=1, cs=2, cc=[dict(id=2, cot=1)], bc=500)
+            self.gift = "case"
+        elif self.gift == "case" and self.sent(73):
+            assert self.sent(73) == [{"t": 2, "cs": 2, "type": 0}]
+            self.ui(73, t=2, s=1, pr=[88], bc=500)
+            self.gift = "collect"
+        elif self.gift == "collect" and len(self.sent(73)) == 2:
+            assert self.sent(73)[-1] == {"t": 3, "bt1": [88]}
+            self.ui(73, t=3, s=1, cc=[dict(id=2, cot=0)])
+            self.ui(13, o=1, i="Награды получены в «Добычу»")
+            self.gift = "close"
+        elif self.gift == "close" and len(self.sent(73)) == 3:
+            assert self.sent(73)[-1] == {"t": 4, "d": 1}
+            self.guide_count = len(self.sent(87))
+            self.ui(87, o=1, id=3, text="Ты успешно завершил стартовое обучение!")
+            self.gift = "hint"
+        elif self.gift == "hint" and len(self.sent(87)) == self.guide_count + 1:
+            self.show_dialog("Награда", "Вы получили награду за прохождение обучения:\n1. 17.000 рублей\n"
+                             "2. 6 ед. опыта\n3. Права категории B на 3 дня\n4. Купон x2 на 7 дней", "Отлично", "")
+            self.gift = "award"
+        elif self.gift == "award" and self.api.SendDialogResponse.call_count == 7:
+            self.balance += 17000
+            self.ui(13, o=1, i="Вы получили 17000 рублей")
+            self.ui(13, o=1, i="Получено 6 ед. опыта")
+            self.gift = "credit"
+        elif self.gift == "credit":
+            self.done = True
 
     def shop_step(self):
         api = self.api
@@ -260,20 +351,36 @@ class StoryTrip:
                     self.task("medkit_buy")
         elif self.stage in ("medkit_buy", "medkit_use", "exit_shop"):
             self.shop_step()
-        elif self.stage == "drive_style" and self.at("drive_style.vehicle"):
-            self.transfer(0, "drive_fuel.vehicle")
-            self.task("drive_fuel")
+        elif self.stage == "drive_style":
+            self.garage_step()
         elif self.stage == "drive_fuel" and self.at("drive_fuel.vehicle"):
+            self.ui(2, o=1, m=112, ma=[25]*5, r=1, v=1,
+                    h="Рекомендуемый тип топлива: [color=#ffc700]95[/color]")
             self.task("refuel")
+        elif self.stage == "refuel" and self.sent(2):
+            assert self.sent(2) == [{"f": 1, "t": 0, "v": 5}]
+            self.events.emit("OnGameText", api, 0, 3, "Сумма: 125 RUB~n~Литров: 5")
             self.task("leave_fuel")
-        elif self.stage == "leave_fuel" and self.at("canister.walk"):
-            assert self.seat == 0
-            api.pickup_interact.assert_called_once()
-            self.task("canister")
-        elif self.stage == "canister" and api.pickup_interact.call_count == 2:
-            self.pickups[901] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SECOND_DOOR)))
-            self.task("enter_shop")
-        elif self.stage == "enter_shop" and api.SendPickup.call_count == 3:
+        elif self.stage == "leave_fuel" and (self.at("leave_fuel.vehicle") or self.call is not None):
+            if self.call is None or self.call[-1] == 0:
+                assert self.seat == 9
+            assert api.SendPickup.call_count == 2
+            if self.phone(("Алло! Ну что, на месте?", "Тогда канистру прикупи,", "А, и ремонтный набор не забудь!")):
+                assert self.seat == 0 and not self.at("leave_fuel.vehicle")
+                api.pickup_interact.assert_called_once()
+                self.task("canister")
+                self.pickup(850, 1650, "canister.walk")
+        elif self.stage == "canister" and api.SendPickup.call_count == 3:
+            assert self.at("canister.walk")
+            api.SendPickup.assert_called_with(850)
+            if not self.dialog:
+                self.show_dialog("Покупка канистры", "Канистра на этой заправке стоит 500 руб\nВы хотите купить ее?")
+            elif api.SendDialogResponse.call_count == 3:
+                api.SendDialogResponse.assert_called_with(r=1, i="")
+                self.dialog = None
+                self.pickups = {901: dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SECOND_DOOR)))}
+                self.task("enter_shop")
+        elif self.stage == "enter_shop" and api.SendPickup.call_count == 4:
             api.SendPickup.assert_called_with(901)
             assert self.at("enter_shop.walk")
             self.pickups.clear()
@@ -289,7 +396,7 @@ class StoryTrip:
                 self.dialog = dict(dialog_id=15, dialog_style=5, dialog_title="Магазин 24/7",
                                    dialog_info="Название\tЦена\nАптечка\t300 руб\nРемонтный набор\t790 руб",
                                    dialog_button1="Купить")
-            elif api.SendDialogResponse.call_count == 3:
+            elif api.SendDialogResponse.call_count == 4:
                 api.SendDialogResponse.assert_called_with(r=1, l=1)
                 self.dialog = None
                 self.pickups[996] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SHOP_EXIT)))
@@ -300,7 +407,7 @@ class StoryTrip:
             if len(self.sent(87)) == 2:
                 self.ui(87, c=1, id=24)
                 self.repair_guide_closed = True
-        elif self.stage == "exit_second_shop" and self.interior and api.SendPickup.call_count == 4:
+        elif self.stage == "exit_second_shop" and self.interior and api.SendPickup.call_count == 5:
             api.SendPickup.assert_called_with(996)
             assert self.sent(87) == [{"c": 1}, {"c": 1}]
             assert math.dist(self.state["position"], SHOP_EXIT) <= 0.18
@@ -312,38 +419,63 @@ class StoryTrip:
         elif self.stage == "exit_second_shop" and self.at("enter_second_car.walk"):
             self.task("enter_second_car")
         elif self.stage == "enter_second_car" and self.seat:
-            self.task("drive_arzamas")
+            if self.phone(("Алло! Слушай, а как у тебя с деньгами?", "Вот что, если хочешь заработать")):
+                self.task("drive_arzamas")
         elif self.stage == "drive_arzamas" and self.at("drive_arzamas.vehicle"):
-            self.task("drive_mine")
+            if self.phone(("Алло! Там на шахте мой приятель работает.",
+                           "Если что, он тебя всегда пристроит", "Хороший бригадир,")):
+                self.task("drive_mine")
         elif self.stage == "drive_mine" and self.at("drive_mine.vehicle"):
             self.task("enter_mine")
-        elif self.stage == "enter_mine" and self.at("enter_mine.walk") and api.pickup_interact.call_count == 3:
+        elif self.stage == "enter_mine" and self.at("enter_mine.walk") and api.pickup_interact.call_count == 2:
             self.transfer(3, "uniform.walk")
             self.task("uniform")
-        elif self.stage == "uniform" and self.at("uniform.walk") and api.pickup_interact.call_count == 4:
-            if api.SendDialogResponse.call_count == 3:
-                self.dialog = dict(dialog_id=9, dialog_style=0, dialog_title="Работа шахтера",
-                                   dialog_info="Вы хотите устроиться на работу шахтера?",
-                                   dialog_button1="Да", dialog_button2="Нет")
-            else:
+            self.pickup(915, 1275, "uniform.walk")
+        elif self.stage == "uniform" and self.at("uniform.walk") and api.SendPickup.call_count == 6:
+            api.SendPickup.assert_called_with(915)
+            if api.SendDialogResponse.call_count == 4 and not self.dialog:
+                self.show_dialog("Работа шахтера", "Вы хотите устроиться на работу шахтера?")
+            elif self.dialog and api.SendDialogResponse.call_count == 5:
                 self.dialog = None
+                self.ui(39, c=1)
         elif self.stage == "uniform" and self.at("dig.walk"):
+            self.ui(31, o=1, g=1, p_title="Раскопка руды", p_start=0, p_max=60, p_max_bar=100)
+            self.ui(31, o=1, g=2)
             self.task("deliver_ore")
-        elif self.stage == "deliver_ore" and self.at("deliver_ore.walk") and api.pickup_interact.call_count == 5:
+        elif self.stage == "deliver_ore" and self.at("deliver_ore.walk") and api.pickup_interact.call_count == 3:
+            self.events.emit("onShowChat", api, "Вы доставили руду 7 кг")
             self.task("quit_mine")
-        elif self.stage == "quit_mine" and self.at("quit_mine.walk") and api.pickup_interact.call_count == 6:
+            self.pickup(916, 1275, "quit_mine.walk")
+        elif self.stage == "quit_mine" and api.SendPickup.call_count == 7:
+            assert self.at("quit_mine.walk")
+            api.SendPickup.assert_called_with(916)
+            self.events.emit("onShowChat", api, "Ваш рабочий день завершен. Было добыто 7 кг. руды и заработано 496 рублей.")
             self.task("exit_mine")
-        elif self.stage == "exit_mine" and self.interior and api.pickup_interact.call_count == 7:
+            self.pickup(917, 1318, "exit_mine.walk")
+        elif self.stage == "exit_mine" and self.interior and api.SendPickup.call_count == 8:
+            api.SendPickup.assert_called_with(917)
             assert self.at("exit_mine.walk")
             self.transfer(0, "enter_return_car.walk")
         elif self.stage == "exit_mine" and self.at("enter_return_car.walk"):
-            self.task("enter_return_car")
+            if self.phone(("Алло! Ну как, ручонки с коленками", "Ладно, возвращайся,")):
+                self.task("enter_return_car")
         elif self.stage == "enter_return_car" and self.seat:
-            self.task("return_final")
-        elif self.stage == "return_final" and api.pickup_interact.call_count == 8:
+            if self.phone(("Алло! Учти, что работы у нас разной много.",
+                           "Да и где потратить заработанное", "Хочешь тебе — машина,")):
+                self.task("return_final")
+        elif self.stage == "return_final" and api.pickup_interact.call_count == 4:
             assert self.seat == 0 and self.at("return_final.walk")
-            self.done = True
-        if self.done or self.state["ticks"] >= 2200:
+            if not self.dialog:
+                self.show_dialog("Награда", 'Вы получили награду за прохождение этапа обучения:\n1. Кейс "Бомжа"',
+                                 "Отлично", "")
+            elif api.SendDialogResponse.call_count == 6:
+                self.dialog = None
+                self.task("gift")
+                self.ui(127, o=1, pg=1, tab=1, cdata=[dict(id=k, n=1) for k in range(1, 5)])
+                self.gift = "card"
+        elif self.stage == "gift":
+            self.gift_step()
+        if self.done or self.state["ticks"] >= 2600:
             signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
 
@@ -448,7 +580,7 @@ def check(case):
           patch.object(Bot, "_start_window_title_updater"),
           patch("story_transport.time", clock), patch.object(rakbot, "time", clock),
           patch("story_actions.time", clock), patch("story_interfaces.time", clock),
-          patch("story_shop.time", clock),
+          patch("story_shop.time", clock), patch("story_work.time", clock),
           patch.object(BotAPI, "connect", connect), patch.object(BotAPI, "is_connected", return_value=True),
           patch.object(Bot, "_load_scripts"), patch.object(Bot, "close"),
           patch("socket.socket.connect", side_effect=AssertionError),
@@ -469,7 +601,14 @@ def check(case):
             assert json.loads(expected)["password"] not in json.dumps(info)
             if trip:
                 assert trip.done, (trip.stage, state["position"], info["story_action_status"], info["tutorial_trace"][-4:])
-                print("worker trip including 24/7, medkit, inventory close, exit, calls and return to Slava OK")
+                report = slava_report(info)
+                assert report["story_progress"]["completed"] and report["reward_verified"], report
+                assert report["story_styling"]["closed"] and report["story_medkit_result"]["confirmed"]
+                work = report["story_work"]
+                assert work["station_call_complete"] and work["fuel_canister_requested"] and work["repair_hint_closed"]
+                assert work["fuel_liters"] == 5 and work["fuel_cost"] == 125
+                assert work["ore_delivered_kg"] == work["shift_ore_kg"] == 7 and work["shift_rubles"] == 496
+                print("worker trip OK: 24/7, medkit, paint, calls, fuel, mine, return and verified test payout")
                 return
             assert state["responses"] == [7, 11], info["tutorial_trace"][-12:]
             state["api"].sendchat.assert_not_called()

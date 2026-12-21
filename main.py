@@ -1,5 +1,6 @@
 import asyncio
 from html import escape
+from io import BytesIO
 import json
 import logging
 import math
@@ -16,7 +17,9 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import rakbot
-from story_log import format_story_log
+from story_diagnostic import SlavaDiagnostic, TERMINAL, test_endpoint
+from story_log import format_story_log, route_line
+from story_report import slava_report
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import local_test, configured_test
 
@@ -438,16 +441,19 @@ async def show_settings(update, context, toggle=False, tutorial_toggle=False):
     message += "\nВ режиме «Авто» " + ("включён сюжет" if tutorial else "включён пропуск обучения")
     message += "\nКнопка «Дядя Слава» в главном меню всегда запускает сюжет."
     message += "\nИзменение применяется к следующему запуску, текущие подключения не меняются."
-    markup = keyboard([
+    rows = [
         [("Прокси: " + ("🟢 ВКЛ" if enabled else "⚪ ВЫКЛ"), "settings:proxy")],
         [("✏️ Адрес прокси", "settings:proxy_address")],
         [("🔍 Проверить прокси", "settings:proxy_check")],
         [("🧪 Тестовый прокси", "settings:proxy_local")],
         [("Сюжет в «Авто» · " + ("🟢 ВКЛ" if tutorial else "⚪ ВЫКЛ"), "settings:tutorial")],
         [("📝 Тексты", "settings:texts")],
-        [("↩ Назад", "menu")],
-    ])
-    await show_screen(update, message, reply_markup=markup)
+    ]
+    if test_endpoint():
+        message += "\n«Тест Дяди Славы» запустит один новый аккаунт без прокси и автотекста на тестовом сервере."
+        rows.append([("🧪 Тест Дяди Славы", "test:slava")])
+    rows.append([("↩ Назад", "menu")])
+    await show_screen(update, message, reply_markup=keyboard(rows))
 
 
 def menu():
@@ -709,9 +715,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                     state = read_state(entry)
                     if state in ("authenticated", "submitted"):
                         break
-                    if state in ("timeout", "closed", "error", "registration_required", "nickname_taken",
-                                 "connection_failed", "disconnected", "stopped", "handshake_timeout",
-                                 "connection_rejected", "transport_error", "server_timeout"):
+                    if state in TERMINAL:
                         await stop_process(entry)
                         break
                     if asyncio.get_running_loop().time() >= deadline:
@@ -733,6 +737,71 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
         await publish("Ошибка очереди запуска")
     finally:
         accounts.clear()
+
+
+async def begin_slava_test(update, context):
+    endpoint = test_endpoint()
+    if not endpoint:
+        await show_screen(update, "Проверьте BOT_TUTORIAL_TEST_ENDPOINT в настройках хостинга.", reply_markup=menu())
+        return
+    if running(context):
+        await show_screen(update, "Сначала остановите запущенные RakBot.", reply_markup=menu())
+        return
+    context.user_data.clear()
+    shared = context.bot_data
+    stop_messages(shared)
+    bots(context).clear()
+    shared.update(batch=secrets.token_hex(4), batch_total=1, batch_attempted=0, stop_launch=False)
+    shared["launch_task"] = asyncio.create_task(run_slava_test(shared, update.effective_chat, endpoint))
+    await show_screen(update, "Тест Дяди Славы · один новый аккаунт, до 20 минут. "
+                      "После остановки пришлю slava_test.json.", reply_markup=menu())
+
+
+async def run_slava_test(shared, chat, endpoint):
+    """A single opt-in test shares status and cancellation with normal batches."""
+    clock = asyncio.get_running_loop().time
+    monitor = SlavaDiagnostic(clock())
+    entry = None
+    result = None
+    try:
+        resources = resource_snapshot(shared)
+        if shared["stop_launch"] or endpoint != test_endpoint():
+            result = "cancelled"
+        elif resources is not None and resources[-1] == 0:
+            result = "insufficient_memory"
+        else:
+            ip, port = endpoint
+            nick = rakbot.random_nick(ip, port, set())
+            shared["batch_attempted"] = 1
+            process, status = await asyncio.to_thread(rakbot.launch, ip, port, nick, "auto", None, None, True)
+            entry = {"process": process, "status": status, "nick": nick, "endpoint": f"{ip}:{port}",
+                     "proxy": False, "tutorial_enabled": True, "story": True, "registering": True}
+            shared["bots"][1] = entry
+            while result is None:
+                now = clock()
+                monitor.observe(read_status(entry), now)
+                result = monitor.outcome(now, stopped=shared["stop_launch"], exited=process.poll() is not None)
+                if result is None:
+                    await asyncio.sleep(1)
+    except Exception as exc:
+        logging.getLogger(__name__).error("Slava test failed: %s", type(exc).__name__)
+        result = "error"
+    finally:
+        if entry is not None:
+            try:
+                await stop_process(entry)
+                monitor.observe(read_status(entry), clock())
+            except (OSError, TimeoutExpired):
+                result = "stop_error"
+    report = monitor.report(result)
+    document = BytesIO(json.dumps(report, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    caption = (f"Тест Дяди Славы · {result}\nПоследнее задание — {monitor.task or 'не получено'}.\n"
+               + ("Изменение баланса за обучение подтверждено." if monitor.reward_verified else
+                  "Начисление денег за обучение не подтверждено."))
+    try:
+        await chat.send_document(document=document, filename="slava_test.json", caption=caption)
+    except TelegramError:
+        logging.getLogger(__name__).warning("Could not deliver Slava test report")
 
 
 async def cancel_launch(shared):
@@ -780,12 +849,15 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE, pag
     await show_screen(update, body, reply_markup=keyboard(rows))
 
 
-def bot_keyboard(context, number, entry):
+def bot_keyboard(context, number, entry, *, show_report=False):
     prefix = f"{context.bot_data['batch']}:{number}"
     rows = [[("🔄 Обновить", f"b:{prefix}:status"), ("📋 Логи", f"b:{prefix}:logs")],
             [("🎮 Управление", f"b:{prefix}:control")]]
     if entry.get("tutorial_enabled"):
-        rows.append([("ЛОГ" if entry.get("story") else "📋 Этапы обучения", f"b:{prefix}:tutorial")])
+        story_buttons = [("ЛОГ" if entry.get("story") else "📋 Этапы обучения", f"b:{prefix}:tutorial")]
+        if show_report:
+            story_buttons.append(("📥 Отчёт JSON", f"b:{prefix}:report"))
+        rows.append(story_buttons)
     if entry["process"].poll() is None:
         active = context.bot_data.get("message_bot") == number and message_running(context.bot_data)
         rows.append([(("⏹ Стоп автотекста" if active else "▶ Автотекст"), f"b:{prefix}:autotext")])
@@ -871,9 +943,15 @@ def tutorial_summary(details, enabled):
             lines.append(str(details.get("story_action_status") or action)[:300])
     else:
         lines.append("Этап: " + action)
+    route = route_line(details) if enabled else ""
+    if route and route not in lines:
+        lines.append(route)
     trace = details.get("tutorial_trace") or []
     if enabled and trace:
-        lines.append("Последнее событие: " + " ".join(str(trace[-1]).split())[:250])
+        event = " ".join(str(trace[-1]).split())[:250]
+        if route and event == "Движение завершено: arrived":
+            event = "Достигнута точка маршрута"
+        lines.append("Последнее событие: " + event)
     return "\n".join(lines)
 
 
@@ -1272,6 +1350,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await accept_password(update, context, None)
     elif action in ("settings", "settings:proxy", "settings:tutorial"):
         await show_settings(update, context, toggle=(action == "settings:proxy"), tutorial_toggle=(action == "settings:tutorial"))
+    elif action == "test:slava":
+        await begin_slava_test(update, context)
     elif action == "settings:proxy_address":
         context.user_data.clear()
         context.user_data["step"] = "proxy_address"
@@ -1317,12 +1397,23 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         handler = {"status": status_command, "logs": logs_command, "stop": stop_command}.get(parts[3])
         if parts[3] in ("control", "text", "buttons", "interfaces", "chat", "walk", "halt", "coords", "character", "players", "inventory", "dialog") and len(parts) == 4:
             await show_control(update, context, parts[2], parts[3])
-        elif parts[3] == "tutorial" and len(parts) == 4:
+        elif parts[3] in ("tutorial", "report") and len(parts) == 4:
             entry = selected_bot(context, context.args)
-            if entry is None:
-                await show_screen(update, "Бот не найден.", reply_markup=menu())
+            if not entry or not entry.get("tutorial_enabled"):
+                await show_screen(update, "Бот с включённым обучением не найден.", reply_markup=menu())
                 return
             details = read_status(entry)
+            if parts[3] == "report":
+                if not isinstance(details, dict) or not details:
+                    await show_screen(update, "Данных для отчёта пока нет.",
+                                      reply_markup=bot_keyboard(context, int(parts[2]), entry, show_report=True))
+                    return
+                report = slava_report(details)
+                document = BytesIO(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8"))
+                await update.effective_chat.send_document(
+                    document=document, filename="slava_report.json",
+                    caption=f"Дядя Слава · бот #{int(parts[2])} · последний снимок без данных аккаунта")
+                return
             trace = details.get("tutorial_trace") or []
             if entry.get("story"):
                 info = dict(entry, online=world_evidence(details), server_queue=details.get("server_queue"),
@@ -1330,7 +1421,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 body = format_story_log(int(parts[2]), info, details, entry["process"].poll() is None)
             else:
                 body = tutorial_summary(details, True) + "\n\n" + "\n".join(str(line) for line in reversed(trace[-30:]))
-            await show_long_screen(update, "📋 Дядя Слава — этапы", body, bot_keyboard(context, int(parts[2]), entry))
+            await show_long_screen(update, "📋 Дядя Слава — этапы", body,
+                                   bot_keyboard(context, int(parts[2]), entry, show_report=True))
         elif parts[3] == "autotext" and len(parts) == 4:
             await toggle_messages(update, context, parts[2])
         elif handler and len(parts) == 4:

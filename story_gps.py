@@ -10,6 +10,7 @@ DRIVE_TASKS = frozenset({"drive_shop", "drive_style", "drive_fuel", "leave_fuel"
                          "drive_arzamas", "drive_mine", "return_final"})
 
 MAX_SEGMENT = 25.0
+CHECKPOINT_RANGE = 40.0
 MAX_HEIGHT = 4.0
 ARRIVAL = 1.0
 
@@ -60,7 +61,8 @@ class GPSFeed:
         goal = self.checkpoint
         if goal is None and len(icons) == 1:
             goal = icons[0]
-        return {"stage":self.stage, "goal":goal, "race":self.race, "race_radius":self.race_radius,
+        return {"stage":self.stage, "goal":goal, "checkpoint":self.checkpoint,
+                "race":self.race, "race_radius":self.race_radius,
                 "ambiguous": self.checkpoint is None and len(icons)>1}
 
 class LiveGPSDriver:
@@ -68,6 +70,8 @@ class LiveGPSDriver:
         self.stage = None
         self.current = None
         self.expected = None
+        self.checkpoints = set()
+        self.regular = False
         self.reached = False
         self.radius = ARRIVAL
         self.move_id = None
@@ -89,6 +93,8 @@ class LiveGPSDriver:
             self.stop(api)
             self.stage = stage
             self.current = self.expected = self.goal = None
+            self.checkpoints.clear()
+            self.regular = False
             self.reached = False
             self.radius = ARRIVAL
             self.failed = None
@@ -112,7 +118,14 @@ class LiveGPSDriver:
             return None
         self.goal = point(live.get("goal"))
         race = live.get("race")
-        if not race:
+        checkpoint = point(live.get("checkpoint"))
+        # A nearby ordinary checkpoint can supply one short step outside a
+        # recording. A destination icon alone is never a road instruction.
+        if race and checkpoint and checkpoint != point(race[0]):
+            self.stop(api)
+            self.status = "GPS: жду однозначную дорожную метку"
+            return None
+        if not race and not checkpoint:
             if self.current is not None and not self.reached:
                 if math.dist(position, self.current) <= self.radius:
                     self.reached = True
@@ -122,25 +135,38 @@ class LiveGPSDriver:
             self.status = ("GPS: метка назначения получена; дорожные точки не переданы"
                            if self.goal is not None else "GPS: ожидание дорожной метки")
             return None
-        target, hint = map(point, race)
+        target, hint = map(point, race) if race else (checkpoint, None)
         radius = live.get("race_radius", ARRIVAL)
         radius = min(5.0, max(ARRIVAL, radius)) if type(radius) in (int,float) and math.isfinite(radius) else ARRIVAL
         if target is None:
             return self._fail(api,"GPS: некорректная дорожная метка")
+        distance = math.dist(position, target)
+        # The game may display the final destination before issuing nearby
+        # checkpoints. Ignore that distant pin without poisoning the next step.
+        if not race and (distance > CHECKPOINT_RANGE or abs(position[2]-target[2]) > MAX_HEIGHT):
+            self.stop(api)
+            self.status = "GPS: жду контрольную точку рядом с автомобилем"
+            return None
         if self.current != target:
             if self.current is not None:
                 if not self.reached and math.dist(position,self.current)>self.radius:
                     return self._fail(api,"GPS: новая метка до достижения предыдущей")
-                if self.expected is None or math.dist(target,self.expected)>2.0:
+                if not self.regular and (
+                        self.expected is None or math.dist(target,self.expected)>2.0):
                     return self._fail(api,"GPS: нарушен порядок дорожных меток")
+            if not race:
+                if target in self.checkpoints:
+                    return self._fail(api, "GPS: повтор старой контрольной точки")
+                self.checkpoints.add(target)
             self.stop(api)
             self.current, self.expected, self.reached = target, hint, False
+            self.regular = not race
             self.radius = radius
         # A repeated update may supply the next waypoint. Never drive to it
         # until it becomes the current checkpoint on the server.
         elif hint is not None:
             self.expected = hint
-        distance = math.dist(position,target)
+            self.regular = False
         if distance <= ARRIVAL:
             self.stop(api)
             if not self.reached:
@@ -150,7 +176,7 @@ class LiveGPSDriver:
             return None
         if self.reached:
             return self._fail(api,"GPS: автомобиль удалился от достигнутой метки")
-        if distance > MAX_SEGMENT or abs(position[2]-target[2]) > MAX_HEIGHT:
+        if race and (distance > MAX_SEGMENT or abs(position[2]-target[2]) > MAX_HEIGHT):
             return self._fail(api,"GPS: нет безопасного короткого дорожного участка")
         active = api.getbottargetposition()
         if self.owned:

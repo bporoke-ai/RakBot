@@ -1,9 +1,13 @@
 """Parking and the assigned tutorial car. Never choose the nearest arbitrary vehicle."""
 import math
+import re
 import time
+from dataclasses import dataclass
 
 from story_gps import point
+from story_guard import task_key
 from story_kiosk import START
+from story_reference_routes import tracks
 from story_routes import routes
 from story_shop import parking_marker
 
@@ -15,6 +19,58 @@ ENGINE_PROMPT_DELAY = 4.53
 SHOP_STOP_DELAY = 0.63
 # Standing position at the parking prompt in the first recording.
 PARKING = (2747.40, -2424.43, 21.83)
+PARK_AT = {"leave_fuel": "pull_out", "canister": "pull_out",
+           "enter_mine": "mine_park", "return_final": "home_park"}
+
+
+@dataclass(frozen=True)
+class EnginePrompt:
+    interface: int
+    kind: int
+    source: int | None
+    button: int
+    starts_engine: bool
+
+    def send(self, api):
+        if self.interface == 65:
+            return api.send_call_notification_response(notification_type=self.kind, button=1)
+        return api.send_notification_response(c=13, notification_type=self.kind,
+                                              notification_s=self.source, button=self.button)
+
+
+def engine_prompt(interface, data):
+    """Recognize the two tutorial UI formats without accepting stop or purchase prompts."""
+    kind = data.get("t")
+    if (data.get("o") != 1 or data.get("c") or type(kind) is not int or not 0 <= kind <= 255
+            or any(k in data for k in ("cost", "price", "currency"))):
+        return None
+    if interface == 13:
+        label = task_key(data.get("k"))
+        text = task_key(data.get("i"))
+        source, button = data.get("s"), data.get("b")
+        if type(source) is not int or type(button) is not int or not 0 <= button < 2**31:
+            return None
+        # The existing tutorial banner takes a standard acknowledgement, then /e.
+        if kind == 5 and label == ">>" and text == "двигатель автомобиля выключен":
+            return EnginePrompt(13, 1, source, button, False) if -1 <= source < 2**31 else None
+        if not 0 <= source < 2**31:
+            return None
+    elif interface == 65:
+        label = task_key(data.get("b"))
+        text = task_key(data.get("s")) or task_key(data.get("h"))
+        source, button = None, 1
+    else:
+        return None
+    text = text.strip(" !?.")
+    off = re.fullmatch(r"(?:двигатель|мотор)(?: автомобиля)? (?:выключен|заглушен|не работает)", text)
+    start = re.fullmatch(r"(?:хотите |нужно |необходимо )?(?:завести|заведите|запустить|запустите|включить) "
+                         r"(?:двигатель|мотор)(?: автомобиля)?", text)
+    if not (off or start):
+        return None
+    if label not in {"да", "завести", "запустить", "включить", "→", "➜", "➤", "›", "»", ">", "стрелка"}:
+        if not off or label != "продолжить":
+            return None
+    return EnginePrompt(interface, kind, source, button, label != "продолжить")
 
 
 def position_of(vehicle):
@@ -43,12 +99,28 @@ class StoryTransport:
         self.return_state = "жду машину"
         self.driver_confirmed_at = None
         self.engine_prompt_seen = False
+        self.engine_offer = None
+        self.engine_notice_sent = False
         self.engine_sent_at = None
         self.engine_status = None
         self.engine_error = None
         self.shop_stop_at = None
         self.parking_since = None
         self.left_at = None
+        self.stopped = None
+
+    def observe_engine(self, stage, interface, data):
+        """Record only a live prompt. Dispatch runs on the worker after driver sync."""
+        if interface not in (13, 65) or self.engine_notice_sent or self.engine_sent_at is not None:
+            return
+        if stage not in ENGINE_STAGES:
+            self.engine_offer = None
+            return
+        prompt = engine_prompt(interface, data)
+        if prompt:
+            self.engine_offer = (stage, prompt, time.monotonic())
+        elif self.engine_offer and self.engine_offer[1].interface == interface:
+            self.engine_offer = None
 
     def first_engine(self, api, stage):
         """Gate both GPS and recorded driving. /e toggles, so never retry blindly."""
@@ -77,6 +149,22 @@ class StoryTransport:
                 self.driver_confirmed_at = None
                 return "Двигатель · нет соединения с игрой"
             now = time.monotonic()
+            offer, self.engine_offer = self.engine_offer, None
+            if offer and offer[0] == stage and now - offer[2] <= 10:
+                prompt = offer[1]
+                self.engine_notice_sent = True
+                if prompt.starts_engine:
+                    # A second /e after an affirmative start button would turn it off.
+                    self.engine_sent_at = now
+                try:
+                    if prompt.send(api) is False:
+                        raise ValueError("rejected")
+                except Exception as exc:
+                    self.engine_error = "Двигатель · ошибка ответа на уведомление · " + type(exc).__name__
+                    return self.engine_error
+                self.engine_status = ("Двигатель · запуск подтверждён кнопкой" if prompt.starts_engine
+                                      else "Двигатель · предупреждение закрыто")
+                return self.engine_status
             if self.driver_confirmed_at is None or (stage == "start_engine" and not self.engine_prompt_seen):
                 self.driver_confirmed_at = now
             if stage == "start_engine":
@@ -94,9 +182,9 @@ class StoryTransport:
             self.engine_status = f"Машина ID {self.car[0]} · за рулём, команда /e отправлена"
             return self.engine_status
         if stage == "start_engine":
-            return "Двигатель · /e отправлена, жду задание ехать в 24/7"
+            return "Двигатель · жду задание ехать в 24/7"
         if time.monotonic() - self.engine_sent_at < 1:
-            return "Двигатель · /e отправлена, жду перед выездом"
+            return "Двигатель · жду перед выездом"
         return None
 
     def parking(self, actions, api, stand, checkpoint, icons, interact):
@@ -107,13 +195,13 @@ class StoryTransport:
             return
         pins = nearby_pins(pos, checkpoint, icons)
         if point(stand):
-            pins = {p for p in pins if math.dist(p[:2], stand[:2]) > 3}
+            pins = {p for p in pins if math.dist(p[:2], stand[:2]) > 4}
         recorded = point(stand) and math.dist(stand, START) <= 3
         at_bay = not pins and math.dist(pos, PARKING) <= 0.45
-        if at_bay or (recorded and math.dist(pos, PARKING) <= 25):
-            target = PARKING
-        elif len(pins) == 1:
+        if len(pins) == 1 and (not recorded or math.dist(next(iter(pins)), PARKING) <= 4):
             target = pins.pop()
+        elif at_bay or (not pins and recorded and math.dist(pos, PARKING) <= 25):
+            target = PARKING
         else:
             actions.status = "Парковка · жду метку задания"
             return
@@ -218,15 +306,17 @@ class StoryTransport:
         if stage not in ENTER_CAR or "drive" in actions.sent or api.getbottargetposition() is not None:
             return
         pos = point(api.getbotposition())
-        if not pos or api.getbotinterior() != 0:
+        if not pos or api.getbotinterior() != 0 or api.getbotsyncstate() != "onfoot" or not current():
             return
         vehicles = api.getallvehicles()
+        if not isinstance(vehicles, dict):
+            return
         pins = nearby_pins(pos, checkpoint, icons)
         matches = []
         for key, vehicle in vehicles.items():
             location = position_of(vehicle)
-            if (type(key) is not int or key <= 0 or not location or math.dist(pos, location) > 20
-                    or abs(pos[2] - location[2]) > 3 or vehicle.get("vehicle_id") != key):
+            if (type(key) is not int or not 0 < key < 65535 or not location or math.dist(pos, location) > 40
+                    or abs(pos[2] - location[2]) > 4 or vehicle.get("vehicle_id") != key):
                 continue
             if self.car is not None:
                 if (key, vehicle.get("model_id")) != self.car:
@@ -235,11 +325,13 @@ class StoryTransport:
                 marked = any(math.dist(location, p) <= 2.5 for p in pins)
                 spawned = (self.before_call is not None and key not in self.before_call
                            and math.dist(pos, location) <= 8)
-                # A fresh call can briefly have no icon. Accept only a new
-                # vehicle at the filmed parking bay after a successful call.
-                recorded = (not pins and spawned and actions.parking_called
-                            and math.dist(location, routes()["drive_shop.vehicle"]["points"][0]) <= 1.5)
-                if not (marked or recorded) or (self.before_call is not None and not spawned):
+                # A fresh call can briefly have no icon. At the recorded spawn
+                # insist on the exact bay. Other spawns still require a unique
+                # new arrival after the confirmed free rental.
+                at_bay = math.dist(location, routes()["drive_shop.vehicle"]["points"][0]) <= 1.5
+                unmarked = (not pins and spawned and actions.parking_called
+                            and (at_bay or math.dist(pos, PARKING) > 40))
+                if not (marked or unmarked) or (self.before_call is not None and not spawned):
                     continue
             else:
                 continue
@@ -307,6 +399,23 @@ class StoryTransport:
         return self.exit(actions, api)
 
     def exit(self, actions, api):
+        if "leave_car" in actions.sent:
+            return
+        route = PARK_AT.get(actions.stage)
+        if route:
+            here = point(api.getbotposition())
+            if (not self.driving_assigned(api) or api.getbotinterior() != 0
+                    or api.getbottargetposition() is not None or not here
+                    or math.dist(here, tracks()[route]["points"][-1]) > 4):
+                self.stopped = None
+                actions.status = "Жду остановки сюжетной машины на парковке"
+                return
+            now = time.monotonic()
+            if not self.stopped or self.stopped[0] != route or math.dist(here, self.stopped[1]) > 0.5:
+                self.stopped = route, here, now
+            if now - self.stopped[2] < 1:
+                actions.status = "На парковке · жду полной остановки перед выходом"
+                return
         current = api.getbotvehicle()
         if (self.car and isinstance(current, dict) and current.get("vehicle_id") == self.car[0]
                 and current.get("seat_id") == 0 and api.getbottargetposition() is None):
