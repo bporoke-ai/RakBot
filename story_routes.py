@@ -9,7 +9,7 @@ from game_interaction import sync_standing
 from slava_routes import segment_projection
 from story_gps import point
 
-# Preserve the short step over the curb in front of 24/7.
+# Reach the shop threshold before waiting for a transfer.
 DOOR_TOLERANCE = 0.10
 ENTRY_LEGS = {"drive_shop.walk", "enter_shop.walk", "enter_mine.walk"}
 # A phone call may leave the exit caption up throughout the walk to the car.
@@ -20,10 +20,28 @@ INDOOR_LEGS = EXIT_LEGS | {"medkit_buy.walk", "repair_buy.walk", "uniform.walk",
                             "dig.walk", "deliver_ore.walk", "quit_mine.walk"}
 
 
+def _subdivide(leg):
+    """Split long RakSAMP segments without rounding or skipping their endpoints."""
+    points, times = leg["points"], leg["pcap_seconds"]
+    steps, seconds = [points[0]], [times[0]]
+    for i, (start, end) in enumerate(zip(points, points[1:])):
+        count = math.ceil(math.dist(start, end) / leg["max_step"])
+        for j in range(1, count):
+            fraction = j / count
+            steps.append([a + (b - a) * fraction for a, b in zip(start, end)])
+            seconds.append(times[i] + (times[i + 1] - times[i]) * fraction)
+        steps.append(end)
+        seconds.append(times[i + 1])
+    leg["points"], leg["pcap_seconds"] = steps, seconds
+
+
 @lru_cache(maxsize=1)
 def routes():
-    # Keep the full frame exports out of worker memory.
-    return json.loads(Path(__file__).with_suffix(".json").read_text(encoding="utf-8"))
+    legs = json.loads(Path(__file__).with_suffix(".json").read_text(encoding="utf-8"))
+    for leg in legs.values():
+        if "max_step" in leg:
+            _subdivide(leg)
+    return legs
 
 
 def join_index(pos, points, vehicle, door=False):
@@ -198,12 +216,13 @@ class RecordedRoute:
         pos = point(api.getbotposition())
         points = leg["points"]
         if key in ("drive_shop.vehicle", "drive_style.vehicle"):
-            # A live parking icon often becomes a door icon as soon as the
-            # car reaches the bay. Do not drive back to the recorded stop.
+            # Keep the parking target when its icon changes to the shop door.
+            # At the garage the preceding command can still have an ID on
+            # the tick when the engine has already reached its target.
             if (pos and parking_target and math.dist(pos, points[-1]) <= 15
-                    and (key == "drive_shop.vehicle" or self.move_id is None)
                     and math.dist(pos, parking_target) <= 15
-                    and abs(pos[2] - parking_target[2]) <= 3):
+                    and abs(pos[2] - parking_target[2]) <= 3
+                    and (key == "drive_shop.vehicle" or api.getbottargetposition() is None)):
                 self.parking = parking_target
             if self.parking is not None:
                 points = points[:-1] + [self.parking]

@@ -92,11 +92,10 @@ class ShopTests(unittest.TestCase):
         self.assertEqual(leg["part"], 1)
         self.assertEqual((leg["pcap_seconds"][0], leg["pcap_seconds"][-1]), (215.977, 270.282))
         drive = leg["points"]
-        self.assertEqual(len(drive), 117)
-        self.assertEqual(drive[0], [2750.61, -2419.57, 20.89])
-        self.assertEqual(drive[-1], [2306.45, -1918.27, 21.03])
-        self.assertEqual(self.door, (2310.22, -1911.56, 22.01))
-        self.assertEqual(routes()["medkit_buy.walk"]["points"][-1], [1546.73, 415.36, 1001.04])
+        self.assertEqual(drive[0], [2750.61, -2419.57, 20.90])
+        self.assertEqual(drive[-1], [2307.31, -1918.29, 21.04])
+        self.assertEqual(self.door, (2310.625, -1911.559448, 22.008751))
+        self.assertEqual(routes()["medkit_buy.walk"]["points"][-1], [1547.1553955, 414.3533325, 1001.0393066])
         for key in ("drive_shop.walk", "medkit_buy.walk"):
             self.assertEqual(routes()[key]["part"], 1)
         self.assertEqual(ShopVisit("drive_shop", position=drive[-1], goal=(2307.18, -1918.46, 21)).door,
@@ -345,7 +344,7 @@ class ShopTests(unittest.TestCase):
         details = {"story_shop": self.visit.snapshot(), "story_progress": {"stage_id": "drive_shop"},
                    "story_action_status": status, "character": {"position": self.door, "interior": 0}}
         log = format_story_log(1, {"online": True}, details, True)
-        for word in ("у метки входа", "интерьер 0", "вход не подтверждён", "14 с", "0.00 м", "2310.22"):
+        for word in ("у метки входа", "интерьер 0", "вход не подтверждён", "14 с", "0.00 м", "2310.62"):
             self.assertIn(word, log)
         self.assertNotIn("Поиск у двери", log)
         self.assertNotIn("пикап", log.lower())
@@ -438,9 +437,11 @@ class ShopTests(unittest.TestCase):
         path = RecordedRoute()
         self.api.getbotsyncstate.return_value = "onfoot"
         self.api.MoveToCoord.return_value = 43
-        self.api.getbotposition.return_value = (2308.67, -1911.48, 21.85)
+        points = routes()["drive_shop.walk"]["points"]
+        self.api.getbotposition.return_value = points[-3]
         path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
-        self.assertEqual(self.api.MoveToCoord.call_args.args, (2309.08, -1911.49, 22.01))
+        self.assertEqual(self.api.MoveToCoord.call_args.args, tuple(points[-2]))
+        self.assertGreater(points[-2][2], points[-3][2])
         self.api.getbotposition.return_value = self.api.MoveToCoord.call_args.args
         self.visit.prepare(self.api, "drive_shop", self.api.getbotposition(), goal=None)
         path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
@@ -491,8 +492,9 @@ class ShopTests(unittest.TestCase):
             self.api.MoveToCoord.assert_not_called()
             for t in (10, 11, 12, 13, 14, 30, 90):
                 step(t)
-        self.assertEqual([list(c.args) for c in self.api.MoveToCoord.call_args_list],
-                         routes()["drive_shop.walk"]["points"][-5:])
+        points = routes()["drive_shop.walk"]["points"]
+        bend = points.index([2307.830811, -1913.868652, 21.852501])
+        self.assertEqual([list(c.args) for c in self.api.MoveToCoord.call_args_list], points[bend:])
         self.assertEqual(path.finish, "door")
         self.api.SendPickup.assert_not_called()
         self.api.pickup_interact.assert_not_called()
@@ -628,7 +630,8 @@ class ShopTests(unittest.TestCase):
         path = RecordedRoute()
         self.api.MoveToCoord.return_value = 32
         self.visit.retried = self.visit.stepping_back = True
-        for pos, goal in [((2306.45, -1912.08, 21.85), self.door), ((2309.08, -1911.49, 22.01), None)]:
+        points = routes()["drive_shop.walk"]["points"]
+        for pos, goal in [(points[-4], self.door), (points[-2], None)]:
             self.api.getbotposition.return_value = pos
             self.assertIsNone(self.visit.prepare(self.api, "drive_shop", pos, goal=goal, route=path))
         path.tick(self.api, "drive_shop", True, None, door_target=self.door)

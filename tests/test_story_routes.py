@@ -1,5 +1,7 @@
 """Recorded paths must stay local and must not advance the quest by themselves."""
+import json
 import math
+from pathlib import Path
 import unittest
 from unittest.mock import Mock
 
@@ -7,7 +9,10 @@ from story_actions import StoryActions
 from story_gps import DRIVE_TASKS, LiveGPSDriver
 from story_log import format_story_log
 from story_guard import MILESTONES
+from story_interfaces import SHOP_CALL_POINT
 from story_routes import INDOOR_LEGS, RecordedRoute, routes
+from story_shop import FIRST_DOOR, MEDKIT_COUNTER, SHOP_EXIT
+from story_styling import GARAGE
 
 CAR = (17, 1)
 
@@ -65,8 +70,39 @@ class TestRecordedRoute(unittest.TestCase):
                 driving = key.endswith(".vehicle")
                 self.assertLessEqual(math.dist(a, b), 10 if driving else 4, key)
                 self.assertLessEqual(abs(a[2] - b[2]), 2.2 if driving else 1.6, key)
-        self.assertEqual(routes()["drive_shop.walk"]["points"][-1], [2310.22, -1911.56, 22.01])
+        self.assertEqual(routes()["drive_shop.walk"]["points"][-1], list(FIRST_DOOR))
         self.assertEqual(routes()["return_final.walk"]["points"][-1], [2749.35, -2441.55, 21.81])
+
+    def test_raksamp_waypoints_survive_subdivision_and_movement_in_order(self):
+        raw = json.loads((Path(__file__).resolve().parents[1] / "story_routes.json").read_text(encoding="utf-8"))
+        for key, count in (("drive_shop.vehicle", 26), ("drive_shop.walk", 3), ("drive_style.vehicle", 32)):
+            with self.subTest(key=key):
+                anchors = raw[key]["points"]
+                self.assertEqual(len(anchors), count)
+                stage, mode = key.split(".")
+                api, runner = Client(key), RecordedRoute()
+                for _ in routes()[key]["points"]:
+                    runner.tick(api, stage, True, CAR, door_target=FIRST_DOOR if mode == "walk" else None)
+                    if runner.finish:
+                        break
+                    api.arrive()
+                self.assertEqual(runner.finish, raw[key]["finish"])
+                visited = [anchors[0]] + [list(xyz) for _, xyz in api.moves]
+                self.assertEqual(visited, routes()[key]["points"])
+                cursor = 0
+                for a, b in zip(anchors, anchors[1:]):
+                    end = visited.index(b, cursor + 1)
+                    for p in visited[cursor + 1:end]:
+                        self.assertAlmostEqual(math.dist(a, p) + math.dist(p, b), math.dist(a, b))
+                    cursor = end
+                self.assertEqual(cursor, len(visited) - 1)
+        self.assertEqual(raw["drive_shop.vehicle"]["points"][21], list(SHOP_CALL_POINT))
+        self.assertEqual(raw["drive_shop.walk"]["points"], [
+            [2305.692871, -1917.777710, 21.852501], [2307.830811, -1913.868652, 21.852501], list(FIRST_DOOR)])
+        self.assertEqual(raw["drive_style.vehicle"]["points"][0], [2307.605, -1917.152, 21.036])
+        self.assertEqual(raw["drive_style.vehicle"]["points"][-1], [2313.583, -2607.240, 21.007])
+        self.assertEqual(routes()["medkit_buy.walk"]["points"][-1], list(MEDKIT_COUNTER))
+        self.assertEqual(routes()["exit_shop.walk"]["points"], [list(MEDKIT_COUNTER), list(SHOP_EXIT)])
 
     def test_all_legs_in_order(self):
         self.assertEqual({key.split(".")[0] for key in routes() if key.endswith(".vehicle")}, DRIVE_TASKS)
@@ -101,6 +137,26 @@ class TestRecordedRoute(unittest.TestCase):
         self.assertEqual(api.target, target)
         runner.tick(api, None, False, CAR)
         self.assertEqual(api.stops, [1, 2])
+
+    def test_garage_marker_applies_between_commands_and_stays_fixed_in_motion(self):
+        api = Client("drive_style.vehicle")
+        points = routes()["drive_style.vehicle"]["points"]
+        runner = RecordedRoute()
+        api.pos = points[-3]
+        runner.tick(api, "drive_style", True, CAR)
+        self.assertEqual(api.target, tuple(points[-2]))
+        api.arrive()
+        runner.tick(api, "drive_style", True, CAR, parking_target=GARAGE)
+        self.assertEqual(api.target, GARAGE)
+        moved = (GARAGE[0] + 2, *GARAGE[1:])
+        runner.tick(api, "drive_style", True, CAR, parking_target=moved)
+        self.assertEqual(runner.goal, GARAGE)
+        self.assertEqual(api.target, GARAGE)
+        api.arrive()
+        runner.tick(api, "drive_style", True, CAR)
+        self.assertEqual(runner.finish, "wait")
+        self.assertEqual(api.pos, GARAGE)
+        self.assertIsNone(api.target)
 
     def test_transfer_cancels_active_door_movement_in_either_event_order(self):
         for key, new_interior, position in (

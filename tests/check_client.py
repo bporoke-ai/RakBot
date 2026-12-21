@@ -18,8 +18,10 @@ from slava_routes import ALTERNATE_SPAWN, ROUTES, SpawnApproach
 from story_kiosk import KioskRun, PATH
 from story_routes import INDOOR_LEGS, RecordedRoute, routes
 from story_guard import MILESTONES
+from story_interfaces import SHOP_CALL_POINT
 from story_shop import MEDKIT_COUNTER, SECOND_DOOR, SHOP_EXIT
 from story_station import PUMP
+from story_styling import GARAGE
 
 
 def check_movement(Bot):
@@ -107,6 +109,8 @@ class StoryTrip:
         self.dialog = None
         self.car = dict(vehicle_id=9, model_id=1, **dict(zip("xyz", routes()["drive_shop.vehicle"]["points"][0])))
         self.fleet = {}
+        self.parking = (2308.2, -1920.1, 21.04) if early_boarding else routes()["drive_shop.vehicle"]["points"][-1]
+        self.garage = GARAGE if early_boarding else routes()["drive_style.vehicle"]["points"][-1]
         self.pickups = {}
         self.inv_opened = None
         self.hint_opened = None
@@ -138,6 +142,10 @@ class StoryTrip:
 
     def board(self, key, seat_id=0):
         assert seat_id == 0 and key in (0, 9)
+        if self.stage in ("enter_style_car", "drive_style"):
+            assert math.dist(self.state["position"], self.parking) <= 3
+        if not key and self.stage == "drive_shop":
+            assert math.dist(self.state["position"], self.parking) < 0.18
         self.seat = key
         if key:
             self.state["position"] = tuple(self.car[k] for k in "xyz")
@@ -275,6 +283,7 @@ class StoryTrip:
             if self.sent(114) == [{"c": 1}] * 4:
                 if self.early_boarding and self.seat:
                     self.task("drive_style")
+                    self.events.emit("onSetMapIcon", api, 1, self.garage, 85, 0)
                 elif not self.early_boarding and self.at("drive_style.walk"):
                     assert self.seat == 0
                     self.task("drive_style")
@@ -298,7 +307,7 @@ class StoryTrip:
             return
         if not self.conversation(4, ("Цвет посолидней подбери", "Мокрый асфальт", "У молодежи модный")):
             return
-        if not self.paint_opened and self.at("drive_style.vehicle"):
+        if not self.paint_opened and math.dist(self.state["position"], self.garage) <= 0.18:
             self.paint_opened = True
             self.ui(13, o=1, i="Прогресс сохранён", t=3, s=-1, b=0)
             self.ui(28, o=1, m=200, n="Нива", w=0, s=485, j=0)
@@ -370,7 +379,9 @@ class StoryTrip:
             self.events.emit("OnSetRaceCheckpoint", api, 0, routes()["drive_shop.vehicle"]["points"][-1],
                              (0, 0, 0), 2)
         elif self.stage == "drive_shop":
-            if not self.drive_call and self.state["position"][0] < 2240:
+            at_call = (math.dist(self.state["position"], SHOP_CALL_POINT) < 0.5
+                       if self.early_boarding else self.state["position"][0] < 2240)
+            if not self.drive_call and at_call:
                 self.drive_call = True
                 self.ui(39, c=1)
                 self.ui(65, o=1, t=3, h="Дядя Слава", b="Ответить")
@@ -381,6 +392,8 @@ class StoryTrip:
             elif self.sent(114) and not self.hud_restored:
                 self.hud_restored = True
                 self.task("drive_shop")
+                if self.early_boarding:
+                    self.events.emit("onSetMapIcon", api, 1, self.parking, 85, 0)
             elif self.at("drive_shop.walk"):
                 api.sendchat.assert_called_once_with("/e")
                 assert self.sent(114) == [{"c": 1}]

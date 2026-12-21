@@ -99,7 +99,7 @@ class ShopVisit:
         self.door = tuple(routes()[entrance + ".walk"]["points"][-1])
         self.arrived = None
         self.inside = False
-        self.pin_visible = self.pin_seen = False
+        self.pin_visible = False
         self.progress_saved = False
         self.retried = False
         self.entry_requested = False
@@ -111,19 +111,17 @@ class ShopVisit:
         # GPS can replace the parking marker with the door after the car stops.
         if self.entrance != "drive_shop":
             return
-        recorded = routes()["drive_shop.walk"]["points"][-1]
         visible = (point(goal) is not None and math.dist(goal, FIRST_DOOR) <= 4
                    and abs(goal[2] - FIRST_DOOR[2]) <= 1.6)
         if self.pin_visible != visible:
             self.note("Получена метка двери 24/7" if visible else "Метка двери снята, жду переноса")
         if visible:
-            self.pin_seen = True
             if self.arrived is not None and (not self.pin_visible or
                                              (position and math.dist(position, goal) > DOOR_TOLERANCE)):
                 self.arrived = None
                 self.note("Метка двери уточнена после остановки")
             self.door = tuple(goal)
-        elif (goal and self.arrived is None and position and math.dist(position, recorded) > 15
+        elif (goal and self.arrived is None and position and math.dist(position, FIRST_DOOR) > 15
               and math.dist(position, goal) <= 15 and abs(position[2] - goal[2]) < 3):
             self.door = (*goal[:2], position[2])
         self.pin_visible = visible
@@ -156,16 +154,6 @@ class ShopVisit:
         # In the capture the pin disappears 2.003 s before the interior arrives.
         # Stop a retreat if the game accepted the door, but let the final
         # inward step reach the marker even on the second approach.
-        # The two recorded entrances differ by 40 cm. If no icon ever
-        # appeared, take the last step to the RakSAMP threshold once.
-        if (self.entrance == stage == "drive_shop" and not self.pin_seen and not self.progress_saved
-                and self.arrived is not None and not self.retried and time.monotonic() - self.arrived >= ENTRY_WAIT
-                and math.dist(pos, self.door) <= DOOR_TOLERANCE and math.dist(pos, FIRST_DOOR) < 1
-                and api.getbottargetposition() is None):
-            self.door = FIRST_DOOR
-            self.retried = True
-            self.arrived = None
-            self.note("Метка не появилась, делаю последний шаг к порогу 24/7")
         can_retry = self.pin_visible and not self.progress_saved and stage == self.entrance
         if self.stepping_back and math.dist(pos, self.door) >= 2.5:
             self.stepping_back = False

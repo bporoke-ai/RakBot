@@ -4,7 +4,7 @@ import math
 from story_gps import point
 from story_guard import task_key
 
-GARAGE = (2314.32, -2607.41, 20.98)
+GARAGE = (2314.316650390625, -2607.40625, 20.975709915161133)
 # The recorded black preset is quoted at zero. Field m on opening is the balance.
 BLACK = "FF000000"
 LINES = {

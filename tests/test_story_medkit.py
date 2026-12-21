@@ -67,7 +67,8 @@ class Visit(unittest.TestCase):
     def test_park_near_current_icon_then_accept_door_even_if_checkpoint_lingers(self):
         feed = GPSFeed()
         feed.enter("drive_shop")
-        pin = (2307.31, -1918.29, 21.04)
+        # A live parking icon can differ from the recorded stop.
+        pin = (2306.45, -1918.27, 21.03)
         feed.set_checkpoint(pin)
         feed.set_icon(1, marker(pin))
         api = self.api
@@ -104,9 +105,10 @@ class Visit(unittest.TestCase):
                 car.exit_at_shop(self.actions, self.api, pin)
         self.api.setbotvehicle.assert_called_once_with(0)
 
-    def test_last_step_to_raksamp_threshold_only_when_no_marker_ever_appeared(self):
+    def test_no_extra_step_at_raksamp_threshold_without_a_marker(self):
         visit = ShopVisit("drive_shop")
         pos = visit.door
+        self.assertEqual(pos, FIRST_DOOR)
         self.api.getbotposition.return_value = pos
         self.api.getbotinterior.return_value = 0
         with patch("time.monotonic", return_value=0) as now:
@@ -114,7 +116,9 @@ class Visit(unittest.TestCase):
             now.return_value = 10.1
             visit.prepare(self.api, "drive_shop", pos)
             self.assertEqual(visit.door, FIRST_DOOR)
-            self.assertIsNone(visit.arrived)
+            self.assertEqual(visit.arrived, 0)
+            self.assertFalse(visit.retried)
+        self.api.MoveToCoord.assert_not_called()
         self.api.SendPickup.assert_not_called()
 
     def test_only_an_unambiguous_live_counter_changes_the_walk(self):
