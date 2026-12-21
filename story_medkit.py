@@ -1,9 +1,10 @@
 """The first 24/7 inventory exchange, adapted from blackhubadmin-pixel/raksamp."""
+import math
 import time
 
 MEDKIT_ID = 22
 MEDKIT_HOLD = 1.8
-MEDKIT_EXIT_DELAY = 3.0
+MEDKIT_EXIT_DELAY = 5 * 60
 INVENTORY_WAIT = 10.0
 
 
@@ -71,18 +72,31 @@ class MedkitUse:
         self.notice = False
         self.advanced = False
         self.exit_after = None
+        self.close_sent = False
+        self.close_error = False
+        self.close_confirmed = False
 
     @property
     def ready_to_exit(self):
-        return self.advanced and self.exit_after is not None and time.monotonic() >= self.exit_after
+        return (self.advanced and self.close_sent and (self.close_confirmed or not self.close_error)
+                and self.exit_after is not None and time.monotonic() >= self.exit_after)
+
+    def close_inventory(self, api):
+        if self.close_sent:
+            return
+        self.close_sent = True
+        try:
+            ok = api.session.send_json(33, {"t": 16}, packet_name="interface_inventory_close")
+        except Exception:
+            ok = False
+        self.close_error = not ok
 
     def observe(self, api, stage, notice):
         if stage not in ("medkit_use", "exit_shop"):
             return
         self.notice = self.notice or notice
         self.advanced = self.advanced or stage == "exit_shop"
-        # The game dismisses the inventory itself. Start one pause on the
-        # first confirmation, even if the quest HUD arrives before the notice.
+        # A late quest, duplicate notice or inventory close must not reset the wait.
         if self.exit_after is None and (self.notice or self.advanced):
             self.exit_after = time.monotonic() + MEDKIT_EXIT_DELAY
         hp = read_health(api)
@@ -93,13 +107,19 @@ class MedkitUse:
         result = [f"Аптечка · слот {self.slot}"]
         if self.notice:
             result.append("игра подтвердила применение")
-        if self.exit_after is not None:
-            remaining = self.exit_after - time.monotonic()
-            if remaining > 0:
-                result.append(f"пауза перед выходом из 24/7 · осталось {remaining:.1f} с")
+        now = time.monotonic()
+        if self.exit_after is not None and now < self.exit_after:
+            minutes, seconds = divmod(math.ceil(self.exit_after - now), 60)
+            result.append(f"до выхода из 24/7 · {minutes:02d}:{seconds:02d}")
+        if self.close_confirmed:
+            result.append("игра подтвердила закрытие инвентаря")
+        elif self.close_error:
+            result.append("не удалось закрыть инвентарь")
+        elif self.close_sent:
+            result.append("отправлено закрытие инвентаря")
         if self.advanced:
             result.append("получено задание на выход")
-        elif time.monotonic() - self.requested_at >= INVENTORY_WAIT:
+        elif not self.notice and now - self.requested_at >= INVENTORY_WAIT:
             result.append("задание не сменилось, повтор отключён")
         else:
             result.append("жду смены задания")
