@@ -1,7 +1,64 @@
 """Данные последнего отчёта игрового процесса."""
 import math
 from story_gps import point
+from story_reference import reference_matches
+from story_reference_routes import tracks
+from story_report import STAGES, finish_evidence, money_verified, route_evidence, work_evidence
 from transport_diagnostics import reliability_label
+
+
+def route_line(details):
+    route = route_evidence(details)
+    index, total = route.get("index", 0), route.get("total", 0)
+    if not 1 <= index <= total:
+        return ""
+    if "reference" in route:
+        name = tracks()[route["reference"]]["name"]
+    else:
+        name = "По маршруту"
+    label = f"{name} · точка {index}/{total}"
+    if "remaining" in route:
+        label += f" · осталось {route['remaining']:.1f} м"
+    return label
+
+
+def video_lines(details):
+    progress = details.get("story_progress") or {}
+    recording = STAGES.get(progress.get("stage_id"))
+    if recording and not progress.get("blocked") and not progress.get("unmapped"):
+        seconds = recording["seconds"]
+        yield f"Запись RakBot · {recording['clip']} · {seconds // 60}:{seconds % 60:02d}"
+    matches = reference_matches(details.get("tutorial_task"))
+    if matches:
+        yield "Возможные места в 39074.mp4 · " + " / ".join(
+            f"{m['at_seconds'] // 60}:{m['at_seconds'] % 60:02d} — {m['description']}" for m in matches)
+
+
+def evidence_lines(details):
+    work = work_evidence(details)
+    if "fuel_liters" in work and "fuel_cost" in work:
+        yield f"Квитанция АЗС · {work['fuel_liters']} л за {work['fuel_cost']} руб."
+    elif "fuel_requested_liters" in work:
+        yield f"АЗС · запрошено {work['fuel_requested_liters']} л, квитанции пока нет"
+    if work.get("canister_next_task"):
+        yield "После канистры получено задание войти в магазин"
+    if work.get("repair_next_task"):
+        yield "После ремкомплекта получено задание выйти из магазина"
+    if work.get("repair_hint_closed"):
+        yield "Игра закрыла подсказку о ремкомплекте"
+    if work.get("mine_wait_input") and not work.get("ore_task_seen"):
+        yield "Шахта · нужен ввод на шкале добычи"
+    if "ore_delivered_kg" in work:
+        yield f"На ленту сдано {work['ore_delivered_kg']} кг руды"
+    if "shift_rubles" in work:
+        yield f"По итогам смены заработано {work['shift_rubles']} руб."
+    finish = finish_evidence(details)
+    if finish.get("owned_case_used"):
+        yield "Игра подтвердила списание учебного кейса"
+    if money_verified(finish):
+        yield f"Баланс вырос на {finish['verified_money_delta']} руб. за обучение. Выдача предметов не проверена."
+    elif "award_rubles" in finish:
+        yield f"Награда за обучение · объявлено {finish['award_rubles']} руб., зачисление не подтверждено"
 
 
 def location_lines(details, stage):
@@ -23,14 +80,16 @@ def location_lines(details, stage):
         lines.extend("• " + clean(event, 140) for event in shop.get("events", [])[-5:])
     if pos:
         lines.append(f"Позиция · {coordinates(pos)} · интерьер {character.get('interior', '?')}")
+    gps = details.get("story_gps") or {}
+    if gps.get("ambiguous"):
+        lines.append("GPS · несколько меток, цель не определена")
+    elif (pin := point(gps.get("goal"))):
+        lines.append("Метка GPS · " + coordinates(pin, pos))
     route = details.get("story_route") or {}
     goal = point(route.get("goal"))
-    if goal:
-        left = route.get("remaining")
-        label = f"По маршруту · точка {route.get('index')}/{route.get('total')}"
-        if type(left) in (int, float) and math.isfinite(left):
-            label += f" · осталось {left:.1f} м"
+    if label := route_line(details):
         lines.append(label)
+    if goal:
         lines.append("Конец участка · " + coordinates(goal))
         target = target or point(route.get("target"))
     if target and target != goal:
@@ -96,6 +155,7 @@ def format_story_log(number, info, details, alive, compact=False):
         lines.extend(location_lines(details, p.get("stage_id")))
         if details.get("story_medkit") and details["story_medkit"] != action:
             lines.append(clean(details["story_medkit"], 190))
+        lines.extend(evidence_lines(details))
         if p.get("stage_id") == "kiosk":
             if details.get("story_kiosk"):
                 lines.append(clean(details["story_kiosk"], 190))
@@ -139,6 +199,7 @@ def format_story_log(number, info, details, alive, compact=False):
                 lines.append("Чтение игровых точек завершилось ошибкой " + clean(scan.get("error"), 50))
         if p.get("next_task"):
             lines.append("Следующее задание (по записи): " + clean(p["next_task"], 250))
+        lines.extend(video_lines(details))
         trace = details.get("tutorial_trace")
         if isinstance(trace, list) and trace:
             lines.append("Последние события:")

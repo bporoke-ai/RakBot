@@ -75,6 +75,17 @@ class MineTests(unittest.TestCase):
         a.tick_mine(api,"uniform",[],(0,0,0),True)
         self.assertNotIn(("timing",2),api.calls)
 
+    def test_rejected_hiring_does_not_start_mining(self):
+        api, actions = MineAPI(), StoryActions()
+        api.dialog = dialog("Работа шахтера", "Вы хотите устроиться на работу шахтера?", "Да", "Нет", 0)
+        api.SendDialogResponse = lambda **kwargs: False
+        actions.tick_dialog(api, "uniform", api.dialog)
+        api.state = sample()
+        actions.mine.clock = lambda: 10.01
+        actions.tick_mine(api, "uniform", [], (0, 0, 0), True)
+        self.assertFalse(actions.mine_job_requested)
+        self.assertEqual(api.calls, [])
+
     def test_live_checkpoint_disambiguation(self):
         api=API(); a=StoryActions()
         api.dialog=dialog("Работа шахтера","Вы хотите устроиться на работу шахтера?","Да","Нет",0)

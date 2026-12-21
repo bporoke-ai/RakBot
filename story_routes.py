@@ -8,6 +8,8 @@ from pathlib import Path
 from game_interaction import sync_standing
 from slava_routes import segment_projection
 from story_gps import point
+from story_reference_routes import (AFTER_RIDE, alternative, at_ride_offer, marker_goal,
+                                    ride_offer, steps)
 
 # Preserve the short step over the curb in front of 24/7.
 DOOR_TOLERANCE = 0.10
@@ -67,6 +69,67 @@ class RecordedRoute:
         self.goal = None
         self.awaiting_task = None
         self.parking = None
+        self.reference = self.path = self.marker = None
+        self.offer = self.ride_requested = None
+        self.stopping = False
+
+    def notification(self, data, now):
+        # Replacements and closes invalidate the previously displayed button.
+        self.offer = (ride_offer(data, now) if self.key in AFTER_RIDE
+                      and self.ride_requested is None and self.reference != AFTER_RIDE[self.key]
+                      else None)
+
+    def _ride(self, api, pos, car, current):
+        """Answer the game's ride offer once, then await real position and driver sync."""
+        if self.ride_requested is not None:
+            name = AFTER_RIDE[self.key]
+            if math.dist(pos, steps(name)[0]) > 8 or api.getbottargetposition() is not None:
+                return True
+            self.reference, self.path = name, steps(name)
+            self.ride_requested = self.index = self.goal = self.marker = None
+            self.retries = 0
+            return False
+        offer = self.offer
+        if offer and (not api.is_connected() or not current()):
+            self.offer = None
+            self.stopping = False
+            return True
+        if offer is None or self.clock() >= offer[0] or not at_ride_offer(self.key, pos):
+            self.offer = None
+            self.stopping = False
+            return False
+        target = api.getbottargetposition()
+        if target is not None:
+            if self.stopping:
+                return True
+            if self.move_id is None or not point(target) or math.dist(target, self.requested) > 0.1:
+                self.offer = None
+                return False
+            self.stopping = True
+            self.status = "Маршрут · останавливаюсь перед пропуском поездки"
+            movement, self.move_id = self.move_id, None
+            if api.StopMoveToCoord(movement_id=movement) is False:
+                return self.fail(api, "не удалось остановиться перед пропуском поездки")
+            if api.getbottargetposition() is not None:
+                return True
+        self.stopping = False
+        # Stopping the car can deliver another UI event synchronously.
+        seat = api.getbotvehicle()
+        stopped_at = point(api.getbotposition())
+        if (not current() or self.offer is not offer or self.clock() >= offer[0]
+                or not api.is_connected() or api.getbotinterior() != 0
+                or api.getbotsyncstate() not in ("vehicle", "driver", "invehicle")
+                or not isinstance(seat, dict) or seat.get("vehicle_id") != car[0]
+                or seat.get("seat_id") != 0 or not stopped_at or not at_ride_offer(self.key, stopped_at)):
+            self.offer = None
+            return True
+        self.move_id = self.offer = None
+        self.ride_requested = self.clock()
+        self.status = "Маршрут · жду переноса машины после пропуска поездки"
+        _, kind, notice, button = offer
+        if api.send_notification_response(notification_type=kind, notification_s=notice, button=button) is False:
+            return self.fail(api, "игра отклонила пропуск поездки")
+        return True
 
     def _stop_owned(self, api, movement):
         if movement is not None:
@@ -85,7 +148,7 @@ class RecordedRoute:
             return
         # Door steps are at most 15 m. A local correction is not a transfer.
         changed = type(interior) is int and (interior > 0 if entering else interior == 0)
-        target = self.requested if movement is not None else routes()[self.key]["points"][-1]
+        target = self.requested if movement is not None else self.goal
         if changed or (position is not None and math.dist(position, target) > 15):
             self.transferred = True
             self.finish = None
@@ -95,8 +158,7 @@ class RecordedRoute:
         """Report a recorded stop before the normal interaction at the marker."""
         if self.transferred or self.finish not in ("door", "interact"):
             return False
-        target = routes()[self.key]["points"][-1]
-        return sync_standing(api, target, 0.45, inside=self.key in INDOOR_LEGS)
+        return sync_standing(api, self.goal, 0.45, inside=self.key in INDOOR_LEGS)
 
     def fail(self, api, reason):
         self.failed = True
@@ -108,7 +170,7 @@ class RecordedRoute:
         """Walk back beyond the curb, then follow the same samples to the door."""
         if self.key != "drive_shop.walk" or self.finish != "door" or self.failed or self.move_id is not None:
             return False
-        points = routes()[self.key]["points"]
+        points = self.path
         for index in range(len(points) - 2, -1, -1):
             if 2.5 <= math.dist(position, points[index]) <= 5:
                 self.index = index
@@ -117,9 +179,9 @@ class RecordedRoute:
         return False
 
     def snapshot(self, position):
-        if self.goal is None or self.index is None or self.transferred:
+        if self.goal is None or self.index is None or self.transferred or self.ride_requested is not None:
             return None
-        path = routes()[self.key]["points"]
+        path = self.path
         total = len(path)
         current = min(self.index, total - 1)
         target = self.goal if current == total - 1 else path[current]
@@ -129,10 +191,11 @@ class RecordedRoute:
             # Include bends in the remaining distance, including a moved door pin.
             tail = [pos, *path[current:-1], self.goal]
             left = round(sum(math.dist(a, b) for a, b in zip(tail, tail[1:])), 1)
-        return {"leg": self.key, "index": current + 1, "total": total,
+        return {"leg": self.key, "reference": self.reference, "index": current + 1, "total": total,
                 "target": target, "goal": self.goal, "remaining": left}
 
-    def tick(self, api, stage, ready, car, *, hired=False, door_target=None, parking_target=None, gps=None):
+    def tick(self, api, stage, ready, car, *, hired=False, door_target=None, parking_target=None,
+             gps=None, icons=None, current=lambda: True):
         """Return True while the recording owns movement or its arrival action.
 
         A pause preserves the cursor. A new task or change of transport selects
@@ -155,6 +218,13 @@ class RecordedRoute:
         elif mode == "walk" and stage == "enter_style_car":
             name = "drive_style"
         key = f"{name}.{mode}"
+        if self.ride_requested is not None and self.key == f"{stage}.vehicle":
+            if self.failed:
+                return True
+            if self.clock() - self.ride_requested >= 15:
+                return self.fail(api, "игра не подтвердила перенос машины за 15 с")
+            if mode != "vehicle" or not ready:
+                return True
         # The HUD can show the mine while the driver is still on the ramp.
         # Finish the turn in order, keeping the original movement and cursor.
         if (key == "drive_mine.vehicle" and self.key == "drive_arzamas.vehicle"
@@ -167,6 +237,9 @@ class RecordedRoute:
             self.failed = False
             self.transferred = False
             self.finish = self.status = self.goal = self.parking = None
+            self.reference = self.path = self.marker = None
+            self.offer = self.ride_requested = None
+            self.stopping = False
             self.retries = 0
         leg = routes().get(key)
         if not leg:
@@ -195,7 +268,27 @@ class RecordedRoute:
                 return True
 
         pos = point(api.getbotposition())
-        points = leg["points"]
+        if not pos:
+            self.stop(api)
+            self.status = "Маршрут · жду координаты"
+            return True
+        if key in AFTER_RIDE and self._ride(api, pos, car, current):
+            return True
+        if self.index is None and (not self.reference or self.reference != AFTER_RIDE.get(key)):
+            self.reference, self.path = alternative(key, pos, leg["points"]) or (None, leg["points"])
+        points = self.path
+        if (self.finish is None and door_target is None
+                and not (self.index == len(points) - 1 and self.move_id is not None)):
+            # A crossing can remove or replace the icon in transit. Keep the
+            # dispatched final target stable until the move is confirmed.
+            self.marker = marker_goal(key, icons)
+            if (self.marker and math.dist(points[-2], self.marker) > (20 if vehicle else 5)
+                    and points[-1] != points[-2]):
+                # A moved garage pin can push the final leg past the local
+                # movement limit. Keep the original stop as a waypoint.
+                self.path = points = [*points, points[-1]]
+        if self.marker is not None:
+            points = points[:-1] + [self.marker]
         if key == "drive_shop.vehicle":
             # A live parking icon often becomes a door icon as soon as the
             # car reaches the bay. Do not drive back to the recorded stop.
@@ -212,10 +305,6 @@ class RecordedRoute:
             if self.finish and pos and math.dist(pos, door_target) > DOOR_TOLERANCE:
                 self.index = len(points) - 1
                 self.finish = None
-        if not pos:
-            self.stop(api)
-            self.status = "Маршрут · жду координаты"
-            return True
         if self.finish:
             if self.awaiting_task:
                 self.status = self.awaiting_task
@@ -295,7 +384,7 @@ class RecordedRoute:
             # MoveToCoord measures metres per 200 ms sync tick. Derive a local
             # pace from adjacent samples and cap it at the client's normal pace.
             delay = 1.1 if vehicle else 0.5
-            if self.index > 0 and not last_step:
+            if self.index > 0 and not last_step and not self.reference and self.index < len(leg["pcap_seconds"]):
                 times = leg["pcap_seconds"]
                 dt = times[self.index] - times[self.index - 1]
                 if dt > 0:

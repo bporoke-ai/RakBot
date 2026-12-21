@@ -189,6 +189,11 @@ class MedkitUse:
             ok = False
         self.close_error = not ok
 
+    def snapshot(self):
+        return {"slot": self.slot, "confirmed": self.notice, "advanced": self.advanced,
+                "close_sent": self.close_sent, "close_error": self.close_error,
+                "before": self.before, "after": self.after}
+
     def observe(self, api, stage, notice):
         if stage not in ("medkit_use", "exit_shop"):
             return None
@@ -275,8 +280,10 @@ def dialog_choice(stage, dialog, food_max_cost=100):
     if (stage == "parking" and title == "вызов транспорта" and first == "выбрать"
             and style in (2, 4, 5)):
         rows = body.splitlines()[int(style == 5):]
+        # RakSAMP also receives a tabular list without a separate action column.
         options = [i for i, row in enumerate(rows) if re.fullmatch(
-            r"(?:\d+[.)]? )?ласточка дяди славы бесплатно вызвать", clean(row))]
+            r"(?:\d+[.)]? )?(?:'ласточка дяди славы'|'ласточка' дяди славы|ласточка дяди славы)"
+            r" бесплатно(?: вызвать)?", clean(row))]
         return {"r": 1, "l": options[0]} if len(options) == 1 else None
     if stage in BUY_TASKS and title == SHOP_TITLE and first == "купить" and style in (2,4,5):
         rows = body.replace("\r\n","\n").split("\n")
@@ -309,10 +316,11 @@ def dialog_choice(stage, dialog, food_max_cost=100):
                 clean(body))):
             return {"r":1,"i":""}
     if style == 0 and stage == "uniform" and title == "работа шахтера":
-        if first == "да" and second == "нет" and "устроиться" in clean(body) and "шахтер" in clean(body):
+        if first == "да" and second == "нет" and clean(body).rstrip("?") == "вы хотите устроиться на работу шахтера":
             return {"r":1,"i":""}
-    if style == 0 and stage in ("deliver_ore","quit_mine") and title == "рабочий день - завершен":
-        if first == "хорошо" and "рабочий день" in clean(body):
+    if (style == 0 and stage in ("deliver_ore", "quit_mine")
+            and title.replace("–", "-").replace("—", "-") == "рабочий день - завершен"):
+        if first == "хорошо" and not second and "рабочий день был завершен" in clean(body):
             return {"r":1,"i":""}
     if style == 0 and title == "награда" and first == "отлично":
         if (stage in ("return_final", "gift") and "награду за прохождение этапа обучения" in clean(body)
@@ -328,26 +336,30 @@ def foreman_answer(stage, npc):
     name, body, buttons = npc
     if clean(name) != "прораб - кириллыч" or not isinstance(buttons, (list, tuple)):
         return None
-    text = clean(body)
+    text = clean(re.sub(r"</?font\b[^>]*>", "", str(body), flags=re.I))
     if any(skip_label(x) for x in (name, body)) or any(
         not isinstance(b, dict) or skip_label(b.get("text")) for b in buttons):
         return None
     labels = [clean(b.get("text")) for b in buttons]
+    keys = [b.get("key") for b in buttons]
+    if any(type(k) is not int or k < 0 for k in keys) or len(set(keys)) != len(keys):
+        return None
     wanted = None
     if stage in ("enter_mine", "uniform"):
         if labels == ["да"] and "устрою экскурсию" in text:
             wanted = "да"
-        elif labels == ["за работу"] and "за работу" in text:
+        elif labels == ["за работу"] and ("за работу" in text or
+                text.startswith("ладно... думаю я тебе все доходчиво объяснил,")):
             wanted = "за работу"
-        elif labels == ["далее"] and text:
+        elif labels == ["далее"] and text.startswith((
+                "во-первых, тебе нужно переодеться", "здесь тебе и предстоит попотеть",
+                "после того как выкопал руду")):
             wanted = "далее"
     elif stage == "quit_mine" and len(labels) == 2 and set(labels) == {"уволиться", "остаться"}:
         if "хочешь уволиться" in text:
             wanted = "уволиться"
     if wanted is not None:
-        b = buttons[labels.index(wanted)]
-        if type(b.get("key")) is int and b["key"] >= 0:
-            return b["key"]
+        return keys[labels.index(wanted)]
     return None
 
 
@@ -401,6 +413,7 @@ class StoryActions:
         self.route = None
         self.gps = LiveGPSDriver()
         self.mine = MineController()
+        self.mine_job_requested = False
         self.fuel_requested = False
         self.answered_dialog = None
         self.parking_called = False
@@ -529,6 +542,8 @@ class StoryActions:
                 self.answered_dialog = dict(dialog)
                 if stage == "parking" and key == "dialog":
                     self.parking_called = True
+                elif stage == "uniform" and key == "dialog":
+                    self.mine_job_requested = True
             return result
         return self._once(key, respond, label, dialog_hint=(key == "food_hint"))
 
@@ -699,11 +714,11 @@ class StoryActions:
             return result
         return self._once(key, use_once, f"Использование · {name}, слот {slot}")
 
-    def tick_food(self, api, stage, menu):
+    def tick_food(self, api, stage, menu, *, story=False):
         if self.disconnected or stage != "kiosk" or not isinstance(menu, list):
             return None
         self.enter(stage)
-        choice = food_choice(menu, self.config.get("food_max_cost", 100))
+        choice = food_choice(menu, self.config.get("food_max_cost", 100), story=story)
         if choice is None:
             self.status = "Киоск · нет подходящей еды с ID и ценой в пределах лимита"
             return None
@@ -750,8 +765,15 @@ class StoryActions:
         elif pending_dialog:
             self.tick_dialog(api, "kiosk", dialog)
         elif run.open or (not run.closed and notice_at is not None):
-            if run.rows is not None:
-                self.tick_food(api, "kiosk", run.rows)
+            if run.compact_balance is not None:
+                item_id = run.compact_order(self.config.get("food_max_cost", 100))
+                if item_id is not None and self.config.get("food_client_choice") is not None:
+                    self._once("food_buy", lambda: self.send_food(api, item_id),
+                               "Киоск · чай из каталога клиента")
+                else:
+                    self.status = "Киоск · проверьте баланс, лимит и настройки каталога"
+            elif run.rows is not None:
+                self.tick_food(api, "kiosk", run.rows, story=run.story)
             elif now - (run.opened_at if run.open else notice_at) < 3:
                 self.status = ("Киоск · меню открыто, жду список блюд" if run.open else
                                "Киоск · игра предложила выбрать еду, жду список")
@@ -1020,7 +1042,7 @@ class StoryActions:
         """Continue the mining portion only after the actual hiring dialog.
         A server task transition, never a timer, authorizes delivery.
         """
-        if self.disconnected or stage != "uniform" or "dialog" not in self.sent_by_stage.get("uniform", set()):
+        if self.disconnected or stage != "uniform" or not self.mine_job_requested:
             return None
         get_state = getattr(api, "get_story_mine_state", None)
         state = get_state() if callable(get_state) else None

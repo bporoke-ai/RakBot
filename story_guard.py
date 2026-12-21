@@ -12,8 +12,22 @@ MILESTONES = tuple(json.loads(Path(__file__).with_name("story_video_stages.json"
 def task_key(text):
     return normalize(text).replace("ё", "е").replace("’", "'").replace("“", "'").replace("”", "'")
 
+# Keep aliases scoped to quest captions. Menu labels and NPC choices are
+# validated separately and must not be made equivalent by these aliases.
+TASK_ALIASES = {
+    "сесть в ласточку дяди славы": "сесть в 'ласточку' дяди славы",
+    "сядьте в автомобиль": "сесть в автомобиль",
+    "сдайте руду на пункт": "сдайте руду на ленту",
+    "сдать руду на пункт": "сдайте руду на ленту",
+    "сдать руду на ленту": "сдайте руду на ленту",
+}
+
 OPTIONAL_TASKS = {
-    "start_engine": ({"enter_first"}, ("Заведите двигатель автомобиля", "Завести мотор")),
+    "start_engine": ({"enter_first"}, (
+        "Заведите двигатель автомобиля", "Завести двигатель автомобиля",
+        "Заведите двигатель", "Завести двигатель", "Запустите двигатель автомобиля",
+        "Запустить двигатель автомобиля", "Запустите двигатель", "Запустить двигатель",
+        "Завести автомобиль", "Завести мотор")),
     # This same caption is also used after the second shop and after the mine.
     "enter_style_car": ({"exit_shop"}, ("Сесть в автомобиль",)),
     "canister_use": ({"canister", "enter_shop"}, ("Использовать канистру с бензином", "Заправить автомобиль из канистры")),
@@ -24,6 +38,7 @@ class StoryGuard:
     def __init__(self, *, allow_kiosk_start=False):
         self.allow_kiosk_start = allow_kiosk_start
         self.completed = False
+        self.completion_seen = False
         self.index = -1
         self.blocked = None
         self.last_task = ""
@@ -49,6 +64,7 @@ class StoryGuard:
             return
         self.optional_stage = None
         anchor = MILESTONES[self.index]["id"]
+        key = TASK_ALIASES.get(key, key)
         key = key.replace("магазин 24/7", "магазин '24/7'").replace("магазина 24/7", "магазина '24/7'")
         if key == "отправьтесь в магазин '24/7'":
             key = "отправиться в магазин '24/7'"
@@ -84,7 +100,7 @@ class StoryGuard:
         else:
             self.unmapped = key
 
-    def confirm_completion(self, text):
+    def confirm_completion(self, text, *, claiming=False):
         """Only the final game message can complete a full, ordered run."""
         if self.index != len(MILESTONES) - 1 or not self.allowed:
             return False
@@ -92,8 +108,15 @@ class StoryGuard:
         if value not in {"ты успешно завершил стартовое обучение",
                          "поздравляем! ты успешно завершил стартовое обучение"}:
             return False
-        self.completed = True
-        return True
+        self.completion_seen = True
+        self.completed = not claiming
+        return self.completed
+
+    def finish_claim(self):
+        if self.completion_seen and self.allowed:
+            self.completed = True
+            return True
+        return False
 
     @property
     def allowed(self):

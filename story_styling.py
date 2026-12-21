@@ -4,18 +4,34 @@ import math
 from story_gps import point
 from story_guard import task_key
 
-GARAGE = (2314.32, -2607.41, 20.98)
+GARAGE = (2314.316650390625, -2607.40625, 20.975709915161133)
 # The recorded black preset is quoted at zero. Field m on opening is the balance.
 BLACK = "FF000000"
+# These five calls follow the garage. The two boarding captions are identical
+# on screen, but StoryGuard distinguishes the two conversations by stage.
+LATE_LINES = {
+    "leave_fuel": ("алло! ну что, на месте?", "тогда канистру прикупи", "а, и ремонтный набор не забудь"),
+    "enter_second_car": ("алло! слушай, а как у тебя с деньгами?", "вот что, если хочешь заработать"),
+    "drive_arzamas": ("алло! там на шахте мой приятель работает", "если что, он тебя всегда пристроит",
+                      "хороший бригадир"),
+    "exit_mine": ("алло! ну как, ручонки с коленками", "ладно, возвращайся"),
+    "enter_return_car": ("алло! учти, что работы у нас разной много", "да и где потратить заработанное",
+                         "хочешь тебе — машина"),
+}
+# Short versions in the original RakBot recording occupy the same positions.
+SHORT_LINES = {
+    ("leave_fuel", 0): "ну что, на месте? и даже толкать не пришлось",
+    ("leave_fuel", 2): "и ремонтный набор не забудь",
+    ("enter_second_car", 0): "слушай, а как у тебя с деньгами?",
+    ("enter_second_car", 1): "если хочешь заработать",
+}
 LINES = {
     "drive_shop": ("аккуратней там за рулем",),
     "exit_shop": ("алло! ну что там, жить будешь?", "слушай, раз уж я тебе свою",
                   "сгоняй в сервис и освежи ей краску"),
     "drive_style": ("цвет посолидней подбери", "мокрый асфальт", "у молодежи модный"),
     "after_paint": ("алло! блин, я же совсем забыл!", "там в 'ласточке' бензина", "срочно езжай на заправку"),
-    "leave_fuel": ("ну что, на месте? и даже толкать не пришлось", "тогда канистру прикупи",
-                   "и ремонтный набор не забудь"),
-    "enter_second_car": ("слушай, а как у тебя с деньгами?", "если хочешь заработать"),
+    **LATE_LINES,
 }
 
 
@@ -23,8 +39,14 @@ def line_duration(stage, index, data):
     lines = LINES.get(stage, ())
     text = task_key(data.get("t"))
     seconds = data.get("d")
-    if (index < len(lines) and text.startswith("дядя слава:") and lines[index] in text
-            and type(seconds) in (int, float) and 0 < seconds <= 60):
+    if not (0 <= index < len(lines) and type(seconds) in (int, float) and 0 < seconds <= 60):
+        return None
+    if stage in LATE_LINES:
+        short = SHORT_LINES.get((stage, index))
+        if seconds <= 15 and (text.startswith("дядя слава: " + lines[index])
+                              or (short and text.startswith("дядя слава: " + short))):
+            return seconds
+    elif text.startswith("дядя слава:") and lines[index] in text:
         return seconds
 
 
@@ -64,11 +86,13 @@ class TutorialGarage:
     def palette(self, data, now):
         if not self.arrived:
             return
-        if data.get("c") == 1 or data.get("open") is False:
+        if data.get("c") == 1 or data.get("o") == 0 or data.get("open") is False:
             self.opened = None
             self.closed = self.sent
         elif not self.sent:
-            if data.get("o") == 1 and self.opened is None:
+            # A new full opening can replace a rejected quote. A partial
+            # update can block a purchase but cannot clear that rejection.
+            if data.get("o") == 1 and (self.opened is None or self.blocked):
                 self.opened = now
                 self.blocked = False
             if self.opened is not None and (not black_available(data)
@@ -91,7 +115,7 @@ class TutorialGarage:
         if api.getbotinterior() != 1 or now < opened + 2.6 or api.getbottargetposition() is not None:
             return "Стайлинг · жду загрузки гаража и остановки"
         # Reading the live interior can overlap a close or a quest change.
-        if not current() or self.opened != opened or self.blocked:
+        if not api.is_connected() or not current() or self.opened != opened or self.blocked:
             return "Стайлинг · палитра изменилась"
         # Selection and confirmation are a single action on interface 28.
         self.sent = True

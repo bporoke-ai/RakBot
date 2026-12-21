@@ -330,7 +330,7 @@ class TestRecordedRoute(unittest.TestCase):
         self.assertFalse(runner.tick(api, "uniform", True, CAR, hired=True))
         actions = StoryActions()
         actions.enter("uniform")
-        actions.sent.add("dialog")
+        actions.mine_job_requested = True
         label = dict(text="Место добычи руды", position=(541, 525, 999))
         actions.tick_mine(api, "uniform", [label], api.pos, True, at_dig_site=True)
         self.assertFalse(api.moves)

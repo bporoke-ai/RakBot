@@ -1,5 +1,6 @@
 import asyncio
 from html import escape
+from io import BytesIO
 import json
 import logging
 import math
@@ -16,9 +17,14 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import rakbot
-from story_log import format_story_log
+from story_diagnostic import SlavaDiagnostic, TERMINAL, test_endpoint
+from story_log import format_story_log, route_line
+from story_report import slava_report
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import local_test, configured_test
+
+
+SLAVA_TITLE = "Сюжет Дяди Славы"
 
 
 def allowed(update):
@@ -436,23 +442,26 @@ async def show_settings(update, context, toggle=False, tutorial_toggle=False):
         message += "\nАдрес прокси отсутствует или имеет неверный формат."
     message += "\nАдрес: " + ("сохранён" if proxy_configured() else "не задан")
     message += "\nВ режиме «Авто» " + ("включён сюжет" if tutorial else "включён пропуск обучения")
-    message += "\nКнопка «Дядя Слава» в главном меню всегда запускает сюжет."
+    message += f"\nКнопка «{SLAVA_TITLE}» в главном меню работает независимо от режима «Авто»."
     message += "\nИзменение применяется к следующему запуску, текущие подключения не меняются."
-    markup = keyboard([
+    rows = [
         [("Прокси: " + ("🟢 ВКЛ" if enabled else "⚪ ВЫКЛ"), "settings:proxy")],
         [("✏️ Адрес прокси", "settings:proxy_address")],
         [("🔍 Проверить прокси", "settings:proxy_check")],
         [("🧪 Тестовый прокси", "settings:proxy_local")],
         [("Сюжет в «Авто» · " + ("🟢 ВКЛ" if tutorial else "⚪ ВЫКЛ"), "settings:tutorial")],
         [("📝 Тексты", "settings:texts")],
-        [("↩ Назад", "menu")],
-    ])
-    await show_screen(update, message, reply_markup=markup)
+    ]
+    if test_endpoint():
+        message += "\n«Тест Дяди Славы» запустит один новый аккаунт без прокси и автотекста на тестовом сервере."
+        rows.append([("🧪 Тест Дяди Славы", "test:slava")])
+    rows.append([("↩ Назад", "menu")])
+    await show_screen(update, message, reply_markup=keyboard(rows))
 
 
 def menu():
     return keyboard([
-        [("Дядя Слава", "mode:slava")],
+        [(SLAVA_TITLE, "mode:slava")],
         [("👤 Существующий аккаунт", "mode:existing")],
         [("🤖 Авто", "mode:auto")],
         [("📊 Статус", "status"), ("⏹ Остановить всех", "stop")],
@@ -464,7 +473,29 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update) or update.effective_chat is None or update.effective_chat.type != "private":
         return
     context.user_data.clear()
-    await show_screen(update, "🤖 RakBot\n\nДядя Слава — прохождение сюжета\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n📊 Статус — управление и обучение", reply_markup=menu())
+    await show_screen(update, f"🤖 RakBot\n\n{SLAVA_TITLE} — прохождение обучения\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n📊 Статус — управление и обучение", reply_markup=menu())
+
+
+async def begin_slava_story(update, context):
+    context.user_data.update(step="ip", mode="slava", accounts=[], wizard=secrets.token_hex(4))
+    await show_screen(update, f"{SLAVA_TITLE} · 1 из 3\nВведите IP:порт сервера. Можно отправить IP и порт отдельно.",
+                      reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+
+
+async def ask_slava_count(update, context):
+    data = context.user_data
+    data["step"] = "count"
+    limit = mode_limit("slava")
+    buttons = [(str(i), f"slava-count:{data['wizard']}:{i}") for i in range(1, limit + 1)]
+    prompt = (f"Выберите количество ботов от 1 до {limit} или отправьте число сообщением."
+              if limit > 1 else "На хостинге установлен лимит в одного бота. Нажмите 1 для продолжения.")
+    await show_screen(update, f"{SLAVA_TITLE} · 2 из 3\nСервер {data['ip']}:{data['port']}\n"
+                      f"{prompt}",
+                      reply_markup=keyboard([buttons, [("↩ Отмена", "menu")]]))
+
+
+def slava_account_title(data):
+    return f"{SLAVA_TITLE} · 3 из 3\nБот {len(data['accounts']) + 1} из {data['count']}"
 
 
 async def begin_mode(update, context, mode):
@@ -473,9 +504,7 @@ async def begin_mode(update, context, mode):
         return
     context.user_data.clear()
     if mode == "slava":
-        context.user_data.update(step="ip", mode=mode, accounts=[], wizard=secrets.token_hex(4))
-        await show_screen(update, "Дядя Слава · 1 из 3\nВведите IP:порт сервера. Можно отправить IP и порт отдельно.",
-                          reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+        await begin_slava_story(update, context)
         return
     if mode == "existing":
         context.user_data.update(step="ip", mode=mode, count=1, accounts=[])
@@ -495,8 +524,11 @@ async def next_slava_account(update, context):
         await launch_accounts(update, context)
         return
     data["step"] = "nick"
-    index = len(data["accounts"]) + 1
-    await show_screen(update, f"Дядя Слава · бот {index} из {data['count']}\nВведите отдельный ник в формате Name_Surname.",
+    await show_screen(update, f"{slava_account_title(data)}\n\n"
+                      "Для входа отправьте Nick_Name пароль\n"
+                      "Для регистрации отправьте Nick_Name -\n\n"
+                      "Можно отправить ник и пароль отдельно. "
+                      "Попробую удалить сообщение с паролем. Пароль сохраняется в профиле на хостинге.",
                       reply_markup=keyboard([[("↩ Отмена", "menu")]]))
 
 
@@ -505,7 +537,7 @@ async def set_count(update, context, value):
     limit = mode_limit(data.get("mode"))
     if data.get("step") == "count" and data.get("mode") == "slava":
         if value not in {str(i) for i in range(1, limit + 1)}:
-            await show_screen(update, f"Выберите число ботов от 1 до {limit}.")
+            await ask_slava_count(update, context)
             return
         data["count"] = int(value)
         await next_slava_account(update, context)
@@ -533,7 +565,7 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await receive_control(update, context, value)
     elif data.get("step") == "count":
         await set_count(update, context, value)
-    elif data.get("step") == "ip":
+    elif data.get("step") == "ip" or (data.get("step") == "port" and data["mode"] == "slava" and ":" in value):
         ip_part, separator, port_part = value.partition(":") if data["mode"] == "slava" else (value, "", "")
         try:
             ip = IPv4Address(ip_part.strip())
@@ -551,32 +583,38 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     elif data.get("step") == "port":
         await receive_port(update, context, value)
     elif data.get("step") == "nick":
+        password = None
+        if data["mode"] == "slava":
+            parts = value.split(maxsplit=1)
+            if len(parts) == 2:
+                await delete_password_message(update)
+                if len(value.splitlines()) > 1:
+                    await show_screen(update, "Отправьте данные одного бота в одной строке.")
+                    return
+                value, password = parts
         if len(value) > 20 or not re.fullmatch(r"[A-Za-z]+_[A-Za-z]+", value):
-            await show_screen(update, "Введите ник в формате Name_Surname, до 20 символов:")
+            await show_screen(update, "Введите ник в формате Nick_Name, до 20 символов латиницей.")
             return
         if value.casefold() in {nick.casefold() for nick, _ in data["accounts"]}:
             await show_screen(update, "Этот ник уже выбран. Введите другой ник:")
             return
         data["pending_nick"] = value
         data["step"] = "password"
+        if password is not None:
+            await accept_password(update, context, password)
+            return
         rows = [[("↩ Отмена", "menu")]]
         if rakbot.profile_path(data["ip"], data["port"], value).is_file():
-            rows.insert(0, [("Использовать сохранённый пароль", "saved")])
+            rows.insert(0, [("Использовать сохранённый пароль", saved_password_action(data))])
         prompt = "Введите игровой пароль."
         if data["mode"] == "slava":
-            prompt = f"Введите игровой пароль для {value} или отправьте минус (-) для регистрации нового аккаунта."
+            prompt = (f"{slava_account_title(data)} · {value}\nВведите игровой пароль "
+                      "или отправьте минус (-) для регистрации нового аккаунта.")
         await show_screen(update, prompt + "\nПопробую удалить сообщение после ввода. Пароль сохраняется в профиле на хостинге.",
                           reply_markup=keyboard(rows))
     elif data.get("step") == "password":
-        password = update.effective_message.text
-        try:
-            await update.effective_message.delete()
-        except TelegramError:
-            pass
-        if not password.strip() or len(password) > 128:
-            await update.effective_chat.send_message("Введите непустой пароль длиной не более 128 символов:")
-            return
-        await accept_password(update, context, password)
+        await delete_password_message(update)
+        await accept_password(update, context, update.effective_message.text)
     else:
         await show_screen(update, "Выберите действие:", reply_markup=menu())
 
@@ -594,27 +632,39 @@ async def receive_port(update, context, value):
             used.add(nick.casefold())
             data["accounts"].append((nick, None))
         await launch_accounts(update, context)
+    elif data["mode"] == "slava":
+        await ask_slava_count(update, context)
     else:
         data["step"] = "nick"
-        title = "Дядя Слава · 2 из 3\n" if data["mode"] == "slava" else ""
-        await show_screen(update, title + "Введите ник аккаунта (Name_Surname).",
+        await show_screen(update, "Введите ник аккаунта (Name_Surname).",
                           reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+
+
+def saved_password_action(data):
+    if data["mode"] == "slava":
+        return f"saved:{data['wizard']}:{len(data['accounts'])}"
+    return "saved"
+
+
+async def delete_password_message(update):
+    try:
+        await update.effective_message.delete()
+    except TelegramError:
+        pass
 
 
 async def accept_password(update, context, password):
     data = context.user_data
+    if password is not None and (not password.strip() or len(password) > 128):
+        await show_screen(update, "Введите непустой пароль длиной не более 128 символов.")
+        return
     if data["mode"] == "slava" and password is not None and password.strip() == "-":
         password = "-"
     data["accounts"].append((data.pop("pending_nick"), password))
-    if data["mode"] != "slava":
-        await launch_accounts(update, context)
-    elif "count" in data:
+    if data["mode"] == "slava":
         await next_slava_account(update, context)
     else:
-        data["step"] = "count"
-        buttons = [(str(i), f"slava-count:{data['wizard']}:{i}") for i in range(1, mode_limit("slava") + 1)]
-        await show_screen(update, "Дядя Слава · 3 из 3\nСколько ботов запустить, включая первого? Для каждого следующего понадобится свой ник и пароль или минус.",
-                          reply_markup=keyboard([buttons, [("↩ Отмена", "menu")]]))
+        await launch_accounts(update, context)
 
 
 async def launch_accounts(update, context):
@@ -639,7 +689,7 @@ async def launch_accounts(update, context):
     data.clear()
     shared = context.bot_data
     shared.update(batch_total=count, batch_attempted=0, stop_launch=False)
-    note = ("Дядя Слава · запускаю ботов по очереди\nСтатус → персонаж → ЛОГ покажет текущий этап."
+    note = (f"{SLAVA_TITLE} · запускаю ботов по очереди\nСтатус → персонаж → ЛОГ покажет текущий этап."
             if mode == "slava" else "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.")
     await show_screen(update, note, reply_markup=menu())
     progress = await update.effective_chat.send_message(
@@ -709,9 +759,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                     state = read_state(entry)
                     if state in ("authenticated", "submitted"):
                         break
-                    if state in ("timeout", "closed", "error", "registration_required", "nickname_taken",
-                                 "connection_failed", "disconnected", "stopped", "handshake_timeout",
-                                 "connection_rejected", "transport_error", "server_timeout"):
+                    if state in TERMINAL:
                         await stop_process(entry)
                         break
                     if asyncio.get_running_loop().time() >= deadline:
@@ -733,6 +781,71 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
         await publish("Ошибка очереди запуска")
     finally:
         accounts.clear()
+
+
+async def begin_slava_test(update, context):
+    endpoint = test_endpoint()
+    if not endpoint:
+        await show_screen(update, "Проверьте BOT_TUTORIAL_TEST_ENDPOINT в настройках хостинга.", reply_markup=menu())
+        return
+    if running(context):
+        await show_screen(update, "Сначала остановите запущенные RakBot.", reply_markup=menu())
+        return
+    context.user_data.clear()
+    shared = context.bot_data
+    stop_messages(shared)
+    bots(context).clear()
+    shared.update(batch=secrets.token_hex(4), batch_total=1, batch_attempted=0, stop_launch=False)
+    shared["launch_task"] = asyncio.create_task(run_slava_test(shared, update.effective_chat, endpoint))
+    await show_screen(update, "Тест Дяди Славы · один новый аккаунт, до 20 минут. "
+                      "После остановки пришлю slava_test.json.", reply_markup=menu())
+
+
+async def run_slava_test(shared, chat, endpoint):
+    """A single opt-in test shares status and cancellation with normal batches."""
+    clock = asyncio.get_running_loop().time
+    monitor = SlavaDiagnostic(clock())
+    entry = None
+    result = None
+    try:
+        resources = resource_snapshot(shared)
+        if shared["stop_launch"] or endpoint != test_endpoint():
+            result = "cancelled"
+        elif resources is not None and resources[-1] == 0:
+            result = "insufficient_memory"
+        else:
+            ip, port = endpoint
+            nick = rakbot.random_nick(ip, port, set())
+            shared["batch_attempted"] = 1
+            process, status = await asyncio.to_thread(rakbot.launch, ip, port, nick, "auto", None, None, True)
+            entry = {"process": process, "status": status, "nick": nick, "endpoint": f"{ip}:{port}",
+                     "proxy": False, "tutorial_enabled": True, "story": True, "registering": True}
+            shared["bots"][1] = entry
+            while result is None:
+                now = clock()
+                monitor.observe(read_status(entry), now)
+                result = monitor.outcome(now, stopped=shared["stop_launch"], exited=process.poll() is not None)
+                if result is None:
+                    await asyncio.sleep(1)
+    except Exception as exc:
+        logging.getLogger(__name__).error("Slava test failed: %s", type(exc).__name__)
+        result = "error"
+    finally:
+        if entry is not None:
+            try:
+                await stop_process(entry)
+                monitor.observe(read_status(entry), clock())
+            except (OSError, TimeoutExpired):
+                result = "stop_error"
+    report = monitor.report(result)
+    document = BytesIO(json.dumps(report, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    caption = (f"Тест Дяди Славы · {result}\nПоследнее задание — {monitor.task or 'не получено'}.\n"
+               + ("Изменение баланса за обучение подтверждено." if monitor.reward_verified else
+                  "Начисление денег за обучение не подтверждено."))
+    try:
+        await chat.send_document(document=document, filename="slava_test.json", caption=caption)
+    except TelegramError:
+        logging.getLogger(__name__).warning("Could not deliver Slava test report")
 
 
 async def cancel_launch(shared):
@@ -780,12 +893,15 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE, pag
     await show_screen(update, body, reply_markup=keyboard(rows))
 
 
-def bot_keyboard(context, number, entry):
+def bot_keyboard(context, number, entry, *, show_report=False):
     prefix = f"{context.bot_data['batch']}:{number}"
     rows = [[("🔄 Обновить", f"b:{prefix}:status"), ("📋 Логи", f"b:{prefix}:logs")],
             [("🎮 Управление", f"b:{prefix}:control")]]
     if entry.get("tutorial_enabled"):
-        rows.append([("ЛОГ" if entry.get("story") else "📋 Этапы обучения", f"b:{prefix}:tutorial")])
+        story_buttons = [("ЛОГ" if entry.get("story") else "📋 Этапы обучения", f"b:{prefix}:tutorial")]
+        if show_report:
+            story_buttons.append(("📥 Отчёт JSON", f"b:{prefix}:report"))
+        rows.append(story_buttons)
     if entry["process"].poll() is None:
         active = context.bot_data.get("message_bot") == number and message_running(context.bot_data)
         rows.append([(("⏹ Стоп автотекста" if active else "▶ Автотекст"), f"b:{prefix}:autotext")])
@@ -871,9 +987,15 @@ def tutorial_summary(details, enabled):
             lines.append(str(details.get("story_action_status") or action)[:300])
     else:
         lines.append("Этап: " + action)
+    route = route_line(details) if enabled else ""
+    if route and route not in lines:
+        lines.append(route)
     trace = details.get("tutorial_trace") or []
     if enabled and trace:
-        lines.append("Последнее событие: " + " ".join(str(trace[-1]).split())[:250])
+        event = " ".join(str(trace[-1]).split())[:250]
+        if route and event == "Движение завершено: arrived":
+            event = "Достигнута точка маршрута"
+        lines.append("Последнее событие: " + event)
     return "\n".join(lines)
 
 
@@ -1250,7 +1372,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if action.startswith("count:") and (context.user_data.get("step") != "count" or context.user_data.get("mode") != "auto"):
         await query.answer("Выбор устарел. Откройте /start.", show_alert=True)
         return
-    if action == "saved" and context.user_data.get("step") != "password":
+    use_saved = action == "saved" or action.startswith("saved:")
+    if use_saved and (context.user_data.get("step") != "password" or action != saved_password_action(context.user_data)):
         await query.answer("Кнопка устарела. Откройте /start.", show_alert=True)
         return
     try:
@@ -1266,12 +1389,14 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await set_count(update, context, action.rsplit(":", 1)[1])
     elif action.startswith("count:"):
         await set_count(update, context, action.split(":", 1)[1])
-    elif action == "saved":
+    elif use_saved:
         data = context.user_data
         if data.get("step") == "password" and rakbot.profile_path(data["ip"], data["port"], data["pending_nick"]).is_file():
             await accept_password(update, context, None)
     elif action in ("settings", "settings:proxy", "settings:tutorial"):
         await show_settings(update, context, toggle=(action == "settings:proxy"), tutorial_toggle=(action == "settings:tutorial"))
+    elif action == "test:slava":
+        await begin_slava_test(update, context)
     elif action == "settings:proxy_address":
         context.user_data.clear()
         context.user_data["step"] = "proxy_address"
@@ -1317,12 +1442,23 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         handler = {"status": status_command, "logs": logs_command, "stop": stop_command}.get(parts[3])
         if parts[3] in ("control", "text", "buttons", "interfaces", "chat", "walk", "halt", "coords", "character", "players", "inventory", "dialog") and len(parts) == 4:
             await show_control(update, context, parts[2], parts[3])
-        elif parts[3] == "tutorial" and len(parts) == 4:
+        elif parts[3] in ("tutorial", "report") and len(parts) == 4:
             entry = selected_bot(context, context.args)
-            if entry is None:
-                await show_screen(update, "Бот не найден.", reply_markup=menu())
+            if not entry or not entry.get("tutorial_enabled"):
+                await show_screen(update, "Бот с включённым обучением не найден.", reply_markup=menu())
                 return
             details = read_status(entry)
+            if parts[3] == "report":
+                if not isinstance(details, dict) or not details:
+                    await show_screen(update, "Данных для отчёта пока нет.",
+                                      reply_markup=bot_keyboard(context, int(parts[2]), entry, show_report=True))
+                    return
+                report = slava_report(details)
+                document = BytesIO(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8"))
+                await update.effective_chat.send_document(
+                    document=document, filename="slava_report.json",
+                    caption=f"Дядя Слава · бот #{int(parts[2])} · последний снимок без данных аккаунта")
+                return
             trace = details.get("tutorial_trace") or []
             if entry.get("story"):
                 info = dict(entry, online=world_evidence(details), server_queue=details.get("server_queue"),
@@ -1330,7 +1466,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 body = format_story_log(int(parts[2]), info, details, entry["process"].poll() is None)
             else:
                 body = tutorial_summary(details, True) + "\n\n" + "\n".join(str(line) for line in reversed(trace[-30:]))
-            await show_long_screen(update, "📋 Дядя Слава — этапы", body, bot_keyboard(context, int(parts[2]), entry))
+            await show_long_screen(update, "📋 Дядя Слава — этапы", body,
+                                   bot_keyboard(context, int(parts[2]), entry, show_report=True))
         elif parts[3] == "autotext" and len(parts) == 4:
             await toggle_messages(update, context, parts[2])
         elif handler and len(parts) == 4:
