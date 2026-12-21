@@ -220,22 +220,13 @@ class Visit(unittest.TestCase):
             use = MedkitUse(7, 35)
             now.return_value = 102
             use.observe(self.api, "exit_shop", False)
-            use.close_inventory(self.api)
             self.assertEqual(use.recovery_remaining(), 4.5)
             now.return_value = 106.5
             use.observe(self.api, "exit_shop", True)
             self.assertEqual(use.recovery_remaining(), 0)
             now.return_value = 110
+            self.api.session.send_json.assert_not_called()
             self.assertEqual(use.recovery_remaining(), 0)
-
-    def test_inventory_close_rejection_never_reuses_item(self):
-        medkit = MedkitUse(7, 35)
-        self.api.session.send_json.return_value = False
-        medkit.close_inventory(self.api)
-        medkit.close_inventory(self.api)
-        self.api.session.send_json.assert_called_once_with(33, {"t": 16}, packet_name="interface_inventory_close")
-        self.assertTrue(medkit.close_error)
-        self.api.inventory_action.assert_not_called()
 
     def test_exit_rechecks_id_and_caps_attempts(self):
         door = (1545.22, 416.33, 1001.04)

@@ -1597,13 +1597,6 @@ def worker(profile, mode, tutorial=False):
                                     and tutorial_walk_state != "manual_stage" and video_stage == menus.stage):
                                 if not menus.personal_inventory:
                                     trip_status = "24/7 · жду закрытия другого окна инвентаря"
-                                elif not medkit.close_sent:
-                                    medkit.close_inventory(bot.api)
-                                    trip_status = medkit.describe()
-                                    if shop_visit:
-                                        shop_visit.note(trip_status)
-                                elif medkit.close_error:
-                                    trip_status = "24/7 · закройте инвентарь вручную"
                             if video_stage == "exit_shop" and not trip_status and bot.api.getbotinterior() == 1:
                                 remaining = medkit.recovery_remaining()
                                 if remaining:

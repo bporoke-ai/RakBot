@@ -70,21 +70,9 @@ class MedkitUse:
         self.requested_at = time.monotonic()
         self.notice = False
         self.advanced = False
-        self.close_sent = False
-        self.close_error = False
 
     def recovery_remaining(self):
         return max(0.0, self.requested_at + MEDKIT_RECOVERY - time.monotonic())
-
-    def close_inventory(self, api):
-        if self.close_sent:
-            return
-        self.close_sent = True
-        try:
-            ok = api.session.send_json(33, {"t": 16}, packet_name="interface_inventory_close")
-        except Exception:
-            ok = False
-        self.close_error = not ok
 
     def observe(self, api, stage, notice):
         if stage not in ("medkit_use", "exit_shop"):
@@ -99,10 +87,6 @@ class MedkitUse:
         result = [f"Аптечка · слот {self.slot}"]
         if self.notice:
             result.append("игра подтвердила применение")
-        if self.close_error:
-            result.append("не удалось закрыть инвентарь")
-        elif self.close_sent:
-            result.append("отправлено закрытие инвентаря")
         if self.advanced:
             result.append("получено задание на выход")
         elif time.monotonic() - self.requested_at >= INVENTORY_WAIT:

@@ -233,7 +233,7 @@ class StoryTrip:
                     self.ui(33, o=1, i=0, it=[22, 1, 0, None, ""])
         elif self.stage == "exit_shop" and self.interior:
             elapsed = self.state["ticks"] - self.used_at
-            assert self.sent(33)[1:] == [{"t": 16}]
+            assert len(self.sent(33)) == 1
             if elapsed < 26:  # 6.5 seconds at 4 ticks per second
                 assert self.at("medkit_buy.walk") and not api.SendPickup.called
                 if elapsed == 4:
@@ -572,7 +572,7 @@ def check(case):
             assert json.loads(expected)["password"] not in json.dumps(info)
             if trip:
                 assert trip.done, (trip.stage, state["position"], info["story_action_status"], info["tutorial_trace"][-4:])
-                print(case, "including 24/7, medkit, inventory close, exit, calls and return to Slava OK")
+                print(case, "including 24/7, medkit, automatic inventory close, exit, calls and return to Slava OK")
                 return
             assert state["responses"] == [7, 11], info["tutorial_trace"][-12:]
             state["api"].sendchat.assert_not_called()
