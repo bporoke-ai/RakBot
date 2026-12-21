@@ -98,10 +98,8 @@ class StoryTrip:
     Commands arrive instantly here. The separate movement test exercises
     the PyRakBR motion controller. Purchases and quest results are fixtures.
     """
-    def __init__(self, emitter, state, case):
-        self.early_boarding = case == "trip_early"
-        self.close_first = case == "trip_close_first"
-        self.trade = case == "trip_trade"
+    def __init__(self, emitter, state, *, early_boarding=False):
+        self.early_boarding = early_boarding
         self.events = emitter
         self.state = state
         self.seat = 0
@@ -114,7 +112,6 @@ class StoryTrip:
         self.hint_opened = None
         self.hud_restored = False
         self.used_at = None
-        self.exit_walk_delay = None
         self.drive_call = False
         self.instruction = False
         self.progress = False
@@ -135,8 +132,6 @@ class StoryTrip:
     def move(self, *xyz, mode, **kwargs):
         assert mode == ("vehicle" if self.seat else "walk")
         assert math.dist(xyz, self.state["position"]) <= (11 if self.seat else 5)
-        if self.stage == "exit_shop" and self.interior == 1 and self.exit_walk_delay is None:
-            self.exit_walk_delay = (self.state["ticks"] - self.used_at) * .25
         self.state["position"] = xyz
         return self.state["ticks"] + 1
 
@@ -212,13 +207,7 @@ class StoryTrip:
         elif self.stage == "medkit_use" and "/inv" in commands:
             assert commands == ["/e", "/buy", "/inv"]
             assert self.sent(87) == [{"c": 1}]
-            if self.used_at is not None:
-                # The quest HUD stays hidden until the game receives the close.
-                assert self.close_first and self.at("medkit_buy.walk") and not api.SendPickup.called
-                assert self.sent(33)[1:] == [{"t": 16}], self.sent(33)
-                if self.state["ticks"] - self.used_at >= 2:
-                    self.task("exit_shop")
-            elif self.inv_opened is None:
+            if self.inv_opened is None:
                 assert 2.9 <= (self.state["ticks"] - self.hint_opened) * .25 <= 3.5
                 self.inv_opened = self.state["ticks"]
                 self.ui(39, c=1)
@@ -232,19 +221,9 @@ class StoryTrip:
                     33, self.sent(33)[0], packet_name="interface_medkit_use")
                 api.inventory_action.assert_not_called()
                 self.used_at = self.state["ticks"]
-                if self.early_boarding:
-                    # The client already lost its local open flag before the exit task.
-                    self.ui(33, o=0)
-                else:
+                if not self.early_boarding:
                     self.ui(13, o=1, t=3, i="Вы использовали аптечку. Здоровье пополнено на 60 единиц.")
-                if self.close_first or self.trade:
-                    self.pickups[733] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SHOP_EXIT)))
-                if self.close_first:
-                    self.events.emit("OnFreeze", api, True)
-                else:
-                    if self.trade:
-                        self.ui(33, t=17)
-                    self.task("exit_shop")
+                self.task("exit_shop")
             elif self.early_boarding:
                 if self.state["ticks"] - self.inv_opened == 4 and not self.pickups:
                     self.ui(33, t=23)
@@ -254,30 +233,10 @@ class StoryTrip:
                     self.ui(33, o=1, i=0, it=[22, 1, 0, None, ""])
         elif self.stage == "exit_shop" and self.interior:
             elapsed = self.state["ticks"] - self.used_at
-            assert commands == ["/e", "/buy", "/inv"]
-            # The worker runs after each simulated quarter-second tick.
-            if elapsed <= 20:
+            assert self.sent(33)[1:] == [{"t": 16}]
+            if elapsed <= 4:
                 assert self.at("medkit_buy.walk") and not api.SendPickup.called
-            if elapsed == 10:
-                self.task("exit_shop")
-            if self.trade and elapsed <= 2:
-                # Do not close somebody else's exchange or walk away from it.
-                assert self.at("medkit_buy.walk") and not api.SendPickup.called
-                assert len(self.sent(33)) == 1
-                if elapsed == 2:
-                    self.ui(33, c=1)
-                    api.session.send_json.return_value = False
-                return
-            assert self.sent(33)[1:] == [{"t": 16}], self.sent(33)
-            assert [c.kwargs["packet_name"] for c in api.session.send_json.call_args_list if c.args[0] == 33] == [
-                "interface_medkit_use", "interface_inventory_close"]
-            if elapsed == 4:
-                if self.close_first or self.trade:
-                    api.session.send_json.return_value = True
-                    self.ui(33, t=16)
-                    if self.close_first:
-                        self.events.emit("OnFreeze", api, False)
-                else:
+                if elapsed == 4:
                     self.pickups[733] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SHOP_EXIT)))
             if api.SendPickup.call_count == 2:
                 assert [c.args[0] for c in api.SendPickup.call_args_list] == [733, 733]
@@ -503,7 +462,7 @@ def check(case):
     state = {"ticks": 0, "position": ROUTES[0].spawn, "responses": [], "next": None}
     registering = case in ("auto", "taken")
     invalid = case in ("taken", "registration_required")
-    trip = StoryTrip(emitter, state, case) if case in ("trip", "trip_early", "trip_close_first", "trip_trade") else None
+    trip = StoryTrip(emitter, state, early_boarding=case == "trip_early") if case in ("trip", "trip_early") else None
     south = case == "south"
     if south:
         state["position"] = ROUTES[3].spawn
@@ -518,7 +477,7 @@ def check(case):
         def server(message):
             registration.handle(dict(interface_id=InterfaceID.AUTH, json=message))
 
-        server({"o": 1, "r": int(trip is not None or case in ("taken", "existing", "south"))})
+        server({"o": 1, "r": int(case in ("taken", "existing", "south", "trip", "trip_early"))})
         if invalid:
             session.send_json.assert_not_called()
             return True
@@ -613,10 +572,7 @@ def check(case):
             assert json.loads(expected)["password"] not in json.dumps(info)
             if trip:
                 assert trip.done, (trip.stage, state["position"], info["story_action_status"], info["tutorial_trace"][-4:])
-                assert 5 <= trip.exit_walk_delay <= 5.25, trip.exit_walk_delay
-                close = "игра подтвердила закрытие инвентаря" if trip.close_first or trip.trade else "отправлено закрытие инвентаря"
-                assert close in info["story_medkit"], info["story_medkit"]
-                print(case, "24/7, medkit, inventory close, walk after", trip.exit_walk_delay, "s, return to Slava OK")
+                print(case, "including 24/7, medkit, inventory close, exit, calls and return to Slava OK")
                 return
             assert state["responses"] == [7, 11], info["tutorial_trace"][-12:]
             state["api"].sendchat.assert_not_called()
@@ -630,8 +586,7 @@ def check(case):
 
 if __name__ == "__main__":
     if len(sys.argv) == 1:
-        for variant in ("existing", "auto", "taken", "registration_required", "south", "routes",
-                        "trip", "trip_early", "trip_close_first", "trip_trade"):
+        for variant in ("existing", "auto", "taken", "registration_required", "south", "routes", "trip", "trip_early"):
             subprocess.run([sys.executable, __file__, variant], check=True, timeout=15)
     else:
         check(sys.argv[1])

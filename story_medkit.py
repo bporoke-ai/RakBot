@@ -1,10 +1,8 @@
 """The first 24/7 inventory exchange, adapted from blackhubadmin-pixel/raksamp."""
-import math
 import time
 
 MEDKIT_ID = 22
 MEDKIT_HOLD = 1.8
-MEDKIT_EXIT_DELAY = 5.0
 INVENTORY_WAIT = 10.0
 
 
@@ -71,15 +69,8 @@ class MedkitUse:
         self.requested_at = time.monotonic()
         self.notice = False
         self.advanced = False
-        self.exit_after = None
         self.close_sent = False
         self.close_error = False
-        self.close_confirmed = False
-
-    @property
-    def ready_to_exit(self):
-        return (self.advanced and self.close_sent and (self.close_confirmed or not self.close_error)
-                and self.exit_after is not None and time.monotonic() >= self.exit_after)
 
     def close_inventory(self, api):
         if self.close_sent:
@@ -96,9 +87,6 @@ class MedkitUse:
             return
         self.notice = self.notice or notice
         self.advanced = self.advanced or stage == "exit_shop"
-        # A late quest, duplicate notice or inventory close must not reset the wait.
-        if self.exit_after is None and (self.notice or self.advanced):
-            self.exit_after = time.monotonic() + MEDKIT_EXIT_DELAY
         hp = read_health(api)
         if hp is not None:
             self.after = hp
@@ -107,19 +95,13 @@ class MedkitUse:
         result = [f"Аптечка · слот {self.slot}"]
         if self.notice:
             result.append("игра подтвердила применение")
-        now = time.monotonic()
-        if self.exit_after is not None and now < self.exit_after:
-            minutes, seconds = divmod(math.ceil(self.exit_after - now), 60)
-            result.append(f"до выхода из 24/7 · {minutes:02d}:{seconds:02d}")
-        if self.close_confirmed:
-            result.append("игра подтвердила закрытие инвентаря")
-        elif self.close_error:
+        if self.close_error:
             result.append("не удалось закрыть инвентарь")
         elif self.close_sent:
             result.append("отправлено закрытие инвентаря")
         if self.advanced:
             result.append("получено задание на выход")
-        elif not self.notice and now - self.requested_at >= INVENTORY_WAIT:
+        elif time.monotonic() - self.requested_at >= INVENTORY_WAIT:
             result.append("задание не сменилось, повтор отключён")
         else:
             result.append("жду смены задания")

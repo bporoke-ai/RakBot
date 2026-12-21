@@ -215,61 +215,14 @@ class Visit(unittest.TestCase):
         self.assertFalse(self.ui.inventory_open)
         self.assertIsNone(self.ui.inventory)
 
-    def test_exit_task_starts_five_second_pause_without_heal_notice_or_close_echo(self):
-        self.api.getbotposition.return_value = SHOP_EXIT
-        self.api.getallpickups.return_value = {733: pickup(SHOP_EXIT)}
-        with patch("time.monotonic", return_value=0) as now:
-            self.actions.medkit = medkit = MedkitUse(7, 35)
-            for now.return_value, clock in ((6, "00:05"), (7, "00:04"), (10.99, "00:01")):
-                medkit.observe(self.api, "exit_shop", False)
-                medkit.close_inventory(self.api)
-                self.actions.tick_shop_exit(self.api, "exit_shop")
-                self.assertIn("до выхода из 24/7 · " + clock, self.actions.status)
-                self.api.SendPickup.assert_not_called()
-            now.return_value = 11
-            self.actions.tick_shop_exit(self.api, "exit_shop")
-            self.api.SendPickup.assert_called_once_with(733)
-            self.assertNotIn("до выхода", medkit.describe())
+    def test_inventory_close_rejection_never_reuses_item(self):
+        medkit = MedkitUse(7, 35)
+        self.api.session.send_json.return_value = False
+        medkit.close_inventory(self.api)
+        medkit.close_inventory(self.api)
         self.api.session.send_json.assert_called_once_with(33, {"t": 16}, packet_name="interface_inventory_close")
+        self.assertTrue(medkit.close_error)
         self.api.inventory_action.assert_not_called()
-
-    def test_notice_starts_pause_but_exit_still_requires_the_quest(self):
-        self.api.getbotposition.return_value = SHOP_EXIT
-        self.api.getallpickups.return_value = {733: pickup(SHOP_EXIT)}
-        with patch("time.monotonic", return_value=0) as now:
-            self.actions.medkit = medkit = MedkitUse(0, 40)
-            for now.return_value in (0, 2, 6):
-                medkit.observe(self.api, "medkit_use", True)
-                medkit.close_inventory(self.api)
-                self.actions.tick_shop_exit(self.api, "exit_shop")
-                self.api.SendPickup.assert_not_called()
-            medkit.observe(self.api, "exit_shop", False)
-            self.actions.tick_shop_exit(self.api, "exit_shop")
-            self.api.SendPickup.assert_called_once_with(733)
-        self.api.session.send_json.assert_called_once_with(33, {"t": 16}, packet_name="interface_inventory_close")
-
-    def test_quest_during_pause_does_not_restart_the_timer(self):
-        with patch("time.monotonic", return_value=5) as now:
-            medkit = MedkitUse(3, 40)
-            medkit.observe(self.api, "medkit_use", True)
-            medkit.close_inventory(self.api)
-            now.return_value = 9.99
-            medkit.close_confirmed = True
-            medkit.observe(self.api, "exit_shop", True)
-            self.assertFalse(medkit.ready_to_exit)
-            now.return_value = 10
-            self.assertTrue(medkit.ready_to_exit)
-
-    def test_elapsed_time_does_not_override_a_rejected_inventory_close(self):
-        with patch("time.monotonic", return_value=0) as now:
-            medkit = MedkitUse(7, 35)
-            medkit.observe(self.api, "exit_shop", False)
-            self.api.session.send_json.return_value = False
-            medkit.close_inventory(self.api)
-            now.return_value = 6
-            self.assertFalse(medkit.ready_to_exit)
-            medkit.close_confirmed = True
-            self.assertTrue(medkit.ready_to_exit)
 
     def test_exit_rechecks_id_and_caps_attempts(self):
         door = (1545.22, 416.33, 1001.04)

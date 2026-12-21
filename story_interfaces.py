@@ -36,11 +36,6 @@ TIMED_GUIDES = {
 SHOP_CALL_POINT = (2237.89, -2093.10, 21.04)
 
 
-def inventory_closed(data):
-    return (data.get("c") == 1 or data.get("o") == 0 or data.get("open") is False
-            or data.get("t") in (16, 34))
-
-
 @dataclass
 class StoryPrompt:
     kind: str
@@ -376,7 +371,7 @@ class StoryMenus:
         # A partial change is not a fresh list. Never use a pre-move slot or
         # open /inv over a trade window. Only a new personal snapshot unlocks use.
         action = data.get("t")
-        if inventory_closed(data):
+        if data.get("c") == 1 or data.get("o") == 0 or data.get("open") is False or action in (16, 34):
             self.inventory_open = self.personal_inventory = False
             self.inventory = None
         elif action == 17 or type(data.get("i", 0)) is not int or data.get("i", 0) != 0:
