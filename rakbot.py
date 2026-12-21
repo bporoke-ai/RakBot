@@ -1572,7 +1572,7 @@ def worker(profile, mode, tutorial=False):
                 waiting_guide = story_mode and menus.shop_guide_pending
                 modal = waiting_guide or (prompt is not None and prompt.kind in ("guide", "call"))
                 routed = tutorial and not modal and update_approach(bot.api, auth_state, manual)
-                drive_busy = video_busy = at_recorded_stop = can_move = False
+                drive_busy = video_busy = at_recorded_stop = can_move = walking_back = False
                 trip_status = door_target = None
                 if story_mode:
                     with lock:
@@ -1592,9 +1592,14 @@ def worker(profile, mode, tutorial=False):
                         # Both stop and start may emit callbacks. Never hold the worker lock here.
                         video_ready = (video_ready and not story_actions.pending_dialog(bot.api.GetDialog())
                                        and not manual_control_pending() and video_stage == menus.stage)
-                        if video_stage not in BOARDING or not video_ready:
+                        # The exit caption stays hidden through Slava's three lines.
+                        # Hand the walk to the car controller only after answering outside.
+                        walking_back = (video_stage == "exit_shop" and menus.walk_to_car_at is not None
+                                        and not menus.shop_error and bot.api.getbotinterior() == 0
+                                        and bot.api.getbotsyncstate() == "onfoot")
+                        if not video_ready or (video_stage not in BOARDING and not walking_back):
                             transport.stop_return(bot.api)
-                        route_stage = video_stage
+                        route_stage = None if walking_back else video_stage
                         if waiting_guide:
                             story_actions.status = menus.shop_error or "Жду закрытия сюжетной подсказки"
                         if video_stage:
@@ -1864,7 +1869,7 @@ def worker(profile, mode, tutorial=False):
                         action_stage = story_guard.snapshot()["stage_id"]
                         action_labels = list(nearby_labels)
                         action_checkpoint = checkpoint
-                        action_icons = (dict(map_icons) if menus.stage in BOARDING or menus.stage in BUY_TASKS
+                        action_icons = (dict(map_icons) if walking_back or menus.stage in BOARDING or menus.stage in BUY_TASKS
                                         or menus.stage == "parking" else {})
                         action_inventory = menus.inventory
                         inventory_at = menus.inventory_at
@@ -1974,15 +1979,16 @@ def worker(profile, mode, tutorial=False):
                                 action_note = transport.parking(story_actions, action_api, slava_stand,
                                     action_checkpoint, action_icons,
                                     lambda: send_interaction(action_api, CONTEXT_INTERACTION, "Парковка"))
-                            elif ((action_stage in ENTER_CAR and can_walk)
+                            elif ((walking_back and action_stage == "exit_shop" and can_walk and can_move)
+                                  or (action_stage in ENTER_CAR and can_walk)
                                   or (action_stage == "drive_style" and can_walk and transport.parked
                                       and live_menu is None and not menus.garage.arrived
                                       and action_api.getbotinterior() == 0)):
                                 action_note = transport.enter(
                                     story_actions, action_api, action_stage, action_checkpoint, action_icons,
-                                    current=lambda: menus.stage == action_stage and story_guard.allowed
-                                    and frozen is False and not story_disconnected and not manual_control_pending()
-                                    and not (tutorial_npc or npc_keys or story_actions.pending_dialog(action_api.GetDialog())))
+                                    call_pending=menus.return_call,
+                                    current=lambda: current_action() and frozen is False and menus.menu is None
+                                    and not story_actions.pending_dialog(action_api.GetDialog()))
                             elif (action_frozen is False and action_stage in ("medkit_buy", "canister", "enter_mine")
                                   and transport.driving_assigned(action_api) and current_action()):
                                 action_note = transport.exit(story_actions, action_api)

@@ -312,6 +312,37 @@ class Visit(unittest.TestCase):
             now.return_value = 6.1
             self.assertEqual(self.ui.next_prompt(0).kind, "line")
 
+    def test_return_walk_only_after_successful_answer_even_if_goal_arrives_during_send(self):
+        self.ui.enter("exit_shop")
+        self.event(65, o=1, h="Дядя Слава", b="Ответить", t=2)
+        prompt = self.ui.next_prompt(0)
+        self.ui.start_prompt(prompt)
+        self.assertIsNone(self.ui.walk_to_car_at)
+        self.ui.enter("enter_style_car")
+        self.ui.enter("drive_style")
+        self.ui.failed_prompt(prompt, "Звонок отклонён")
+        self.assertIsNone(self.ui.walk_to_car_at)
+        self.assertIn("Звонок отклонён", self.ui.trip_wait())
+        self.assertIsNone(self.ui.next_prompt(0))
+
+    def test_post_shop_walk_timer_survives_early_caption_and_is_reset_after_trip(self):
+        self.ui.enter("exit_shop")
+        self.event(65, o=1, h="Дядя Слава", b="Ответить", t=2)
+        prompt = self.ui.next_prompt(0)
+        with patch("time.monotonic", return_value=308.395) as now:
+            self.ui.start_prompt(prompt)
+            self.ui.sent_prompt(prompt)
+            self.ui.enter("enter_style_car")
+            now.return_value = 309.09
+            self.assertIn("ответил Славе", self.ui.trip_wait())
+            now.return_value = 309.122
+            self.assertIsNone(self.ui.trip_wait())
+            self.ui.enter("drive_style")
+            self.assertTrue(self.ui.return_call)
+            self.ui.enter("drive_fuel")
+            self.assertIsNone(self.ui.walk_to_car_at)
+            self.assertFalse(self.ui.return_call)
+
     def test_reopened_second_shop_menu_can_be_identical(self):
         menu = dialog("1. Аптечка\t300 руб\n2. Ремонтный набор\t790 руб", 4)
         self.api.GetDialog.return_value = menu

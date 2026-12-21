@@ -57,7 +57,7 @@ class Car:
     def getallvehicles(self):
         return self.vehicles
 
-    def MoveToCoord(self, *xyz, mode, stop_on_dialog, completion_distance=None):
+    def MoveToCoord(self, *xyz, mode, stop_on_dialog, completion_distance=None, **options):
         assert self.target is None and stop_on_dialog
         assert mode == ("walk" if self.sync == "onfoot" else "vehicle")
         self.target = xyz
@@ -427,35 +427,114 @@ class TransportTests(unittest.TestCase):
         self.api = Car((2307, -1910, 21))
         self.api.sync = "onfoot"
         self.api.seat = {"vehicle_id": 0}
-        self.api.vehicles = {17: dict(vehicle_id=17, model_id=1, x=2307, y=-1918, z=21)}
+        self.api.vehicles = {17: dict(vehicle_id=17, model_id=1, x=2307, y=-1918, z=21, rotation=0)}
         self.transport = StoryTransport()
         self.transport.car = self.transport.parked = (17, 1)
+        self.transport.parked_at = (2307, -1918, 21)
         self.actions = StoryActions()
         self.actions.enter("enter_style_car")
 
-    def enter(self, icons=None):
-        self.transport.enter(self.actions, self.api, self.actions.stage, None, icons or {})
+    def enter(self, icons=None, **options):
+        self.transport.enter(self.actions, self.api, self.actions.stage, None, icons or {}, **options)
 
     def test_live_approach_once_and_no_reboard_during_delayed_sync(self):
         self.enter()
         self.enter()
-        self.assertEqual(self.api.moves, [((2307, -1918, 21), None)])
+        self.assertEqual(self.api.moves, [((2304.908, -1915.342, 21), 0.15)])
         self.api.arrive()
-        self.api.pos = (2307, -1913, 21)
         self.enter()
+        self.assertEqual(self.api.target, (2305.087, -1917.414, 21))
+        self.api.arrive()
+        with patch("time.monotonic", return_value=0) as now:
+            self.enter()
+            now.return_value = 0.49
+            self.enter()
+            self.api.setbotvehicle.assert_not_called()
+            now.return_value = 0.5
+            self.enter()
         self.actions.enter("drive_style")
         self.enter()
-        self.api.setbotvehicle.assert_called_once_with(17, seat_id=0)
+        self.api.setbotvehicle.assert_called_once_with(17, seat_id=0, switch_state_after=3.16)
+
+    def test_recorded_shop_walk_waits_at_door_for_both_task_and_final_line(self):
+        self.actions.enter("exit_shop")
+        self.api.pos = (2307.3645, -1912.1227, 21.8525)
+        self.api.vehicles[17].update(x=2307.6055, y=-1917.1482, z=21.8525, rotation=4.252855)
+        for expected in [(2305.3218, -1914.6523), (2305.6541, -1916.7057)]:
+            self.enter(call_pending=True)
+            for actual, recorded in zip(self.api.target, expected):
+                self.assertAlmostEqual(actual, recorded, places=3)
+            self.api.arrive()
+        with patch("time.monotonic", return_value=310.764) as now:
+            self.enter(call_pending=True)
+            now.return_value = 322
+            self.enter()
+            self.actions.enter("enter_style_car")
+            self.enter(call_pending=True)
+            now.return_value = 328.584
+            self.enter()
+            self.api.setbotvehicle.assert_not_called()
+            now.return_value += 0.5
+            self.enter()
+            self.enter()
+        self.assertEqual(len(self.api.moves), 2)
+        self.api.setbotvehicle.assert_called_once_with(17, seat_id=0, switch_state_after=3.16)
+
+    def test_shop_return_uses_live_heading_and_rechecks_parking_before_boarding(self):
+        self.api.vehicles[17]["rotation"] = 90
+        self.api.pos = (2302, -1918, 21.85)
+        self.enter()
+        self.assertEqual(self.api.target, (2304.342, -1920.092, 21.85))
+        self.api.arrive()
+        self.enter()
+        self.assertEqual(self.api.target, (2306.414, -1919.913, 21.85))
+        self.api.arrive()
+        with patch("time.monotonic", return_value=0) as now:
+            self.enter()
+            now.return_value = 1
+            self.api.vehicles[17]["x"] += 4
+            self.enter()
+            self.api.vehicles[17]["x"] -= 4
+            self.enter(current=lambda: False)
+            self.api.setbotvehicle.assert_not_called()
+            self.assertIsNone(self.api.target)
+            self.enter()
+        self.api.setbotvehicle.assert_called_once_with(17, seat_id=0, switch_state_after=3.16)
+
+    def test_post_shop_car_can_stream_in_late_with_a_new_id(self):
+        self.actions.enter("exit_shop")
+        car = self.api.vehicles.pop(17)
+        self.enter(call_pending=True)
+        self.assertIsNone(self.api.target)
+        self.api.vehicles[23] = dict(car, vehicle_id=23)
+        self.enter(call_pending=True)
+        self.api.arrive()
+        self.enter(call_pending=True)
+        self.api.arrive()
+        self.enter()
+        self.api.setbotvehicle.assert_not_called()
+        self.actions.enter("enter_style_car")
+        with patch("time.monotonic", return_value=10) as now:
+            self.enter()
+            now.return_value = 10.5
+            self.enter()
+        self.api.setbotvehicle.assert_called_once_with(23, seat_id=0, switch_state_after=3.16)
+        self.assertEqual(self.transport.car, (23, 1))
 
     def test_freeze_interrupts_only_our_approach_then_resumes(self):
         self.enter()
         self.transport.stop_return(self.api)
         self.enter()
         self.assertEqual(self.api.stops, [1])
-        self.assertEqual(self.api.target, (2307, -1918, 21))
+        self.assertEqual(self.api.target, (2304.908, -1915.342, 21))
         self.api.arrive()
         self.enter()
-        self.api.setbotvehicle.assert_called_once_with(17, seat_id=0)
+        self.api.arrive()
+        with patch("time.monotonic", return_value=0) as now:
+            self.enter()
+            now.return_value = 1
+            self.enter()
+        self.api.setbotvehicle.assert_called_once_with(17, seat_id=0, switch_state_after=3.16)
 
     def test_many_cars_require_unique_pin_for_known_id(self):
         self.api.vehicles[18] = dict(vehicle_id=18, model_id=1, x=2307, y=-1917, z=21)
@@ -465,12 +544,13 @@ class TransportTests(unittest.TestCase):
         self.enter({3: pin, 4: dict(pin, position=(2311, -1917, 21))})
         self.assertIsNone(self.api.target)
         self.enter({3: pin})
-        self.assertEqual(self.api.target, (2307, -1918, 21))
+        self.assertEqual(self.api.target, (2304.908, -1915.342, 21))
 
     def test_missing_or_distant_car_wrong_level_and_reused_id(self):
         original = self.api.vehicles[17]
         for changes in (dict(x=2360), dict(x=float("nan")), dict(model_id=3), dict(z=26),
-                        dict(interior=1), dict(vehicle_id=18)):
+                        dict(interior=1), dict(vehicle_id=18), dict(rotation=float("nan")), dict(rotation=None),
+                        dict(x=2311)):
             self.api.vehicles = {17: {**original, **changes}}
             self.enter()
         self.api.vehicles = {}

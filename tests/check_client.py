@@ -123,9 +123,14 @@ class StoryTrip:
     The two faster scenarios complete commands immediately. Purchases, calls
     and server position transfers are always local fixtures.
     """
-    def __init__(self, emitter, state, *, early_boarding=False, motion=False, auto_canister=False):
+    def __init__(self, emitter, state, *, early_boarding=False, motion=False, auto_canister=False,
+                 recorded_return=False):
         self.motion = motion
         self.auto_canister = auto_canister
+        self.recorded_return = recorded_return
+        self.answered_at = self.board_task_at = self.board_request_at = None
+        self.driver_at = None
+        self.return_steps = []
         self.station_paid = None
         self.early_boarding = early_boarding
         self.events = emitter
@@ -133,7 +138,7 @@ class StoryTrip:
         self.seat = 0
         self.interior = 0
         self.dialog = None
-        self.car = dict(vehicle_id=9, model_id=1, **dict(zip("xyz", POINTS["first_shop"][0])))
+        self.car = dict(vehicle_id=9, model_id=1, rotation=4.252855, **dict(zip("xyz", POINTS["first_shop"][0])))
         self.fleet = {}
         self.parking = (2308.2, -1920.1, 21.04) if early_boarding else POINTS["first_shop"][-1]
         self.garage = GARAGE if early_boarding else POINTS["styling"][-1]
@@ -175,9 +180,18 @@ class StoryTrip:
             assert kwargs["stop_on_dialog"] and "coord_delay" not in kwargs
             assert math.dist(xyz, self.state["position"]) <= (96 if key in ("first_shop", "styling") else 36)
             self.moves[key].append(xyz)
-        elif self.stage in ("enter_first", "enter_style_car", "drive_style"):
+        elif self.stage == "enter_first":
             assert xyz == tuple(self.car[k] for k in "xyz")
             assert 5 < math.dist(xyz, self.state["position"]) <= 40
+        elif self.stage in ("exit_shop", "enter_style_car", "drive_style") and not self.interior:
+            assert self.answered_at is not None and len(self.sent(114)) == 1
+            assert kwargs["stop_on_dialog"] and kwargs["randomization"] == 0
+            if not self.return_steps:
+                assert 0.7 <= (self.state["ticks"] - self.answered_at) * .25 <= 1
+            self.return_steps.append(xyz)
+            if self.recorded_return:
+                expected = [(2305.3218, -1914.6523, 21.8525), (2305.6541, -1916.7057, 21.8525)]
+                assert math.dist(xyz, expected[len(self.return_steps) - 1]) < 0.01, xyz
         else:
             assert math.dist(xyz, self.state["position"]) <= 5, (self.stage, xyz, self.state["position"])
         if self.motion:
@@ -185,10 +199,20 @@ class StoryTrip:
         self.state["position"] = xyz
         return self.state["ticks"] + 1
 
-    def board(self, key, seat_id=0):
+    def board(self, key, seat_id=0, switch_state_after=3.0):
         assert seat_id == 0 and key in (0, 9)
+        assert self.stage != "exit_shop"
         if self.stage in ("enter_style_car", "drive_style"):
+            assert len(self.return_steps) == 2 and len(self.sent(114)) == 4
+            assert math.dist(self.state["position"], self.return_steps[-1]) <= 0.18
             assert math.dist(self.state["position"], self.parking) <= 3
+            assert self.board_request_at is None and abs(switch_state_after - 3.164) < 0.01
+            self.board_request_at = self.state["ticks"]
+            if self.recorded_return:
+                assert self.stage == "enter_style_car" and self.board_task_at is not None
+                assert 0.5 <= (self.board_request_at - self.board_task_at) * .25 <= 0.75
+                self.driver_at = self.board_request_at * .25 + switch_state_after
+                return True
         if not key and self.stage == "drive_shop":
             assert math.dist(self.state["position"], self.parking) < 0.18
         self.seat = key
@@ -208,7 +232,7 @@ class StoryTrip:
         self.engine_move = api.MoveToCoord
         api.getbotsyncstate = lambda: "vehicle" if self.seat else "onfoot"
         api.getbotinterior = lambda: self.interior
-        api.getbotvehicle = lambda: dict(vehicle_id=self.seat, seat_id=0)
+        api.getbotvehicle = lambda: dict(vehicle_id=9 if self.driver_at else self.seat, seat_id=0)
         api.getallvehicles = lambda: self.fleet
         api.getvehicle = self.fleet.get
         api.getallpickups = lambda: self.pickups
@@ -329,20 +353,43 @@ class StoryTrip:
                 assert [c.args[0] for c in api.SendPickup.call_args_list] == [733, 733]
                 assert math.dist(self.state["position"], SHOP_EXIT) < 0.18
                 self.pickups.clear()
-                self.transfer(0, (2307.36, -1912.12, 21.85))
+                self.transfer(0, (2307.3645, -1912.1227, 21.8525))
+                if self.recorded_return:
+                    # The SUV is streamed again after the interior transfer.
+                    self.car.update(x=2307.6055, y=-1917.1482, z=21.8525)
                 self.ui(39, c=1)
                 if not self.early_boarding:
                     self.ui(65, o=1, t=2, h="Дядя Слава", b="Ответить")
         elif self.stage in ("exit_shop", "enter_style_car") and len(self.sent(65)) == 2:
             assert self.sent(65)[1] == {"t": 2, "b": 1}
+            if self.answered_at is None:
+                # The worker sent the reply immediately before the simulated sleep.
+                self.answered_at = self.state["ticks"] - 1
             if len(self.sent(114)) == 1 + self.lines_sent and self.lines_sent < 3:
-                self.ui(114, o=1, t="Дядя Слава: " + next(self.lines), d=1)
+                self.ui(114, o=1, t="Дядя Слава: " + next(self.lines), d=(5, 7, 8)[self.lines_sent])
                 self.lines_sent += 1
                 if self.early_boarding and self.lines_sent == 1:
                     self.stage = "enter_style_car"
                     self.ui(39, o=1, mq="Сядьте в автомобиль")
             if self.sent(114) == [{"c": 1}] * 4:
-                if self.early_boarding and self.seat:
+                if self.recorded_return:
+                    assert not self.moves["styling"]
+                    if self.board_task_at is None:
+                        assert self.seat == 0 and self.stage == "exit_shop"
+                        assert math.dist(self.state["position"], (2305.6541, -1916.7057, 21.8525)) < 0.18
+                        self.board_task_at = self.state["ticks"]
+                        self.stage = "enter_style_car"
+                        self.events.emit("onSetMapIcon", api, 0, (2307.6223, -1917.3745, 21.8525), 85, 0)
+                        self.ui(39, o=1, mq="Сесть в автомобиль")
+                    elif self.driver_at and self.state["ticks"] * .25 >= self.driver_at:
+                        self.driver_at = None
+                        self.seat = 9
+                        self.player.set_vehicle_state(9, seat_id=0)
+                        self.player.update_position(2307.6055, -1917.1506, 21.0364)
+                        self.state["position"] = self.player.get_position()
+                        self.ui(39, c=1)
+                        self.task("drive_style")
+                elif self.early_boarding and self.seat:
                     self.task("drive_style")
                     self.events.emit("onSetMapIcon", api, 1, self.garage, 85, 0)
                 elif not self.early_boarding:
@@ -507,6 +554,9 @@ class StoryTrip:
         elif self.stage == "drive_shop":
             at_call = (math.dist(self.state["position"], SHOP_CALL_POINT) < 0.5
                        if self.early_boarding else self.state["position"][0] < 2240)
+            if self.recorded_return:
+                # The first call interrupts an unfinished leg 8.8 m before point 22.
+                at_call = math.dist(self.state["position"], SHOP_CALL_POINT) <= 9
             if not self.drive_call and at_call:
                 self.drive_call = True
                 self.ui(39, c=1)
@@ -629,6 +679,9 @@ class StoryTrip:
             assert len(self.sent(65)) == 8 and len(self.sent(114)) == 23
             for key, path in POINTS.items():
                 expected = list(path[1:])
+                if self.recorded_return and key == "first_shop":
+                    # Resume the same target once after stopping for the call.
+                    expected.insert(CALL_GATE_INDEX, SHOP_CALL_POINT)
                 if self.early_boarding:
                     if key == "first_shop":
                         expected.append(self.parking)
@@ -653,9 +706,10 @@ def check(case):
     state = {"ticks": 0, "position": ROUTES[0].spawn, "responses": [], "next": None}
     registering = case in ("auto", "taken")
     invalid = case in ("taken", "registration_required")
-    trip = (StoryTrip(emitter, state, early_boarding=case != "trip",
-                      motion=case in ("trip_motion", "trip_canister"), auto_canister=case == "trip_canister")
-            if case in ("trip", "trip_early", "trip_motion", "trip_canister") else None)
+    trip = (StoryTrip(emitter, state, early_boarding=case not in ("trip", "trip_return"),
+                      motion=case in ("trip_motion", "trip_canister", "trip_return"),
+                      auto_canister=case == "trip_canister", recorded_return=case == "trip_return")
+            if case in ("trip", "trip_early", "trip_motion", "trip_canister", "trip_return") else None)
     south = case == "south"
     if south:
         state["position"] = ROUTES[3].spawn
@@ -788,7 +842,7 @@ def check(case):
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         for variant in ("existing", "auto", "taken", "registration_required", "south", "routes",
-                        "trip", "trip_early", "trip_motion", "trip_canister"):
+                        "trip", "trip_early", "trip_motion", "trip_canister", "trip_return"):
             subprocess.run([sys.executable, __file__, variant], check=True, timeout=15)
     else:
         check(sys.argv[1])

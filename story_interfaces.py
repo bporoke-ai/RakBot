@@ -92,6 +92,7 @@ class StoryMenus:
         self.shop_hidden = False
         self.awaiting_shop_hud = False
         self.return_call = False
+        self.walk_to_car_at = None
         self.shop_error = None
         self.ride_offer = None
         self.call_deadline = None
@@ -116,6 +117,7 @@ class StoryMenus:
             station_call = (self.stage == "leave_fuel" and stage == "canister"
                             and self.slava_answered and self.station.task_seen and not self.station.call_done)
             call_error = self.shop_error
+            walk_to_car_at = self.walk_to_car_at
             previous = self.inventory, self.inventory_open, self.personal_inventory
             old_call = self.slava_answered, self.line_counts, self.prompts
             healed = self.stage == "medkit_use" and stage == "exit_shop" and self.medkit_notice
@@ -131,8 +133,9 @@ class StoryMenus:
                 self.slava_answered, self.line_counts, prompts = old_call
                 self.prompts.update({k: v for k, v in prompts.items() if k in ("line", "call")})
                 self.return_call = keep_call and self.line_counts.get("exit_shop", 0) < len(LINES["exit_shop"])
-                if station_call:
-                    self.shop_error = call_error
+                self.shop_error = call_error
+                if keep_call:
+                    self.walk_to_car_at = walk_to_car_at
             if progress and not progress.sent:
                 self.prompts["shop_progress"] = progress
             if fuel is not None:
@@ -170,6 +173,8 @@ class StoryMenus:
         """Pause for the first call and for restoration of a hidden quest HUD."""
         if self.shop_error:
             return self.shop_error
+        if self.walk_to_car_at is not None and time.monotonic() < self.walk_to_car_at:
+            return "24/7 · ответил Славе, готовлюсь подойти к машине"
         if self.stage in LATE_CALLS and self.call_deadline is not None:
             if time.monotonic() >= self.call_deadline:
                 return "Истекло время звонка Дяди Славы · жду задание игры"
@@ -386,6 +391,9 @@ class StoryMenus:
                 self.return_call = False
 
     def sent_prompt(self, prompt):
+        if prompt.kind == "call" and self.return_call and prompt.values[1] == "дядя слава":
+            # First step on foot at 309.122 s, after the answer at 308.395 s.
+            self.walk_to_car_at = time.monotonic() + 0.7
         if prompt.kind == "line" and prompt.values == ("leave_fuel", len(LINES["leave_fuel"]) - 1):
             # The purchase task can arrive in the send callback.
             self.station.finished(time.monotonic())
@@ -396,9 +404,13 @@ class StoryMenus:
             prompt.sent = False
             prompt.due = time.monotonic() + 2.7
             return
+        # A destination caption may replace the boarding caption during send.
+        shop_call = ((prompt.kind == "call" and self.return_call)
+                     or (prompt.kind == "line" and prompt.values[0] == "exit_shop"))
         if (self.prompts.get(prompt.kind) is prompt
-                and self.stage in SHOP_CALL_STAGES | LATE_CALLS | {"parking", "enter_first", "start_engine", "medkit_buy", "medkit_use", "repair_buy", "exit_second_shop",
-                                                      "drive_fuel", "leave_fuel", "canister"}
+                and (shop_call or self.stage in SHOP_CALL_STAGES | LATE_CALLS | {
+                    "parking", "enter_first", "start_engine", "medkit_buy", "medkit_use",
+                    "repair_buy", "exit_second_shop", "drive_fuel", "leave_fuel", "canister"})
                 and prompt.kind in ("guide", "call", "line", "shop_progress")):
             self.shop_error = message + " · повтор отключён"
 

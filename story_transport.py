@@ -9,17 +9,35 @@ from story_shop import parking_marker
 
 ENTER_CAR = {"enter_first", "enter_style_car", "enter_second_car", "enter_return_car"}
 BOARDING = ENTER_CAR | {"drive_style"}
+SHOP_RETURN = {"exit_shop", "enter_style_car", "drive_style"}
 PARKING_STOPS = {"drive_shop": "first_shop", "medkit_buy": "first_shop",
                  "leave_fuel": "pull_out", "canister": "pull_out",
                  "enter_mine": "mine_park", "return_final": "home_park"}
 # Standing position at the parking prompt in the first recording.
 PARKING = (2747.40, -2424.43, 21.83)
+# First 24/7, PCAP 310.147 and 310.764. Offsets in the car's local
+# frame (right, forward), so a shifted parking spot moves both waypoints.
+FRONT_LEFT = (-2.092, 2.658)
+DRIVER_SIDE = (-1.913, 0.586)
+SHOP_BOARD_DELAY = 0.5  # task 328.584, driver request 329.072
+SHOP_SEAT_DELAY = 3.16  # first driver sync 332.236
 
 
 def position_of(vehicle):
     if not isinstance(vehicle, dict) or vehicle.get("interior", 0) != 0:
         return None
     return point([vehicle.get(axis) for axis in ("x", "y", "z")])
+
+
+def shop_car_step(here, car, heading):
+    """Round the front left corner and wait alongside the driver's door."""
+    if type(heading) not in (int, float) or not math.isfinite(heading):
+        return None
+    angle = math.radians(heading)
+    c, s = math.cos(angle), math.sin(angle)
+    forward = (here[1] - car[1]) * c - (here[0] - car[0]) * s
+    right, ahead = FRONT_LEFT if forward > FRONT_LEFT[1] + 0.35 else DRIVER_SIDE
+    return car[0] + right * c - ahead * s, car[1] + right * s + ahead * c, here[2]
 
 
 def nearby_pins(pos, checkpoint, icons):
@@ -49,6 +67,7 @@ class StoryTransport:
         self.return_move = None
         self.approach_phase = None
         self.boarding = None
+        self.shop_board_at = None
         self.engine_sent = False
         self.engine_status = self.engine_error = None
         self.stopped = self.left_at = None
@@ -159,11 +178,12 @@ class StoryTransport:
                 return new_key, model, pos
         return None
 
-    def enter(self, actions, api, stage, checkpoint, icons, *, current=lambda: True):
-        """Approach the live car once, board within 5 m, then await driver sync."""
-        if stage != actions.stage or stage not in BOARDING or not current():
+    def enter(self, actions, api, stage, checkpoint, icons, *, current=lambda: True, call_pending=False):
+        """Walk during the post-medkit call. Only a boarding or drive task can seat us."""
+        if stage != actions.stage or (stage not in BOARDING and stage != "exit_shop") or not current():
             return
-        phase = "enter_style_car" if stage == "drive_style" else stage
+        shop = stage in SHOP_RETURN
+        phase = "enter_style_car" if shop else stage
         if self.boarding == phase or api.getbottargetposition() is not None:
             return
         self.return_move = None
@@ -177,20 +197,51 @@ class StoryTransport:
             actions.status = "Посадка · жду однозначную метку сюжетной машины"
             return
         key, model, location = match
-        if math.dist(here, location) > 5:
-            if self.approach_phase == phase:
-                actions.status = "Посадка · машина осталась за пределами 5 м"
+        target, tolerance = location, 5
+        if shop:
+            live = api.getvehicle(key)
+            if (not self.parked_at or math.dist(location, self.parked_at) > 3
+                    or abs(here[2] - location[2]) > 1.6 or position_of(live) != location
+                    or live.get("model_id") != model or live.get("vehicle_id", key) != key):
+                actions.status = "24/7 · жду подтверждения машины на парковке"
+                return
+            target = shop_car_step(here, location, live.get("rotation"))
+            if target is None:
+                actions.status = "24/7 · жду положение машины"
+                return
+            tolerance = 0.35
+        if math.dist(here, target) > tolerance:
+            approach = (phase, target) if shop else phase
+            if self.approach_phase == approach:
+                actions.status = "Посадка · точка подхода к машине не достигнута"
                 return
             if not current():
                 return
-            self.approach_phase = phase
-            move = api.MoveToCoord(*location, mode="walk", stop_on_dialog=True)
+            self.approach_phase = approach
+            # Two short steps covering 5.3 m in about 1.6 s at the 200 ms sync rate.
+            options = {}
+            if shop:
+                self.shop_board_at = None
+                options = dict(completion_distance=0.15, randomization=0, coord_delay=0.74,
+                               accel_time=0.1, brake_time=0.12)
+            move = api.MoveToCoord(*target, mode="walk", stop_on_dialog=True, **options)
             if type(move) is not int:
                 actions.status = "Посадка · движок отклонил подход к машине"
             else:
                 self.return_move = move
                 actions.status = f"Подход к машине ID {key}"
             return actions.status
+        if shop:
+            self.approach_phase = None
+            if stage == "exit_shop" or call_pending:
+                actions.status = ("24/7 · у водительской двери, слушаю Славу" if call_pending
+                                  else "24/7 · у водительской двери, жду задания сесть в автомобиль")
+                return
+            if self.shop_board_at is None:
+                self.shop_board_at = time.monotonic() + SHOP_BOARD_DELAY
+            if time.monotonic() < self.shop_board_at:
+                actions.status = "24/7 · готов к посадке за руль"
+                return
 
         def board():
             live = api.getvehicle(key)
@@ -200,7 +251,8 @@ class StoryTransport:
                     or api.getbotinterior() != 0 or api.getbotsyncstate() != "onfoot" or not current()):
                 return False
             self.boarding = phase  # The destination may precede the new driver state.
-            if not api.setbotvehicle(key, seat_id=0):
+            options = {"switch_state_after": SHOP_SEAT_DELAY} if shop else {}
+            if not api.setbotvehicle(key, seat_id=0, **options):
                 return False
             self.car = (key, model)
             self.exit_requested = self.stopped = None
