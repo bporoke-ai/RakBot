@@ -439,6 +439,9 @@ class StoryActions:
         if self.disconnected or stage not in SHOP_EXITS or api.getbotinterior() != 1:
             return None
         self.enter(stage)
+        if stage == "exit_shop" and self.medkit is not None and not self.medkit.ready_to_exit:
+            self.status = self.medkit.describe()
+            return None
         now = time.monotonic()
         limit = 2 if stage == "exit_shop" else 1
         if self.exit_attempts >= limit or now < self.exit_next:

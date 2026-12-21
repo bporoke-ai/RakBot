@@ -71,6 +71,13 @@ class MedkitUse:
         self.advanced = False
         self.close_sent = False
         self.close_error = False
+        self.close_confirmed = False
+
+    @property
+    def ready_to_exit(self):
+        # FirstShop in RakSAMP proceeds on the next tick. The game does not
+        # always echo the close, but a rejected send must stop the walk.
+        return self.advanced and self.close_sent and (self.close_confirmed or not self.close_error)
 
     def close_inventory(self, api):
         if self.close_sent:
@@ -95,7 +102,9 @@ class MedkitUse:
         result = [f"Аптечка · слот {self.slot}"]
         if self.notice:
             result.append("игра подтвердила применение")
-        if self.close_error:
+        if self.close_confirmed:
+            result.append("игра подтвердила закрытие инвентаря")
+        elif self.close_error:
             result.append("не удалось закрыть инвентарь")
         elif self.close_sent:
             result.append("отправлено закрытие инвентаря")

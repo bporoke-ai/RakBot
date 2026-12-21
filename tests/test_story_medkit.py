@@ -217,12 +217,33 @@ class Visit(unittest.TestCase):
 
     def test_inventory_close_rejection_never_reuses_item(self):
         medkit = MedkitUse(7, 35)
+        self.actions.medkit = medkit
+        self.api.getbotposition.return_value = SHOP_EXIT
+        self.api.getallpickups.return_value = {733: pickup(SHOP_EXIT)}
+        medkit.observe(self.api, "exit_shop", False)
+        self.actions.tick_shop_exit(self.api, "exit_shop")
+        self.api.SendPickup.assert_not_called()
         self.api.session.send_json.return_value = False
         medkit.close_inventory(self.api)
         medkit.close_inventory(self.api)
         self.api.session.send_json.assert_called_once_with(33, {"t": 16}, packet_name="interface_inventory_close")
         self.assertTrue(medkit.close_error)
+        self.actions.tick_shop_exit(self.api, "exit_shop")
+        self.api.SendPickup.assert_not_called()
         self.api.inventory_action.assert_not_called()
+
+    def test_notice_allows_close_but_exit_still_requires_the_quest(self):
+        self.actions.medkit = medkit = MedkitUse(0, 40)
+        self.api.getbotposition.return_value = SHOP_EXIT
+        self.api.getallpickups.return_value = {733: pickup(SHOP_EXIT)}
+        medkit.observe(self.api, "medkit_use", True)
+        medkit.close_inventory(self.api)
+        self.actions.tick_shop_exit(self.api, "exit_shop")
+        self.api.SendPickup.assert_not_called()
+        medkit.observe(self.api, "exit_shop", False)
+        self.actions.tick_shop_exit(self.api, "exit_shop")
+        self.api.SendPickup.assert_called_once_with(733)
+        self.api.session.send_json.assert_called_once_with(33, {"t": 16}, packet_name="interface_inventory_close")
 
     def test_exit_rechecks_id_and_caps_attempts(self):
         door = (1545.22, 416.33, 1001.04)
