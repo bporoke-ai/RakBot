@@ -258,7 +258,7 @@ class ShopTests(unittest.TestCase):
         self.api.open_inventory.assert_called_once_with()
         self.assert_used(0)
 
-    def test_health_is_telemetry_only_and_exit_does_not_need_a_fixed_timer(self):
+    def test_health_is_telemetry_only_and_cannot_start_the_exit_pause(self):
         actions = StoryActions()
         self.api.getbothealth.return_value = 50
         with patch("time.monotonic", return_value=0) as clock:
@@ -268,6 +268,7 @@ class ShopTests(unittest.TestCase):
             use = actions.medkit
             self.api.getbothealth.return_value = 100
             self.assertIsNone(use.observe(self.api, "medkit_use", False))
+            self.assertIsNone(use.exit_after)
             self.assertIn("жду смены задания", use.describe())
             self.assertNotIn("игра подтвердила", use.describe())
             self.assertIsNone(use.observe(self.api, "medkit_use", True))

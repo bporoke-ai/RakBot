@@ -3,6 +3,7 @@ import time
 
 MEDKIT_ID = 22
 MEDKIT_HOLD = 1.8
+MEDKIT_EXIT_DELAY = 3.0
 INVENTORY_WAIT = 10.0
 
 
@@ -69,31 +70,21 @@ class MedkitUse:
         self.requested_at = time.monotonic()
         self.notice = False
         self.advanced = False
-        self.close_sent = False
-        self.close_error = False
-        self.close_confirmed = False
+        self.exit_after = None
 
     @property
     def ready_to_exit(self):
-        # FirstShop in RakSAMP proceeds on the next tick. The game does not
-        # always echo the close, but a rejected send must stop the walk.
-        return self.advanced and self.close_sent and (self.close_confirmed or not self.close_error)
-
-    def close_inventory(self, api):
-        if self.close_sent:
-            return
-        self.close_sent = True
-        try:
-            ok = api.session.send_json(33, {"t": 16}, packet_name="interface_inventory_close")
-        except Exception:
-            ok = False
-        self.close_error = not ok
+        return self.advanced and self.exit_after is not None and time.monotonic() >= self.exit_after
 
     def observe(self, api, stage, notice):
         if stage not in ("medkit_use", "exit_shop"):
             return
         self.notice = self.notice or notice
         self.advanced = self.advanced or stage == "exit_shop"
+        # The game dismisses the inventory itself. Start one pause on the
+        # first confirmation, even if the quest HUD arrives before the notice.
+        if self.exit_after is None and (self.notice or self.advanced):
+            self.exit_after = time.monotonic() + MEDKIT_EXIT_DELAY
         hp = read_health(api)
         if hp is not None:
             self.after = hp
@@ -102,12 +93,10 @@ class MedkitUse:
         result = [f"Аптечка · слот {self.slot}"]
         if self.notice:
             result.append("игра подтвердила применение")
-        if self.close_confirmed:
-            result.append("игра подтвердила закрытие инвентаря")
-        elif self.close_error:
-            result.append("не удалось закрыть инвентарь")
-        elif self.close_sent:
-            result.append("отправлено закрытие инвентаря")
+        if self.exit_after is not None:
+            remaining = self.exit_after - time.monotonic()
+            if remaining > 0:
+                result.append(f"пауза перед выходом из 24/7 · осталось {remaining:.1f} с")
         if self.advanced:
             result.append("получено задание на выход")
         elif time.monotonic() - self.requested_at >= INVENTORY_WAIT:

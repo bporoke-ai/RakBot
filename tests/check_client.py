@@ -210,10 +210,10 @@ class StoryTrip:
             assert commands == ["/e", "/buy", "/inv"]
             assert self.sent(87) == [{"c": 1}]
             if self.used_at is not None:
-                # The quest HUD stays hidden until the game receives the close.
+                # The game dismisses the inventory before it restores the HUD.
                 assert self.close_first and self.at("medkit_buy.walk") and not api.SendPickup.called
-                assert self.sent(33)[1:] == [{"t": 16}], self.sent(33)
-                if self.state["ticks"] - self.used_at >= 2:
+                assert len(self.sent(33)) == 1, self.sent(33)
+                if self.state["ticks"] - self.used_at == 4:
                     self.task("exit_shop")
             elif self.inv_opened is None:
                 assert 2.9 <= (self.state["ticks"] - self.hint_opened) * .25 <= 3.5
@@ -234,9 +234,10 @@ class StoryTrip:
                     self.ui(33, o=0)
                 else:
                     self.ui(13, o=1, t=3, i="Вы использовали аптечку. Здоровье пополнено на 60 единиц.")
-                if self.close_first or self.trade:
+                if not self.early_boarding:
                     self.pickups[733] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SHOP_EXIT)))
                 if self.close_first:
+                    self.ui(33, t=16)
                     self.events.emit("OnFreeze", api, True)
                 else:
                     if self.trade:
@@ -251,28 +252,18 @@ class StoryTrip:
                     self.ui(33, o=1, i=0, it=[22, 1, 0, None, ""])
         elif self.stage == "exit_shop" and self.interior:
             elapsed = self.state["ticks"] - self.used_at
-            if self.trade and elapsed <= 2:
-                # Do not close somebody else's exchange or walk away from it.
+            assert commands == ["/e", "/buy", "/inv"]
+            assert len(self.sent(33)) == 1, self.sent(33)
+            # Each tick is 0.25 s. A visible door alone must not start a walk.
+            if elapsed <= 12 or ((self.trade or self.close_first or self.early_boarding) and elapsed <= 16):
                 assert self.at("medkit_buy.walk") and not api.SendPickup.called
-                assert len(self.sent(33)) == 1
-                if elapsed == 2:
+            if elapsed == 16:
+                if self.trade:
                     self.ui(33, c=1)
-                    api.session.send_json.return_value = False
-                return
-            assert self.sent(33)[1:] == [{"t": 16}], self.sent(33)
-            assert [c.kwargs["packet_name"] for c in api.session.send_json.call_args_list if c.args[0] == 33] == [
-                "interface_medkit_use", "interface_inventory_close"]
-            if elapsed <= 4:
-                assert self.at("medkit_buy.walk") and not api.SendPickup.called
-                if elapsed == 4:
-                    if self.close_first or self.trade:
-                        # The rejected close must not start a walk or cause another use.
-                        api.session.send_json.return_value = True
-                        self.ui(33, t=16)
-                        if self.close_first:
-                            self.events.emit("OnFreeze", api, False)
-                    else:
-                        self.pickups[733] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SHOP_EXIT)))
+                elif self.close_first:
+                    self.events.emit("OnFreeze", api, False)
+                elif self.early_boarding:
+                    self.pickups[733] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SHOP_EXIT)))
             if api.SendPickup.call_count == 2:
                 assert [c.args[0] for c in api.SendPickup.call_args_list] == [733, 733]
                 assert math.dist(self.state["position"], SHOP_EXIT) < 0.18
@@ -607,9 +598,9 @@ def check(case):
             assert json.loads(expected)["password"] not in json.dumps(info)
             if trip:
                 assert trip.done, (trip.stage, state["position"], info["story_action_status"], info["tutorial_trace"][-4:])
-                close = "игра подтвердила закрытие инвентаря" if trip.close_first or trip.trade else "отправлено закрытие инвентаря"
-                assert close in info["story_medkit"], info["story_medkit"]
-                print(case, "including 24/7, medkit, inventory close, exit, calls and return to Slava OK")
+                assert "закрыт" not in info["story_medkit"], info["story_medkit"]
+                assert len(trip.sent(33)) == 1, trip.sent(33)
+                print(case, "including 24/7, medkit, automatic inventory dismissal, exit, calls and return to Slava OK")
                 return
             assert state["responses"] == [7, 11], info["tutorial_trace"][-12:]
             state["api"].sendchat.assert_not_called()

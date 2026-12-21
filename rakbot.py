@@ -18,7 +18,7 @@ from game_interaction import CONTEXT_INTERACTION, InteractionReply, nearby_inter
 from transport_diagnostics import TutorialTransportDiagnostics
 from story_guard import StoryGuard, skip_label
 from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
-from story_interfaces import StoryMenus, inventory_closed
+from story_interfaces import StoryMenus
 from story_transport import ENTER_CAR, StoryTransport
 from story_station import PUMP
 from story_styling import garage_marker
@@ -760,9 +760,6 @@ def worker(profile, mode, tutorial=False):
                 if menus.stage == "drive_style" and interface_id == InterfaceID.NOTIFICATION:
                     menus.garage.progress(data, api.getbotposition(), transport.driving_assigned(api))
                 menus.receive(interface_id, data, InterfaceID)
-                if (interface_id == InterfaceID.INVENTORY and menus.stage in ("medkit_use", "exit_shop")
-                        and story_actions.medkit and story_actions.medkit.close_sent and inventory_closed(data)):
-                    story_actions.medkit.close_confirmed = True
                 if interface_id == InterfaceID.DONATE_MENU and data.get("c") == 1:
                     menus.free_prize_seconds = None
                 if interface_id == KIOSK_GUIDE_INTERFACE and data.get("o") == 1:
@@ -1594,27 +1591,11 @@ def worker(profile, mode, tutorial=False):
                         if story_actions.medkit is not None and video_stage in ("medkit_use", "exit_shop"):
                             medkit = story_actions.medkit
                             medkit.observe(bot.api, video_stage, menus.medkit_notice)
-                            # The exit HUD can be hidden behind the inventory. As in
-                            # RakSAMP, close once even if the local open flag was lost.
-                            # Closing must also work while the player is frozen.
-                            if ((medkit.notice or medkit.advanced) and bot.api.getbotinterior() == 1
-                                    and bot.api.getbotsyncstate() == "onfoot" and video_stage == menus.stage):
+                            if video_stage == "exit_shop" and bot.api.getbotinterior() == 1:
                                 if menus.inventory_open and not menus.personal_inventory:
-                                    trip_status = "24/7 · жду закрытия другого окна инвентаря"
-                                elif (not medkit.close_sent and not manual and not manual_control_pending()
-                                      and not story_disconnected and not modal and bot.session.connected
-                                      and tutorial_walk_state != "manual_stage" and story_guard.allowed
-                                      and auth_state in ("authenticated", "submitted")):
-                                    medkit.close_inventory(bot.api)
+                                    trip_status = "24/7 · жду окончания обмена"
+                                elif not medkit.ready_to_exit:
                                     trip_status = medkit.describe()
-                                    with lock:
-                                        tutorial_trace.append(trip_status)
-                                        if shop_visit:
-                                            shop_visit.note(trip_status)
-                                elif medkit.close_error and not medkit.close_confirmed:
-                                    trip_status = "24/7 · закройте инвентарь вручную"
-                                elif video_stage == "exit_shop" and not medkit.ready_to_exit:
-                                    trip_status = "24/7 · жду закрытия инвентаря"
                         if video_stage == "drive_fuel" and (menus.menu is not None or menus.station.offer):
                             trip_status = "АЗС · меню открылось, жду задания заправить автомобиль"
                         if video_ready and not trip_status:
