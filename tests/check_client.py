@@ -236,7 +236,8 @@ class StoryTrip:
         api.getallvehicles = lambda: self.fleet
         api.getvehicle = self.fleet.get
         api.getallpickups = lambda: self.pickups
-        api.getbotmoney = lambda: 1200
+        # The tutorial HUD still shows 200 at the 500-ruble canister prompt.
+        api.getbotmoney = lambda: 200 if self.auto_canister else 1200
         api.SendPickup = Mock(return_value=True)
         api.inventory_action = Mock(side_effect=AssertionError)
         api.getall3dtextlabels = lambda: {
@@ -472,7 +473,8 @@ class StoryTrip:
             distance = math.dist(self.state["position"], PUMP)
             if self.auto_canister:
                 assert api.SendPickup.call_count == 2
-                if distance > 1.3:
+                # The game can stop the walk before reaching the old 1.5 m limit.
+                if distance > 2:
                     return
                 self.pickups[2048]["model_id"] = 1650
             elif api.SendPickup.call_count == 3:
@@ -481,9 +483,12 @@ class StoryTrip:
             else:
                 return
             if not self.dialog:
+                if self.auto_canister:
+                    assert 1.5 < distance <= 2 and api.getbottargetposition() is not None
                 self.show_dialog("{FFCD00}Покупка канистры",
                                  "{FFFFFF}Канистра на этой заправке стоит 500 руб\nВы хотите купить ее?",
                                  "Да", "Нет", dialog_id=0)
+                assert api.getbottargetposition() is None
             elif api.SendDialogResponse.call_count == 3:
                 api.SendDialogResponse.assert_called_with(r=1, l=0, i="")
                 if self.auto_canister:

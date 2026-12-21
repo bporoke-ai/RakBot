@@ -165,6 +165,36 @@ class StationTests(unittest.TestCase):
         self.api.SendDialogResponse.assert_called_once_with(r=1, l=0, i="")
         self.api.SendPickup.assert_not_called()
 
+    def test_dialog_stops_walk_at_reported_position_without_another_step_or_show(self):
+        station = self.at_canister()
+        self.actions.enter("canister")
+        # PyRakBR has already stopped for this window, 1.725 m from the pickup.
+        self.api.getbotposition.return_value = (2239.86, -1783.84, 21.76)
+        self.actions.shop_dialog_shown("canister", *CANISTER_MENU.values(), api=self.api)
+        for _ in range(3):
+            self.actions.tick_dialog(self.api, "canister", CANISTER_MENU, station=station)
+            self.actions.tick_pump(self.api, station, lambda: True)
+        self.api.SendDialogResponse.assert_called_once_with(r=1, l=0, i="")
+        self.api.SendPickup.assert_not_called()
+        self.assertFalse(self.actions.pending_dialog(CANISTER_MENU))
+
+    def test_early_canister_window_does_not_expand_pickup_or_trust_old_dialogs(self):
+        station = self.at_canister()
+        self.actions.enter("canister")
+        self.api.getbotposition.return_value = (2239.86, -1783.84, 21.76)
+        self.actions.tick_dialog(self.api, "canister", CANISTER_MENU, station=station)
+        self.api.GetDialog.return_value = None
+        with patch("time.monotonic", return_value=0) as now:
+            self.actions.tick_pump(self.api, station, lambda: True)
+            now.return_value = 1
+            self.actions.tick_pump(self.api, station, lambda: True)
+        self.api.SendPickup.assert_not_called()
+        self.api.GetDialog.return_value = CANISTER_MENU
+        self.api.getbotposition.return_value = (PUMP[0] - 2.01, *PUMP[1:])
+        self.actions.shop_dialog_shown("canister", *CANISTER_MENU.values(), api=self.api)
+        self.actions.tick_dialog(self.api, "canister", CANISTER_MENU, station=station)
+        self.api.SendDialogResponse.assert_not_called()
+
     def test_same_id_is_not_permission_to_use_a_different_pickup(self):
         station = self.at_canister()
         self.actions.shop_dialog_shown("canister", *CANISTER_MENU.values(), api=self.api)

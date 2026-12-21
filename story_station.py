@@ -8,6 +8,9 @@ from story_shop import pickup_near
 
 # Centre of the streamed pickup. The menu opens while still walking towards it.
 PUMP = (2241.567627, -1783.595337, 21.756336)
+# A server dialog stops the walk immediately (observed at 1.73 m). This
+# applies only to that window. Requesting the pickup still requires 0.5 m.
+PUMP_DIALOG_RADIUS = 2.0
 PUMP_SETTLE = 0.25
 STATION = (2240.49, -1783.95, 20.94)
 PARKED = (2199.32, -1786.51, 20.98)
@@ -25,7 +28,7 @@ def canister_pickup(api):
 def canister_contact(api):
     match = canister_pickup(api)
     if (match and api.getbotinterior() == 0 and api.getbotsyncstate() == "onfoot"
-            and near(api.getbotposition(), match[1], 1.5)):
+            and near(api.getbotposition(), match[1], PUMP_DIALOG_RADIUS)):
         return match
 
 
