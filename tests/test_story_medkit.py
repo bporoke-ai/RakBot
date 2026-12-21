@@ -215,18 +215,18 @@ class Visit(unittest.TestCase):
         self.assertFalse(self.ui.inventory_open)
         self.assertIsNone(self.ui.inventory)
 
-    def test_exit_task_starts_five_minute_pause_without_heal_notice_or_close_echo(self):
+    def test_exit_task_starts_five_second_pause_without_heal_notice_or_close_echo(self):
         self.api.getbotposition.return_value = SHOP_EXIT
         self.api.getallpickups.return_value = {733: pickup(SHOP_EXIT)}
         with patch("time.monotonic", return_value=0) as now:
             self.actions.medkit = medkit = MedkitUse(7, 35)
-            for now.return_value, clock in ((6, "05:00"), (66, "04:00"), (305.99, "00:01")):
+            for now.return_value, clock in ((6, "00:05"), (7, "00:04"), (10.99, "00:01")):
                 medkit.observe(self.api, "exit_shop", False)
                 medkit.close_inventory(self.api)
                 self.actions.tick_shop_exit(self.api, "exit_shop")
                 self.assertIn("до выхода из 24/7 · " + clock, self.actions.status)
                 self.api.SendPickup.assert_not_called()
-            now.return_value = 306
+            now.return_value = 11
             self.actions.tick_shop_exit(self.api, "exit_shop")
             self.api.SendPickup.assert_called_once_with(733)
             self.assertNotIn("до выхода", medkit.describe())
@@ -238,7 +238,7 @@ class Visit(unittest.TestCase):
         self.api.getallpickups.return_value = {733: pickup(SHOP_EXIT)}
         with patch("time.monotonic", return_value=0) as now:
             self.actions.medkit = medkit = MedkitUse(0, 40)
-            for now.return_value in (0, 2, 301):
+            for now.return_value in (0, 2, 6):
                 medkit.observe(self.api, "medkit_use", True)
                 medkit.close_inventory(self.api)
                 self.actions.tick_shop_exit(self.api, "exit_shop")
@@ -253,11 +253,11 @@ class Visit(unittest.TestCase):
             medkit = MedkitUse(3, 40)
             medkit.observe(self.api, "medkit_use", True)
             medkit.close_inventory(self.api)
-            now.return_value = 304.99
+            now.return_value = 9.99
             medkit.close_confirmed = True
             medkit.observe(self.api, "exit_shop", True)
             self.assertFalse(medkit.ready_to_exit)
-            now.return_value = 305
+            now.return_value = 10
             self.assertTrue(medkit.ready_to_exit)
 
     def test_elapsed_time_does_not_override_a_rejected_inventory_close(self):
@@ -266,7 +266,7 @@ class Visit(unittest.TestCase):
             medkit.observe(self.api, "exit_shop", False)
             self.api.session.send_json.return_value = False
             medkit.close_inventory(self.api)
-            now.return_value = 310
+            now.return_value = 6
             self.assertFalse(medkit.ready_to_exit)
             medkit.close_confirmed = True
             self.assertTrue(medkit.ready_to_exit)

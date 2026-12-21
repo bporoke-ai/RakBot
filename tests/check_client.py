@@ -256,9 +256,9 @@ class StoryTrip:
             elapsed = self.state["ticks"] - self.used_at
             assert commands == ["/e", "/buy", "/inv"]
             # The worker runs after each simulated quarter-second tick.
-            if elapsed <= 1200:
+            if elapsed <= 20:
                 assert self.at("medkit_buy.walk") and not api.SendPickup.called
-            if elapsed == 600:
+            if elapsed == 10:
                 self.task("exit_shop")
             if self.trade and elapsed <= 2:
                 # Do not close somebody else's exchange or walk away from it.
@@ -487,7 +487,7 @@ class StoryTrip:
         elif self.stage == "return_final" and api.pickup_interact.call_count == 7:
             assert self.seat == 0 and self.at("return_final.walk")
             self.done = True
-        if self.done or self.state["ticks"] >= 2200 + 1200:
+        if self.done or self.state["ticks"] >= 2200:
             signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
 
@@ -613,7 +613,7 @@ def check(case):
             assert json.loads(expected)["password"] not in json.dumps(info)
             if trip:
                 assert trip.done, (trip.stage, state["position"], info["story_action_status"], info["tutorial_trace"][-4:])
-                assert 300 <= trip.exit_walk_delay <= 300.25, trip.exit_walk_delay
+                assert 5 <= trip.exit_walk_delay <= 5.25, trip.exit_walk_delay
                 close = "игра подтвердила закрытие инвентаря" if trip.close_first or trip.trade else "отправлено закрытие инвентаря"
                 assert close in info["story_medkit"], info["story_medkit"]
                 print(case, "24/7, medkit, inventory close, walk after", trip.exit_walk_delay, "s, return to Slava OK")
