@@ -173,11 +173,11 @@ class Visit(unittest.TestCase):
         with patch("time.monotonic", return_value=0) as now:
             self.event(87, o=1, id=22)
             self.ui.enter("medkit_use")
-            now.return_value = 2.8
+            now.return_value = 1.19
             self.event(87, o=1, id=22)
             self.assertTrue(self.ui.shop_guide_pending)
             self.assertIsNone(self.ui.next_prompt(1))
-            now.return_value = 3
+            now.return_value = 1.2
             prompt = self.ui.next_prompt(1)
             self.ui.start_prompt(prompt)
             prompt.send(self.api)

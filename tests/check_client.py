@@ -208,7 +208,7 @@ class StoryTrip:
             assert commands == ["/e", "/buy", "/inv"]
             assert self.sent(87) == [{"c": 1}]
             if self.inv_opened is None:
-                assert 2.9 <= (self.state["ticks"] - self.hint_opened) * .25 <= 3.5
+                assert 1.2 <= (self.state["ticks"] - self.hint_opened) * .25 <= 1.75
                 self.inv_opened = self.state["ticks"]
                 self.ui(39, c=1)
                 self.ui(33, o=1, i=0, it=[58, 1, 0, 0, 0, 22, 1, 7, 0, 0])

@@ -28,7 +28,7 @@ MEDKIT_NOTICE = "вы использовали аптечку. здоровье 
 STORY_NOTICES = {"цель изменена", "прогресс сохранен", MEDKIT_NOTICE}
 SHOP_CALL_STAGES = {"drive_shop", "exit_shop", "enter_style_car"}
 TIMED_GUIDES = {
-    "22": ({"medkit_buy", "medkit_use"}, 2.9),
+    "22": ({"medkit_buy", "medkit_use"}, 1.2),
     "24": ({"repair_buy", "exit_second_shop"}, 3),
     "2": ({"drive_fuel"}, 3),
 }
