@@ -18,10 +18,13 @@ from slava_routes import ALTERNATE_SPAWN, ROUTES, SpawnApproach
 from story_kiosk import KioskRun, PATH
 from story_routes import INDOOR_LEGS, RecordedRoute, routes
 from story_guard import MILESTONES
-from story_interfaces import SHOP_CALL_POINT
+from story_drive import CALL_GATE_INDEX, GAPS, POINTS, SlavaDrive
+from story_gps import DRIVE_PATHS
 from story_shop import MEDKIT_COUNTER, SECOND_DOOR, SHOP_EXIT
 from story_station import PUMP
 from story_styling import GARAGE
+
+SHOP_CALL_POINT = POINTS["first_shop"][CALL_GATE_INDEX]
 
 
 def check_movement(Bot):
@@ -65,23 +68,16 @@ def check_movement(Bot):
             step()
         assert kiosk.standing_at == PATH[-1], kiosk.status
         follow = RecordedRoute(clock=clock)
-        previous = "kiosk.walk"
+        player.set_onfoot()
         for key, leg in routes().items():
             stage, mode = key.split(".")
-            # For adjacent walks, the ramp and the fuel stop, keep the actual
-            # end position. The garage and doors transfer the player in game.
+            assert mode == "walk"
             inside = key in INDOOR_LEGS
-            if (previous.split(".")[1] != mode or player.interior != inside
-                    or key == "drive_fuel.vehicle"):
+            if player.interior != inside or math.dist(api.getbotposition(), leg["points"][0]) > 4:
                 player.update_position(*leg["points"][0])
             player.interior = int(inside)
-            if mode == "vehicle":
-                player.set_vehicle_state(17)
-            else:
-                player.set_onfoot()
             for _ in range(60 * len(leg["points"])):
-                follow.tick(api, "uniform" if stage == "dig" else stage, True, (17, 1),
-                            hired=stage == "dig",
+                follow.tick(api, "uniform" if stage == "dig" else stage, True, hired=stage == "dig",
                             door_target=leg["points"][-1] if key in ("drive_shop.walk", "enter_shop.walk") else None)
                 assert not follow.failed, (key, follow.status)
                 if follow.finish:
@@ -90,28 +86,61 @@ def check_movement(Bot):
                 step()
             assert follow.finish == leg["finish"], (key, follow.status)
             assert math.dist(api.getbotposition(), leg["points"][-1]) <= 0.18, key
-            previous = key
-        print("PyRakBR movement OK", len(ROUTES), "spawns + alternate, kiosk,", len(routes()), "story legs")
+
+        drive = SlavaDrive(clock=clock)
+        player.interior = 0
+        player.set_vehicle_state(17)
+        for stage, legs in DRIVE_PATHS.items():
+            first = POINTS[legs[0]][0]
+            if math.dist(api.getbotposition(), first) > 4 or stage == "drive_fuel":
+                player.update_position(*first)
+            answered = False
+            for key in legs:
+                path = POINTS[key]
+                if key in GAPS.values():
+                    player.update_position(*path[0])
+                for _ in range(300 * len(path)):
+                    drive.tick(api, stage, True, True, answered=answered)
+                    assert not drive.failed, (key, drive.index, drive.status, api.getbotposition())
+                    if key == "first_shop" and drive.index > CALL_GATE_INDEX and not answered:
+                        assert api.getbottargetposition() is None
+                        answered = True
+                        continue
+                    if drive.finish or (key in GAPS and drive.index == len(path)):
+                        break
+                    assert api.getbottargetposition() is not None, (key, drive.status, api.getbotposition())
+                    step()
+                assert drive.key == key and drive.index == len(path), (key, drive.status, drive.index)
+                assert math.dist(api.getbotposition(), path[-1]) <= 1.8, (key, api.getbotposition())
+        print("PyRakBR movement OK", len(ROUTES), "spawns + alternate, kiosk,",
+              len(routes()), "walks,", len(POINTS), "vehicle tracks")
 
 
 class StoryTrip:
     """Check worker navigation with local game events, a distant GPS pin and delayed exit HUDs.
 
-    Commands arrive instantly here. The separate movement test exercises
-    the PyRakBR motion controller. Purchases and quest results are fixtures.
+    The motion scenario runs the pinned PyRakBR controller inside the worker.
+    The two faster scenarios complete commands immediately. Purchases, calls
+    and server position transfers are always local fixtures.
     """
-    def __init__(self, emitter, state, *, early_boarding=False):
+    def __init__(self, emitter, state, *, early_boarding=False, motion=False):
+        self.motion = motion
         self.early_boarding = early_boarding
         self.events = emitter
         self.state = state
         self.seat = 0
         self.interior = 0
         self.dialog = None
-        self.car = dict(vehicle_id=9, model_id=1, **dict(zip("xyz", routes()["drive_shop.vehicle"]["points"][0])))
+        self.car = dict(vehicle_id=9, model_id=1, **dict(zip("xyz", POINTS["first_shop"][0])))
         self.fleet = {}
-        self.parking = (2308.2, -1920.1, 21.04) if early_boarding else routes()["drive_shop.vehicle"]["points"][-1]
-        self.garage = GARAGE if early_boarding else routes()["drive_style.vehicle"]["points"][-1]
+        self.parking = (2308.2, -1920.1, 21.04) if early_boarding else POINTS["first_shop"][-1]
+        self.garage = GARAGE if early_boarding else POINTS["styling"][-1]
         self.pickups = {}
+        self.engine_commands = [] if early_boarding else ["/e"]
+        self.guide_count = int(not early_boarding)
+        self.rides = []
+        self.moves = {key: [] for key in POINTS}
+        self.calls = set()
         self.inv_opened = None
         self.hint_opened = None
         self.hud_restored = False
@@ -136,7 +165,21 @@ class StoryTrip:
 
     def move(self, *xyz, mode, **kwargs):
         assert mode == ("vehicle" if self.seat else "walk")
-        assert math.dist(xyz, self.state["position"]) <= (11 if self.seat else 5)
+        if self.seat:
+            paths = DRIVE_PATHS[self.stage]
+            key = paths[-1] if paths[0] in self.rides else paths[0]
+            assert xyz in POINTS[key] or (key == "first_shop" and xyz == self.parking) or (
+                key == "styling" and xyz == self.garage), (key, xyz)
+            assert kwargs["stop_on_dialog"] and "coord_delay" not in kwargs
+            assert math.dist(xyz, self.state["position"]) <= (96 if key in ("first_shop", "styling") else 36)
+            self.moves[key].append(xyz)
+        elif self.stage in ("enter_first", "enter_style_car", "drive_style"):
+            assert xyz == tuple(self.car[k] for k in "xyz")
+            assert 5 < math.dist(xyz, self.state["position"]) <= 40
+        else:
+            assert math.dist(xyz, self.state["position"]) <= 5, (self.stage, xyz, self.state["position"])
+        if self.motion:
+            return self.engine_move(*xyz, mode=mode, **kwargs)
         self.state["position"] = xyz
         return self.state["ticks"] + 1
 
@@ -148,13 +191,19 @@ class StoryTrip:
             assert math.dist(self.state["position"], self.parking) < 0.18
         self.seat = key
         if key:
-            self.state["position"] = tuple(self.car[k] for k in "xyz")
+            if self.motion:
+                self.player.set_vehicle_state(key, seat_id=0)
+            else:
+                self.state["position"] = tuple(self.car[k] for k in "xyz")
         else:
             self.car.update(zip("xyz", self.state["position"]))
+            self.player.set_onfoot()
         return True
 
     def start(self, api):
         self.api = api
+        self.player = api.session.players.bot
+        self.engine_move = api.MoveToCoord
         api.getbotsyncstate = lambda: "vehicle" if self.seat else "onfoot"
         api.getbotinterior = lambda: self.interior
         api.getbotvehicle = lambda: dict(vehicle_id=self.seat, seat_id=0)
@@ -170,6 +219,7 @@ class StoryTrip:
         api.setbotvehicle = self.board
         api.MoveToCoord = self.move
         api.sendchat = Mock(return_value=True)
+        api.send_notification_response = Mock()
         api.GetDialog = lambda: self.dialog
         api.SendDialogResponse = Mock(return_value=True)
         api.pickup_interact = Mock(return_value=True)
@@ -177,16 +227,19 @@ class StoryTrip:
         api.session.sync.enabled = True
         api.session.sync.send_player_sync = Mock(return_value=True)
         self.state["position"] = routes()["parking.walk"]["points"][0]
+        self.player.update_position(*self.state["position"])
         for key in ("approach", "kiosk", "return_first", "parking"):
             self.task(key)
 
     def at(self, key):
-        return math.dist(self.state["position"], routes()[key]["points"][-1]) <= 0.18
+        stop = POINTS[key][-1] if key in POINTS else routes()[key]["points"][-1]
+        return math.dist(self.state["position"], stop) <= 0.18
 
     def transfer(self, interior, leg):
         self.interior = interior
         self.events.emit("OnSetInterior", self.api, interior)
-        self.state["position"] = routes()[leg]["points"][0]
+        self.state["position"] = routes()[leg]["points"][0] if isinstance(leg, str) else leg
+        self.player.update_position(*self.state["position"])
         self.events.emit("OnSetPosition", self.api, *self.state["position"])
 
     def ui(self, interface, **data):
@@ -203,7 +256,7 @@ class StoryTrip:
         api = self.api
         commands = [c.args[0] for c in api.sendchat.call_args_list]
         if self.stage == "medkit_buy":
-            if commands == ["/e", "/buy"] and not self.dialog:
+            if commands == self.engine_commands + ["/buy"] and not self.dialog:
                 self.dialog = dict(dialog_id=5, dialog_style=2, dialog_title="Магазин 24/7",
                                    dialog_info="1. Телефон\n2. Аптечка", dialog_button1="Купить")
             elif api.SendDialogResponse.call_count == 2:
@@ -214,8 +267,8 @@ class StoryTrip:
                 self.ui(87, o=1, id=22)
                 self.task("medkit_use")
         elif self.stage == "medkit_use" and "/inv" in commands:
-            assert commands == ["/e", "/buy", "/inv"]
-            assert self.sent(87) == [{"c": 1}]
+            assert commands == self.engine_commands + ["/buy", "/inv"]
+            assert self.sent(87) == [{"c": 1}] * (1 + self.guide_count)
             if self.inv_opened is None:
                 assert 1.2 <= (self.state["ticks"] - self.hint_opened) * .25 <= 1.75
                 self.inv_opened = self.state["ticks"]
@@ -237,6 +290,7 @@ class StoryTrip:
                     self.ui(13, o=1, t=3, i="Вы использовали аптечку. Здоровье пополнено на 60 единиц.")
                 else:
                     self.state["position"] = (1546.37, 415.74, 1001.04)
+                    self.player.update_position(*self.state["position"])
                     self.events.emit("OnSetPosition", api, *self.state["position"])
                 self.exit_start = self.state["position"]
                 self.task("exit_shop")
@@ -268,7 +322,7 @@ class StoryTrip:
                 assert [c.args[0] for c in api.SendPickup.call_args_list] == [733, 733]
                 assert math.dist(self.state["position"], SHOP_EXIT) < 0.18
                 self.pickups.clear()
-                self.transfer(0, "drive_style.walk")
+                self.transfer(0, (2307.36, -1912.12, 21.85))
                 self.ui(39, c=1)
                 if not self.early_boarding:
                     self.ui(65, o=1, t=2, h="Дядя Слава", b="Ответить")
@@ -284,7 +338,7 @@ class StoryTrip:
                 if self.early_boarding and self.seat:
                     self.task("drive_style")
                     self.events.emit("onSetMapIcon", api, 1, self.garage, 85, 0)
-                elif not self.early_boarding and self.at("drive_style.walk"):
+                elif not self.early_boarding:
                     assert self.seat == 0
                     self.task("drive_style")
 
@@ -318,7 +372,7 @@ class StoryTrip:
             self.painted = True
             self.ui(28, c=1)
             self.ui(65, o=1, t=5, h="Дядя Слава", b="Ответить")
-            self.transfer(0, "drive_fuel.vehicle")
+            self.transfer(0, POINTS["fuel"][0])
         elif self.painted and len(self.sent(65)) == 3:
             assert self.sent(65)[-1] == {"t": 5, "b": 1}
             if self.conversation(7, ("Алло! Блин, я же совсем забыл!", "Там в “ласточке” бензина",
@@ -328,15 +382,15 @@ class StoryTrip:
 
     def station_step(self):
         api = self.api
-        if self.stage == "drive_fuel" and self.at("drive_fuel.vehicle"):
-            assert len(self.sent(87)) == 2
+        if self.stage == "drive_fuel" and self.at("fuel"):
+            assert len(self.sent(87)) == 2 + self.guide_count
             self.ui(2, o=1, r=1, v=1, m=112, ma=[25]*5,
                     h="Рекомендуемый тип топлива: [color=#ffc700]95[/color]")
             self.task("refuel")
         elif self.stage == "refuel" and self.sent(2):
             assert self.sent(2) == [{"f": 1, "t": 0, "v": 5}]
             self.task("leave_fuel")
-        elif self.stage == "leave_fuel" and self.at("leave_fuel.vehicle"):
+        elif self.stage == "leave_fuel" and self.at("pull_out"):
             if not self.station_called:
                 self.station_called = True
                 self.ui(39, c=1)
@@ -362,21 +416,55 @@ class StoryTrip:
                 self.pickups[901] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SECOND_DOOR)))
                 self.task("enter_shop")
 
+    def late_call(self, kind, start, lines):
+        if kind not in self.calls:
+            self.calls.add(kind)
+            self.ui(65, o=1, h="Дядя Слава", t=kind, b="Ответить",
+                    s="Нажмите 'Ответить' для ответа на звонок дяди Славы.")
+        elif {"t": kind, "b": 1} in self.sent(65):
+            assert self.sent(65).count({"t": kind, "b": 1}) == 1
+            return self.conversation(start, lines)
+        return False
+
+    def ride(self, key):
+        assert self.seat and self.at(key)
+        count = len(self.rides)
+        replies = [c for c in self.api.send_notification_response.call_args_list if c.kwargs["notification_type"] == 7]
+        if len(replies) == count:
+            self.ui(13, o=1, t=7, s=12 + count, b=0, d=10, i="Хочешь пропустить поездку?", k="Да")
+        else:
+            assert len(replies) == count + 1
+            self.api.send_notification_response.assert_called_with(
+                notification_type=7, notification_s=12 + count, button=0)
+            self.rides.append(key)
+            self.transfer(0, POINTS[GAPS[key]][0])
+
     def step(self):
         api = self.api
+        if self.motion:
+            self.player.advance_movement_step()
+            self.state["position"] = self.player.get_position()
         if self.stage == "parking" and api.pickup_interact.called:
             assert self.at("parking.walk")
             if not self.dialog:
-                self.dialog = dict(dialog_id=8, dialog_style=2, dialog_title="Вызов транспорта",
-                                   dialog_info="1. Ласточка дяди Славы Бесплатно Вызвать",
+                self.dialog = dict(dialog_id=8, dialog_style=5 if self.early_boarding else 2,
+                                   dialog_title="Вызов транспорта",
+                                   dialog_info=("Номер\tНазвание\tСтоимость\n1\tЛасточка дяди Славы\tБесплатно"
+                                                if self.early_boarding else "Ласточка дяди Славы\tБесплатно"),
                                    dialog_button1="Выбрать", dialog_button2="")
             elif api.SendDialogResponse.called:
                 self.dialog = None
                 self.fleet[9] = self.car
+                if self.guide_count:
+                    self.ui(87, o=1, id=21)
                 self.task("enter_first")
-        elif self.stage == "enter_first" and self.seat:
+        elif self.stage == "enter_first" and self.seat and self.engine_commands:
+            assert self.sent(87) == [{"c": 1}]
+            self.stage = "start_engine"
+            self.ui(39, o=1, mq="Заведите двигатель автомобиля")
+        elif (self.stage == "enter_first" and self.seat) or (self.stage == "start_engine" and api.sendchat.called):
             self.task("drive_shop")
-            self.events.emit("OnSetRaceCheckpoint", api, 0, routes()["drive_shop.vehicle"]["points"][-1],
+            self.events.emit("OnSetRaceCheckpoint", api, 0, POINTS["first_shop"][-1],
                              (0, 0, 0), 2)
         elif self.stage == "drive_shop":
             at_call = (math.dist(self.state["position"], SHOP_CALL_POINT) < 0.5
@@ -395,7 +483,7 @@ class StoryTrip:
                 if self.early_boarding:
                     self.events.emit("onSetMapIcon", api, 1, self.parking, 85, 0)
             elif self.at("drive_shop.walk"):
-                api.sendchat.assert_called_once_with("/e")
+                assert [c.args[0] for c in api.sendchat.call_args_list] == self.engine_commands
                 assert self.sent(114) == [{"c": 1}]
                 if not self.progress:
                     self.progress = True
@@ -416,7 +504,7 @@ class StoryTrip:
             self.transfer(1, "repair_buy.walk")
             self.task("repair_buy")
         elif self.stage == "repair_buy" and self.at("repair_buy.walk"):
-            if api.sendchat.call_count == 3:
+            if api.sendchat.call_count == 2 + len(self.engine_commands):
                 api.getall3dtextlabels = lambda: {
                     10: dict(text="Список товаров Введите /buy", attached_player_id=65535,
                              attached_vehicle_id=65535, **dict(zip("xyz", MEDKIT_COUNTER)))}
@@ -432,12 +520,12 @@ class StoryTrip:
                 self.ui(87, o=1, id=24)
         elif self.stage == "exit_second_shop" and self.interior and not self.repair_guide_closed:
             assert self.at("repair_buy.walk")
-            if len(self.sent(87)) == 3:
+            if len(self.sent(87)) == 3 + self.guide_count:
                 self.ui(87, c=1, id=24)
                 self.repair_guide_closed = True
         elif self.stage == "exit_second_shop" and self.interior and api.SendPickup.call_count == 5:
             api.SendPickup.assert_called_with(996)
-            assert self.sent(87) == [{"c": 1}] * 3
+            assert self.sent(87) == [{"c": 1}] * (3 + self.guide_count)
             assert math.dist(self.state["position"], SHOP_EXIT) <= 0.18
             self.pickups.clear()
             api.getall3dtextlabels = lambda: {
@@ -447,10 +535,15 @@ class StoryTrip:
         elif self.stage == "exit_second_shop" and self.at("enter_second_car.walk"):
             self.task("enter_second_car")
         elif self.stage == "enter_second_car" and self.seat:
-            self.task("drive_arzamas")
-        elif self.stage == "drive_arzamas" and self.at("drive_arzamas.vehicle"):
-            self.task("drive_mine")
-        elif self.stage == "drive_mine" and self.at("drive_mine.vehicle"):
+            if self.late_call(8, 13, ("Алло! Слушай, а как у тебя с деньгами?", "Вот что, если хочешь заработать")):
+                self.task("drive_arzamas")
+        elif self.stage == "drive_arzamas" and self.at("arzamas"):
+            if self.late_call(9, 15, ("Алло! Там на шахте мой приятель работает", "Если что, он тебя всегда пристроит",
+                                     "Хороший бригадир")):
+                self.task("drive_mine")
+        elif self.stage == "drive_mine" and self.at("mine_road"):
+            self.ride("mine_road")
+        elif self.stage == "drive_mine" and self.at("mine_park"):
             self.task("enter_mine")
         elif self.stage == "enter_mine" and self.at("enter_mine.walk") and api.pickup_interact.call_count == 2:
             self.transfer(3, "uniform.walk")
@@ -472,13 +565,29 @@ class StoryTrip:
             assert self.at("exit_mine.walk")
             self.transfer(0, "enter_return_car.walk")
         elif self.stage == "exit_mine" and self.at("enter_return_car.walk"):
-            self.task("enter_return_car")
+            if self.late_call(10, 18, ("Алло! Ну как, ручонки с коленками", "Ладно, возвращайся")):
+                self.task("enter_return_car")
         elif self.stage == "enter_return_car" and self.seat:
-            self.task("return_final")
+            if self.late_call(11, 20, ("Алло! Учти, что работы у нас разной много", "Да и где потратить заработанное",
+                                       "Хочешь тебе — машина")):
+                self.task("return_final")
+        elif self.stage == "return_final" and self.at("home_road"):
+            self.ride("home_road")
         elif self.stage == "return_final" and api.pickup_interact.call_count == 7:
             assert self.seat == 0 and self.at("return_final.walk")
+            assert self.rides == ["mine_road", "home_road"]
+            assert len(self.sent(65)) == 8 and len(self.sent(114)) == 23
+            for key, path in POINTS.items():
+                expected = list(path[1:])
+                if self.early_boarding:
+                    if key == "first_shop":
+                        expected.append(self.parking)
+                    if key == "styling":
+                        expected = [path[0], *expected[:-1], self.garage]
+                assert self.moves[key] == expected, (key, len(self.moves[key]), len(expected),
+                                                    [path.index(p) if p in path else p for p in self.moves[key]])
             self.done = True
-        if self.done or self.state["ticks"] >= 2200:
+        if self.done or self.state["ticks"] >= (12000 if self.motion else 2200):
             signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
 
@@ -494,7 +603,8 @@ def check(case):
     state = {"ticks": 0, "position": ROUTES[0].spawn, "responses": [], "next": None}
     registering = case in ("auto", "taken")
     invalid = case in ("taken", "registration_required")
-    trip = StoryTrip(emitter, state, early_boarding=case == "trip_early") if case in ("trip", "trip_early") else None
+    trip = (StoryTrip(emitter, state, early_boarding=case != "trip", motion=case == "trip_motion")
+            if case in ("trip", "trip_early", "trip_motion") else None)
     south = case == "south"
     if south:
         state["position"] = ROUTES[3].spawn
@@ -509,7 +619,7 @@ def check(case):
         def server(message):
             registration.handle(dict(interface_id=InterfaceID.AUTH, json=message))
 
-        server({"o": 1, "r": int(case in ("taken", "existing", "south", "trip", "trip_early"))})
+        server({"o": 1, "r": int(trip is not None or case in ("taken", "existing", "south"))})
         if invalid:
             session.send_json.assert_not_called()
             return True
@@ -524,12 +634,14 @@ def check(case):
         assert registration.state == ("submitted" if registering else "authenticated")
         api.getbotposition = lambda: state["position"]
         api.getbotsyncstate = lambda: "onfoot"
-        api.getbottargetposition = lambda: None
+        if not (trip and trip.motion):
+            api.getbottargetposition = lambda: None
         api.getbotinterior = lambda: 0
         api.getall3dtextlabels = lambda: {
             1: dict(text="Дядя Слава", attached_player_id=65535, attached_vehicle_id=65535,
                     **dict(zip("xyz", ROUTES[3 if south or state["responses"] else 0].goal)))}
-        api.MoveToCoord = lambda *p, **kw: state.update(position=p) or 1
+        if not trip:
+            api.MoveToCoord = lambda *p, **kw: state.update(position=p) or 1
         def npc_pickup(_):
             # Only the first two interactions are Slava. The third one is
             # the kiosk and must not create another NPC conversation.
@@ -552,7 +664,11 @@ def check(case):
         api = state["api"]
         state["ticks"] += 1
         if trip:
-            return trip.step()
+            try:
+                return trip.step()
+            except Exception as error:
+                state["trip_error"] = error
+                raise
         action = state["next"]
         state["next"] = None
         if action == "intro":
@@ -581,7 +697,7 @@ def check(case):
     clock.monotonic = lambda: state["ticks"] * 0.25
     with (tempfile.TemporaryDirectory() as d, patch.object(rakbot, "DATA", Path(d)),
           patch.object(Bot, "_start_window_title_updater"),
-          patch("story_transport.time", clock), patch.object(rakbot, "time", clock),
+          patch("logic.movement.time", clock), patch("story_transport.time", clock), patch.object(rakbot, "time", clock),
           patch("story_actions.time", clock), patch("story_interfaces.time", clock),
           patch("story_shop.time", clock), patch("story_medkit.time", clock),
           patch.object(BotAPI, "connect", connect), patch.object(BotAPI, "is_connected", return_value=True),
@@ -593,6 +709,8 @@ def check(case):
         profile = rakbot.get_profile("192.0.2.1", 7777, "Test_Demo", pending=True)
         expected = profile.read_bytes()
         result = rakbot.worker(profile, "auto" if registering else "existing", True)
+        if "trip_error" in state:
+            raise state["trip_error"]
         info = json.loads(profile.with_name("status.json").read_text())
         assert not profile.exists()
         if invalid:
@@ -618,7 +736,7 @@ def check(case):
 
 if __name__ == "__main__":
     if len(sys.argv) == 1:
-        for variant in ("existing", "auto", "taken", "registration_required", "south", "routes", "trip", "trip_early"):
+        for variant in ("existing", "auto", "taken", "registration_required", "south", "routes", "trip", "trip_early", "trip_motion"):
             subprocess.run([sys.executable, __file__, variant], check=True, timeout=15)
     else:
         check(sys.argv[1])

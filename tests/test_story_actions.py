@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import patch
-from story_actions import StoryActions, RouteRunner, dialog_choice, foreman_answer
+from story_actions import StoryActions, dialog_choice, foreman_answer
 
 def dialog(title, text, b1="Купить", b2="", style=2):
     return {"dialog_id":1, "dialog_title":title, "dialog_info":text,
@@ -80,28 +80,6 @@ class ActionsTests(unittest.TestCase):
     def test_unknown_case_no_action(self):
         api=API(); a=StoryActions()
         a.tick_case(api,"gift",[{"case_id":42,"count":1}],[])
-        self.assertEqual(api.calls,[])
-    def test_route_order(self):
-        api=API(); r=RouteRunner([[0,0,0],[10,0,0],[20,0,0]])
-        r.tick(api,(0,0,0),False,True)
-        r.tick(api,(0,0,0),False,True)
-        self.assertEqual(api.calls[0][1],(10,0,0))
-        r.tick(api,(10,0,0),True,True)
-        self.assertEqual(r.index,1)
-        r.tick(api,(10,0,0),False,True)
-        r.tick(api,(10,0,0),False,True)
-        self.assertEqual(api.calls[1][1],(20,0,0))
-        r.tick(api,(20,0,0),False,True)
-        self.assertTrue(r.finished)
-    def test_route_no_midpoint_or_large_gap(self):
-        api=API(); r=RouteRunner([[0,0,0],[10,0,0],[20,0,0]])
-        r.tick(api,(10,0,0),False,True)
-        self.assertTrue(r.failed)
-        self.assertTrue(RouteRunner([[0,0,0],[100,0,0]]).failed)
-        self.assertEqual(api.calls,[])
-    def test_route_no_data(self):
-        api=API(); a=StoryActions()
-        a.tick_route(api,"drive_shop",(0,0,0),True)
         self.assertEqual(api.calls,[])
     def test_mine_requires_job_and_unique_marker(self):
         api=API(); a=StoryActions()

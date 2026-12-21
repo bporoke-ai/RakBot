@@ -3,6 +3,7 @@ import math
 import time
 
 from game_interaction import sync_standing
+from story_drive import POINTS
 from story_gps import point
 from story_routes import DOOR_TOLERANCE, routes
 
@@ -20,9 +21,15 @@ MENU_WAIT = 2.0
 
 
 def parking_marker(goal):
-    stop = routes()["drive_shop.vehicle"]["points"][-1]
+    stop = POINTS["first_shop"][-1]
     return (point(goal) is not None and math.dist(goal, stop) <= 12
             and abs(goal[2] - stop[2]) <= 3 and math.dist(goal, FIRST_DOOR) > 4)
+
+
+def shop_parking(feed):
+    """A door icon can coexist with the car's own parking pin."""
+    parking = {p for p in feed.icons.values() if parking_marker(p)}
+    return parking.pop() if len(parking) == 1 else None
 
 
 def shop_marker(feed):
@@ -31,9 +38,9 @@ def shop_marker(feed):
              and abs(p[2] - FIRST_DOOR[2]) <= 1.6}
     if doors:
         return doors.pop() if len(doors) == 1 else None
-    parking = {p for p in feed.icons.values() if parking_marker(p)}
+    parking = shop_parking(feed)
     if parking:
-        return parking.pop() if len(parking) == 1 else None
+        return parking
     goal = feed.snapshot()["goal"]
     return None if parking_marker(goal) else goal
 

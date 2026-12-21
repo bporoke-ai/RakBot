@@ -1,23 +1,39 @@
-"""Live quest marker tracking. No straight-line navigation to distant map pins.
-
-The engine exposes checkpoint/map icon events but not a road graph. A race
-checkpoint is treated as an ordered intermediate waypoint, not a final goal.
-Only short segments are attempted; obstacles cannot be checked by this engine.
-"""
+"""Stage-scoped telemetry, fresh road checkpoints and destination icons."""
 import math
 
-DRIVE_TASKS = frozenset({"drive_shop", "drive_style", "drive_fuel", "leave_fuel",
-                         "drive_arzamas", "drive_mine", "return_final"})
-
-MAX_SEGMENT = 25.0
-MAX_HEIGHT = 4.0
+DRIVE_PATHS = {
+    "drive_shop": ("first_shop",),
+    "drive_style": ("styling",),
+    "drive_fuel": ("fuel",),
+    "leave_fuel": ("pull_out",),
+    "drive_arzamas": ("arzamas",),
+    "drive_mine": ("mine_road", "mine_park"),
+    "return_final": ("home_road", "home_park"),
+}
+DRIVE_TASKS = frozenset(DRIVE_PATHS)
 ARRIVAL = 1.0
+
 
 def point(value):
     if (isinstance(value, (tuple, list)) and len(value) == 3
-        and all(type(v) in (int,float) and math.isfinite(v) for v in value)):
+            and all(type(v) in (int, float) and math.isfinite(v) for v in value)):
         return tuple(value)
     return None
+
+
+def route_snapshot(key, path, index, goal, position):
+    """Include bends, and use the accepted live endpoint for the last segment."""
+    total = len(path)
+    current = min(index, total - 1)
+    target = goal if current == total - 1 else path[current]
+    pos = point(position)
+    left = None
+    if pos:
+        tail = [pos, *path[current:-1], goal]
+        left = round(sum(math.dist(a, b) for a, b in zip(tail, tail[1:])), 1)
+    return {"leg": key, "index": current + 1, "total": total,
+            "target": target, "goal": goal, "remaining": left}
+
 
 class GPSFeed:
     """Called under the worker's existing lock. Stage-scoped live snapshots."""
@@ -37,10 +53,11 @@ class GPSFeed:
 
     def set_checkpoint(self, value):
         if self.stage in DRIVE_TASKS:
-            self.checkpoint = point(value[:3]) if value is not None else None
+            self.checkpoint = point(value[:3]) if isinstance(value, (tuple, list)) else None
 
     def set_race(self, value):
         if self.stage in DRIVE_TASKS:
+            value = value if isinstance(value, dict) else {}
             self.race = (point(value.get("position")), point(value.get("next"))) if value else None
             if self.race and self.race[0] is None:
                 self.race = None
@@ -49,7 +66,8 @@ class GPSFeed:
 
     def set_icon(self, icon_id, value):
         self.icons.pop(icon_id, None)
-        if self.stage in DRIVE_TASKS and value and value.get("type") == 85 and value.get("style") == 0:
+        if (self.stage in DRIVE_TASKS and isinstance(value, dict)
+                and value.get("type") == 85 and value.get("style") == 0):
             p = point(value.get("position"))
             if p is not None:
                 self.icons[icon_id] = p
@@ -63,107 +81,7 @@ class GPSFeed:
         return {"stage":self.stage, "goal":goal, "race":self.race, "race_radius":self.race_radius,
                 "ambiguous": self.checkpoint is None and len(icons)>1}
 
-class LiveGPSDriver:
-    def __init__(self):
-        self.stage = None
-        self.current = None
-        self.expected = None
-        self.reached = False
-        self.radius = ARRIVAL
-        self.move_id = None
-        self.failed = None
-        self.goal = None
-        self.status = "GPS: ожидание метки"
-
-    @property
-    def owned(self):
-        return self.move_id is not None
-
-    def stop(self, api):
-        movement, self.move_id = self.move_id, None
-        if movement is not None and api.getbottargetposition() is not None:
-            api.StopMoveToCoord(movement_id=movement)
-
-    def enter(self, api, stage):
-        if stage != self.stage:
-            self.stop(api)
-            self.stage = stage
-            self.current = self.expected = self.goal = None
-            self.reached = False
-            self.radius = ARRIVAL
-            self.failed = None
-            self.status = "GPS: ожидание метки"
-
-    def _fail(self, api, reason):
-        self.stop(api)
-        self.failed = self.status = reason
-        return reason
-
-    def tick(self, api, stage, position, ready, live):
-        self.enter(api, stage)
-        if stage not in DRIVE_TASKS:
-            return None
-        if self.failed:
-            return None
-        position = point(position)
-        if not ready or position is None or not live or live.get("stage") != stage:
-            self.stop(api)
-            self.status = "GPS: ожидание автомобиля и метки текущего задания"
-            return None
-        self.goal = point(live.get("goal"))
-        race = live.get("race")
-        if not race:
-            if self.current is not None and not self.reached:
-                if math.dist(position, self.current) <= self.radius:
-                    self.reached = True
-                else:
-                    return self._fail(api, "GPS: метка исчезла до прибытия")
-            self.stop(api)
-            self.status = ("GPS: метка назначения получена; дорожные точки не переданы"
-                           if self.goal is not None else "GPS: ожидание дорожной метки")
-            return None
-        target, hint = map(point, race)
-        radius = live.get("race_radius", ARRIVAL)
-        radius = min(5.0, max(ARRIVAL, radius)) if type(radius) in (int,float) and math.isfinite(radius) else ARRIVAL
-        if target is None:
-            return self._fail(api,"GPS: некорректная дорожная метка")
-        if self.current != target:
-            if self.current is not None:
-                if not self.reached and math.dist(position,self.current)>self.radius:
-                    return self._fail(api,"GPS: новая метка до достижения предыдущей")
-                if self.expected is None or math.dist(target,self.expected)>2.0:
-                    return self._fail(api,"GPS: нарушен порядок дорожных меток")
-            self.stop(api)
-            self.current, self.expected, self.reached = target, hint, False
-            self.radius = radius
-        # A repeated update may supply the next waypoint. Never drive to it
-        # until it becomes the current checkpoint on the server.
-        elif hint is not None:
-            self.expected = hint
-        distance = math.dist(position,target)
-        if distance <= ARRIVAL:
-            self.stop(api)
-            if not self.reached:
-                self.reached = True
-                self.status = "GPS: дорожная метка достигнута, ждём следующую"
-                return self.status
-            return None
-        if self.reached:
-            return self._fail(api,"GPS: автомобиль удалился от достигнутой метки")
-        if distance > MAX_SEGMENT or abs(position[2]-target[2]) > MAX_HEIGHT:
-            return self._fail(api,"GPS: нет безопасного короткого дорожного участка")
-        active = api.getbottargetposition()
-        if self.owned:
-            if active is not None:
-                return None
-            return self._fail(api,"GPS: движение прервано до достижения метки")
-        if active is not None:
-            self.status = "GPS: ожидается завершение другого движения"
-            return None
-        result = api.MoveToCoord(*target, mode="vehicle", stop_on_dialog=True,
-                                 completion_distance=0.8, randomization=0)
-        if type(result) is not int:
-            return self._fail(api,"GPS: движок отклонил движение")
-        self.move_id = result
-        self.status = "GPS: движение к серверной дорожной метке " + str(target)
-        return self.status
+    def road_checkpoint(self):
+        """RakSAMP QuestDrive accepts a single current checkpoint, never an icon or a future point."""
+        targets = {p for p in (self.checkpoint, self.race[0] if self.race else None) if p}
+        return targets.pop() if len(targets) == 1 else None

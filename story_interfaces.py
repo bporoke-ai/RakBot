@@ -7,9 +7,9 @@ from dataclasses import dataclass, field
 from story_gps import point
 from story_guard import task_key
 from story_medkit import packed_medkit
-from story_routes import routes
+from story_drive import POINTS, ride_offer
 from story_station import StationStop, tutorial_offer
-from story_styling import LINES, TutorialGarage, line_duration
+from story_styling import LATE_CALLS, LINES, TutorialGarage, line_duration
 from story_kiosk import FOOD_GUIDE_ID, GUIDE_ID, KIOSK_GUIDE_INTERFACE, close_tutorial_guide
 
 FUEL_STAGES = {"drive_fuel", "refuel"}
@@ -28,12 +28,11 @@ MEDKIT_NOTICE = "вы использовали аптечку. здоровье 
 STORY_NOTICES = {"цель изменена", "прогресс сохранен", MEDKIT_NOTICE}
 SHOP_CALL_STAGES = {"drive_shop", "exit_shop", "enter_style_car"}
 TIMED_GUIDES = {
+    "21": ({"parking", "enter_first", "start_engine"}, 2.7),
     "22": ({"medkit_buy", "medkit_use"}, 1.2),
     "24": ({"repair_buy", "exit_second_shop"}, 3),
     "2": ({"drive_fuel"}, 3),
 }
-# Point 22 on the first drive in raksamp. RakBot samples the same bend more densely.
-SHOP_CALL_POINT = (2237.89, -2093.10, 21.04)
 
 
 @dataclass
@@ -43,6 +42,7 @@ class StoryPrompt:
     values: tuple
     sent: bool = field(default=False, compare=False)
     due: float = field(default=0, compare=False)
+    attempts: int = field(default=0, compare=False)
 
     def send(self, api):
         if self.kind == "line":
@@ -51,6 +51,8 @@ class StoryPrompt:
             return api.session.send_json(13, {"b": self.values[1], "s": -1, "t": 1},
                                          packet_name="interface_notification_response")
         if self.kind == "guide":
+            if self.due and self.values[0] == "21":
+                return api.session.send_json(KIOSK_GUIDE_INTERFACE, {"c": 1}, packet_name="interface_vehicle_hint_close")
             if self.due and self.values[0] in ("2", "22", "24"):
                 name = "interface_medkit_hint_close" if self.values[0] == "22" else "interface_tutorial_hint_close"
                 return api.session.send_json(KIOSK_GUIDE_INTERFACE, {"c": 1}, packet_name=name)
@@ -91,6 +93,8 @@ class StoryMenus:
         self.awaiting_shop_hud = False
         self.return_call = False
         self.shop_error = None
+        self.ride_offer = None
+        self.call_deadline = None
 
     def enter(self, stage):
         if self.stage != stage:
@@ -129,6 +133,8 @@ class StoryMenus:
                 self.menu, self.source = dict(fuel), source
             if stage and guide is not None:
                 related = (guide.values[0], stage) in (("22", "medkit_use"), ("24", "exit_second_shop"))
+                if guide.values[0] == "21" and stage in TIMED_GUIDES["21"][0]:
+                    related = True
                 if related or (not guide.due and not guide.sent):
                     self.prompts["guide"] = guide
 
@@ -136,11 +142,12 @@ class StoryMenus:
     def shop_guide_pending(self):
         guide = self.prompts.get("guide")
         # Hint 24 keeps the second exit locked until its own close event.
-        return bool(guide and guide.due and (not guide.sent or guide.values[0] == "24"))
+        return bool(guide and guide.due and (not guide.sent or guide.values[0] == "24"
+                    or (guide.values[0] == "21" and time.monotonic() < guide.due)))
 
     def shop_destination(self, xyz):
         if (self.slava_answered and self.shop_call_wait and point(xyz)
-                and math.dist(xyz, routes()["drive_shop.vehicle"]["points"][-1]) <= 35):
+                and math.dist(xyz, POINTS["first_shop"][-1]) <= 35):
             self.shop_call_wait = False
 
     def shop_quest(self, visible):
@@ -153,15 +160,17 @@ class StoryMenus:
         elif not self.slava_answered:
             self.shop_call_wait = True
 
-    def shop_wait(self, pos):
+    def trip_wait(self):
         """Pause for the first call and for restoration of a hidden quest HUD."""
         if self.shop_error:
             return self.shop_error
+        if self.stage in LATE_CALLS and self.call_deadline is not None:
+            if time.monotonic() >= self.call_deadline:
+                return "Истекло время звонка Дяди Славы · жду задание игры"
+            if self.line_counts.get(self.stage, 0) < len(LINES[self.stage]):
+                return "Разговор с Дядей Славой · жду следующую реплику"
         if self.stage != "drive_shop":
             return None
-        if (not self.slava_answered and point(pos) and pos[1] >= SHOP_CALL_POINT[1]
-                and math.dist(pos, SHOP_CALL_POINT) <= 8):
-            self.shop_call_wait = True
         if self.shop_call_wait:
             return ("24/7 · жду указания Славы или метку магазина после звонка" if self.slava_answered
                     else "24/7 · жду звонка Дяди Славы по пути к магазину")
@@ -192,12 +201,14 @@ class StoryMenus:
         if self.prompts.get(key) != prompt:
             self.prompts[key] = prompt
 
-    def next_prompt(self, interior=None):
+    def next_prompt(self, interior=None, *, frozen=None):
         if self.shop_error:
             return None
         for name in ("guide", "call", "line", "shop_progress", "notice_2", "notice_1", "notice_0"):
             prompt = self.prompts.get(name)
-            if prompt and not prompt.sent and time.monotonic() >= prompt.due:
+            retry_vehicle = (name == "guide" and prompt and prompt.values[0] == "21"
+                             and frozen is True and prompt.attempts < 3)
+            if prompt and (not prompt.sent or retry_vehicle) and time.monotonic() >= prompt.due:
                 if (name == "call" and (self.stage in ("exit_shop", "enter_style_car") or self.return_call)
                         and interior != 0):
                     continue
@@ -301,7 +312,7 @@ class StoryMenus:
                 if self.garage.arrived and (not self.garage.closed or self.garage.failed
                                             or header != "дядя слава" or self.slava_answered):
                     return
-                if self.stage in SHOP_CALL_STAGES or self.return_call or self.stage == "leave_fuel":
+                if self.stage in SHOP_CALL_STAGES | LATE_CALLS or self.return_call or self.stage == "leave_fuel":
                     if self.slava_answered:
                         return
                     if header != "дядя слава":
@@ -334,6 +345,8 @@ class StoryMenus:
                 elif not duration and stage not in ("drive_shop", "exit_shop"):
                     self.prompts.pop("line", None)
         elif interface == getattr(ids, "NOTIFICATION", None):
+            if self.stage in ("drive_mine", "return_final"):
+                self.ride_offer = ride_offer(data, time.monotonic())
             self._notice(data, closed)
 
     def start_prompt(self, prompt):
@@ -341,9 +354,14 @@ class StoryMenus:
         # Arm the call before sending, so that a new destination clears it.
         prompt.sent = True
         if prompt.kind == "guide" and prompt.due:
+            prompt.attempts += 1
+            if prompt.values[0] == "21":
+                prompt.due = time.monotonic() + 2.7
             self.sent_guides.add(prompt.values[0])
         elif prompt.kind == "call" and prompt.values[1] == "дядя слава":
             self.slava_answered = True
+            if self.stage in LATE_CALLS:
+                self.call_deadline = time.monotonic() + 30
             if self.stage == "leave_fuel":
                 self.station.answered(time.monotonic())
             self.return_call = self.return_call or self.stage in ("exit_shop", "enter_style_car")
@@ -352,6 +370,8 @@ class StoryMenus:
             # The server may deliver the next line before send_json returns.
             stage, index = prompt.values
             self.line_counts[stage] = index + 1
+            if stage in LATE_CALLS and index + 1 == len(LINES[stage]):
+                self.call_deadline = None
             if stage == "drive_shop" and self.shop_hidden:
                 self.awaiting_shop_hud = True
             if stage == "exit_shop" and index + 1 == len(LINES[stage]):
@@ -363,8 +383,13 @@ class StoryMenus:
             self.station.finished(time.monotonic())
 
     def failed_prompt(self, prompt, message):
+        if (self.prompts.get(prompt.kind) is prompt and prompt.kind == "guide"
+                and prompt.values[0] == "21" and prompt.attempts < 3):
+            prompt.sent = False
+            prompt.due = time.monotonic() + 2.7
+            return
         if (self.prompts.get(prompt.kind) is prompt
-                and self.stage in SHOP_CALL_STAGES | {"medkit_buy", "medkit_use", "repair_buy", "exit_second_shop",
+                and self.stage in SHOP_CALL_STAGES | LATE_CALLS | {"parking", "enter_first", "start_engine", "medkit_buy", "medkit_use", "repair_buy", "exit_second_shop",
                                                       "drive_fuel", "leave_fuel"}
                 and prompt.kind in ("guide", "call", "line", "shop_progress")):
             self.shop_error = message + " · повтор отключён"

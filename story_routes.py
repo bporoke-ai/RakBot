@@ -1,4 +1,4 @@
-"""Replay nearby segments from the three Slava recordings, one server task at a time."""
+"""Pedestrian routes and door transfers for the Slava tutorial."""
 import json
 import math
 import time
@@ -7,15 +7,15 @@ from pathlib import Path
 
 from game_interaction import sync_standing
 from slava_routes import segment_projection
-from story_gps import point
+from story_gps import point, route_snapshot
 
 # Reach the shop threshold before waiting for a transfer.
 DOOR_TOLERANCE = 0.10
 ENTRY_LEGS = {"drive_shop.walk", "enter_shop.walk", "enter_mine.walk"}
 # A phone call may leave the exit caption up throughout the walk to the car.
-RETURN_WALKS = {"exit_shop": "drive_style", "exit_second_shop": "enter_second_car",
+RETURN_WALKS = {"exit_second_shop": "enter_second_car",
                 "exit_mine": "enter_return_car"}
-EXIT_LEGS = {stage + ".walk" for stage in RETURN_WALKS}
+EXIT_LEGS = {"exit_shop.walk", *(stage + ".walk" for stage in RETURN_WALKS)}
 INDOOR_LEGS = EXIT_LEGS | {"medkit_buy.walk", "repair_buy.walk", "uniform.walk",
                             "dig.walk", "deliver_ore.walk", "quit_mine.walk"}
 
@@ -44,13 +44,12 @@ def routes():
     return legs
 
 
-def join_index(pos, points, vehicle, door=False):
+def join_index(pos, points, door=False):
     """Join a local segment facing forward. Reject other floors and distant paths."""
-    limit = 12 if vehicle else 4
-    height = 3 if vehicle else 1.6
+    limit, height = 4, 1.6
     best = None
     for i, (a, b) in enumerate(zip(points, points[1:])):
-        # Only project onto local segments, even on a long drive.
+        # Only project onto local segments.
         if math.dist(pos, a) > limit + 10:
             continue
         closest = segment_projection(pos, a, b)
@@ -84,7 +83,6 @@ class RecordedRoute:
         self.retries = 0
         self.goal = None
         self.awaiting_task = None
-        self.parking = None
 
     def _stop_owned(self, api, movement):
         if movement is not None:
@@ -137,55 +135,35 @@ class RecordedRoute:
     def snapshot(self, position):
         if self.goal is None or self.index is None or self.transferred:
             return None
-        path = routes()[self.key]["points"]
-        total = len(path)
-        current = min(self.index, total - 1)
-        target = self.goal if current == total - 1 else path[current]
-        pos = point(position)
-        left = None
-        if pos:
-            # Include bends in the remaining distance, including a moved door pin.
-            tail = [pos, *path[current:-1], self.goal]
-            left = round(sum(math.dist(a, b) for a, b in zip(tail, tail[1:])), 1)
-        return {"leg": self.key, "index": current + 1, "total": total,
-                "target": target, "goal": self.goal, "remaining": left}
+        return route_snapshot(self.key, routes()[self.key]["points"], self.index, self.goal, position)
 
-    def tick(self, api, stage, ready, car, *, hired=False, door_target=None, parking_target=None, gps=None):
-        """Return True while the recording owns movement or its arrival action.
-
-        A pause preserves the cursor. A new task or change of transport selects
-        a new leg. Never pick another nearest point mid-route, even on a loop.
-        """
-        sync = api.getbotsyncstate()
-        mode = {"onfoot": "walk", "vehicle": "vehicle", "driver": "vehicle",
-                "invehicle": "vehicle"}.get(sync)
+    def tick(self, api, stage, ready, *, hired=False, door_target=None):
+        """Keep the walking cursor across pauses. Hand off at the recorded stop."""
+        if api.getbotsyncstate() != "onfoot":
+            self.stop(api)
+            self.key = self.finish = self.goal = None
+            return False
         name = "dig" if stage == "uniform" and hired else stage
         interior = api.getbotinterior()
-        returning = mode == "walk" and stage in RETURN_WALKS and interior == 0
+        returning = stage in RETURN_WALKS and interior == 0
         self.awaiting_task = None
         if returning:
             name = RETURN_WALKS[stage]
             self.awaiting_task = "У машины · жду задания сесть за руль"
-        elif mode == "walk" and stage == "leave_fuel":
+        elif stage == "leave_fuel" or (stage == "exit_shop" and interior == 0):
             self.stop(api)
-            self.finish = self.goal = None
-            self.status = "АЗС · жду окончания звонка и задания купить канистру"
+            self.key = self.finish = self.goal = None
+            self.status = ("АЗС · жду окончания звонка и задания купить канистру" if stage == "leave_fuel"
+                           else "24/7 · на улице, жду звонка Славы или задания сесть за руль")
             return True
-        elif mode == "walk" and stage == "enter_style_car":
-            name = "drive_style"
-        key = f"{name}.{mode}"
-        # The HUD can show the mine while the driver is still on the ramp.
-        # Finish the turn in order, keeping the original movement and cursor.
-        if (key == "drive_mine.vehicle" and self.key == "drive_arzamas.vehicle"
-                and self.index is not None and not self.finish and not self.failed):
-            key = self.key
+        key = f"{name}.walk"
         if key != self.key:
             self.stop(api)
             self.key = key
             self.index = None
             self.failed = False
             self.transferred = False
-            self.finish = self.status = self.goal = self.parking = None
+            self.finish = self.status = self.goal = None
             self.retries = 0
         leg = routes().get(key)
         if not leg:
@@ -203,31 +181,8 @@ class RecordedRoute:
             self.status = "Маршрут · переход начался, жду смены задания"
             return True
 
-        vehicle = mode == "vehicle"
-        if vehicle:
-            door_target = None
-            seat = api.getbotvehicle()
-            if (not car or not isinstance(seat, dict) or seat.get("seat_id") != 0
-                    or seat.get("vehicle_id") != car[0]):
-                self.stop(api)
-                self.status = "Маршрут · жду водителя сюжетной машины"
-                return True
-
         pos = point(api.getbotposition())
         points = leg["points"]
-        if key in ("drive_shop.vehicle", "drive_style.vehicle"):
-            # Keep the parking target when its icon changes to the shop door.
-            # At the garage the preceding command can still have an ID on
-            # the tick when the engine has already reached its target.
-            if (pos and parking_target and math.dist(pos, points[-1]) <= 15
-                    and math.dist(pos, parking_target) <= 15
-                    and abs(pos[2] - parking_target[2]) <= 3
-                    and (key == "drive_shop.vehicle" or api.getbottargetposition() is None)):
-                self.parking = parking_target
-            if self.parking is not None:
-                points = points[:-1] + [self.parking]
-                if self.finish and pos and math.dist(pos, self.parking) > 0.8:
-                    self.index, self.finish = len(points) - 1, None
         if door_target is not None:
             points = points[:-1] + [door_target]
             if self.finish and pos and math.dist(pos, door_target) > DOOR_TOLERANCE:
@@ -241,24 +196,23 @@ class RecordedRoute:
             if self.awaiting_task:
                 self.status = self.awaiting_task
                 return True
-            # Door/vehicle transitions can arrive before the next task.
-            if math.dist(pos, points[-1]) > (2 if vehicle else 1):
+            # Door transitions can arrive before the next task.
+            if math.dist(pos, points[-1]) > 1:
                 return False
             return self.finish != "handoff"
 
         if self.index is None:
-            # Let a short fallback GPS step finish. Do not interrupt it or
-            # replace a valid recorded road just because a far pin appeared.
-            if gps is not None and gps.owned and api.getbottargetposition() is not None:
-                return False
-            self.index = join_index(pos, points, vehicle, door_target is not None)
+            self.index = join_index(pos, points, door_target is not None)
+            # A shifted live parking pin may leave us off the first curb.
+            if (self.index is None and key == "drive_shop.walk" and door_target
+                    and math.dist(pos, points[0]) <= 15 and math.dist(pos, points[-1]) <= 15
+                    and abs(pos[2] - points[0][2]) <= 1.8):
+                self.index = 0
             if self.index is None:
                 if self.awaiting_task or key in EXIT_LEGS:
                     self.status = "Маршрут · жду координаты после выхода"
                     return True
                 return False
-            if gps is not None:
-                gps.stop(api)
         self.goal = points[-1]
         if self.move_id is not None:
             distance = math.dist(pos, self.requested)
@@ -274,7 +228,7 @@ class RecordedRoute:
             if distance > self.tolerance:
                 # A short correction or a closed dialog can interrupt the
                 # command. Retry this point once without moving the cursor.
-                if self.retries or distance > (12 if vehicle else 4):
+                if self.retries or distance > 4:
                     return self.fail(api, "движение прервано на точке " + str(self.index + 1))
                 self.retries += 1
         if api.getbottargetposition() is not None:
@@ -287,7 +241,7 @@ class RecordedRoute:
             distance = math.dist(pos, target)
             final = self.index == len(points) - 1
             last_step = approach and final
-            tolerance = 1.1 if vehicle else 0.45
+            tolerance = 0.45
             if final:
                 tolerance = 0.18
             if approach:
@@ -301,7 +255,8 @@ class RecordedRoute:
             self.arrived_at = self.clock()
             self.status = self.awaiting_task or "Маршрут · прибыл, жду действие игры"
             return self.awaiting_task is not None or self.finish != "handoff"
-        if (distance > (20 if vehicle else 15 if last_step else 5) or abs(pos[2] - target[2]) > (3.5 if vehicle else 1.8)):
+        curb = approach and key == "drive_shop.walk" and self.index == 0
+        if distance > (15 if last_step or curb else 5) or abs(pos[2] - target[2]) > 1.8:
             return self.fail(api, "отклонение от пути, движение остановлено")
 
         self.requested = target
@@ -315,17 +270,17 @@ class RecordedRoute:
         else:
             # MoveToCoord measures metres per 200 ms sync tick. Derive a local
             # pace from adjacent samples and cap it at the client's normal pace.
-            delay = 1.1 if vehicle else 0.5
+            delay = 0.5
             if self.index > 0 and not last_step:
                 times = leg["pcap_seconds"]
                 dt = times[self.index] - times[self.index - 1]
                 if dt > 0:
                     step = 0.2 * math.dist(points[self.index - 1], target) / dt
-                    delay = max(0.6, min(step, 5.0)) if vehicle else max(0.28, min(step, 0.82))
-        completion = 0.4 if vehicle else 0.18
+                    delay = max(0.28, min(step, 0.82))
+        completion = 0.18
         if approach or final:
             completion = 0.05 if approach else 0.1
-        self.move_id = api.MoveToCoord(*target, mode=mode, randomization=0,
+        self.move_id = api.MoveToCoord(*target, mode="walk", randomization=0,
                                        coord_delay=delay,
                                        accel_time=0.25, brake_time=0.12,
                                        completion_distance=completion,
@@ -333,8 +288,7 @@ class RecordedRoute:
         if type(self.move_id) is not int:
             self.move_id = None
             return self.fail(api, "движок отклонил движение")
-        kind = "за рулём" if vehicle else "пешком"
-        self.status = f"Маршрут · {kind} · точка {self.index + 1}/{len(points)}"
+        self.status = f"Маршрут · пешком · точка {self.index + 1}/{len(points)}"
         if self.retries:
             self.status += " · повтор"
         return True

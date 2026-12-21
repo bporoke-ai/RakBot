@@ -3,12 +3,12 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from story_actions import MedkitUse, StoryActions, dialog_choice, named_inventory_item
+from story_drive import POINTS, SlavaDrive
 from story_gps import GPSFeed
 from story_guard import MILESTONES, StoryGuard
 from story_interfaces import StoryMenus
-from story_routes import RecordedRoute, routes
 from story_shop import (FIRST_DOOR, MEDKIT_COUNTER, SHOP_EXIT, ShopVisit, at_cashier,
-                        cashier_marker, shop_marker, shop_object)
+                        cashier_marker, shop_marker, shop_object, shop_parking)
 from story_transport import StoryTransport
 
 
@@ -75,18 +75,33 @@ class Visit(unittest.TestCase):
         api.getbotsyncstate.return_value = "vehicle"
         api.getbotinterior.return_value = 0
         api.getbotvehicle.return_value = {"vehicle_id": 9, "seat_id": 0}
-        api.getbotposition.return_value = routes()["drive_shop.vehicle"]["points"][-1]
-        route = RecordedRoute()
-        route.tick(api, "drive_shop", True, (9, 1), parking_target=shop_marker(feed))
+        api.getbotposition.return_value = POINTS["first_shop"][-1]
+        route = SlavaDrive()
+        route.stage, route.key = "drive_shop", "first_shop"
+        route.index = len(POINTS["first_shop"]) - 1
+        route.goal = POINTS["first_shop"][-1]
+        route.tick(api, "drive_shop", True, True, answered=True, parking=shop_marker(feed))
         self.assertEqual(api.MoveToCoord.call_args.args, pin)
         api.getbotposition.return_value = pin
         feed.set_icon(1, marker(FIRST_DOOR))
         self.assertEqual(shop_marker(feed), FIRST_DOOR)
-        route.tick(api, "drive_shop", True, (9, 1))
+        route.tick(api, "drive_shop", True, True, answered=True)
         self.assertEqual(route.finish, "exit")
         api.MoveToCoord.assert_called_once()
         feed.set_icon(1, None)
         self.assertIsNone(shop_marker(feed))
+
+    def test_coexisting_icons_separate_driving_and_walking_targets(self):
+        feed = GPSFeed()
+        feed.enter("drive_shop")
+        parking = (2313.3, -1920, 21.04)
+        feed.set_icon(2, marker(FIRST_DOOR))
+        feed.set_icon(3, marker(parking))
+        self.assertEqual(shop_marker(feed), FIRST_DOOR)
+        self.assertEqual(shop_parking(feed), parking)
+        feed.set_icon(4, marker(POINTS["first_shop"][-1]))
+        self.assertIsNone(shop_parking(feed))
+        self.assertEqual(shop_marker(feed), FIRST_DOOR)
 
     def test_stable_parking_pin_does_not_hold_the_car_forever(self):
         pin = (2307.31, -1918.29, 21.04)
@@ -99,10 +114,10 @@ class Visit(unittest.TestCase):
         self.api.getbotinterior.return_value = 0
         with patch("time.monotonic") as now:
             for now.return_value in (0, 1.99):
-                car.exit_at_shop(self.actions, self.api, pin)
+                car.exit(self.actions, self.api, parking=pin)
             self.api.setbotvehicle.assert_not_called()
             for now.return_value in (2, 4):
-                car.exit_at_shop(self.actions, self.api, pin)
+                car.exit(self.actions, self.api, parking=pin)
         self.api.setbotvehicle.assert_called_once_with(0)
 
     def test_no_extra_step_at_raksamp_threshold_without_a_marker(self):
@@ -419,25 +434,24 @@ class Visit(unittest.TestCase):
 
     def test_drive_call_gate_and_restore_only_after_line(self):
         self.ui.enter("drive_shop")
-        pos = (2237.89, -2087.29, 21.03)
-        self.assertIn("звонка", self.ui.shop_wait(pos))
+        self.assertIsNone(self.ui.trip_wait())
         self.ui.shop_quest(False)
         self.ui.shop_destination(FIRST_DOOR)
-        self.assertIn("звонка", self.ui.shop_wait(pos))
+        self.assertIn("звонка", self.ui.trip_wait())
         self.event(65, o=1, h="Дядя Слава", t=6, b="Ответить")
         prompt = self.ui.next_prompt(0)
         self.ui.start_prompt(prompt)
         self.ui.sent_prompt(prompt)
         with patch("time.monotonic", return_value=0) as now:
             self.event(114, o=1, t="Дядя Слава: Алло! Аккуратней там за рулем. Чтоб ни царапины.", d=5)
-            self.assertIsNone(self.ui.shop_wait(pos))
+            self.assertIsNone(self.ui.trip_wait())
             now.return_value = 5
             self.ui.start_prompt(self.ui.next_prompt(0))
-            self.assertIn("возвращения", self.ui.shop_wait(pos))
+            self.assertIn("возвращения", self.ui.trip_wait())
             self.ui.shop_quest(True)
-            self.assertIsNone(self.ui.shop_wait(pos))
+            self.assertIsNone(self.ui.trip_wait())
             self.ui.shop_quest(False)
-            self.assertIsNone(self.ui.shop_wait(FIRST_DOOR))
+            self.assertIsNone(self.ui.trip_wait())
 
     def test_replaced_car_must_be_alone_and_match_the_parking_space(self):
         car = StoryTransport()
@@ -447,19 +461,21 @@ class Visit(unittest.TestCase):
         for fleet in ({}, {17: dict(vehicle, x=2320)}, {17: dict(vehicle, model_id=2)},
                       {17: vehicle, 15: dict(vehicle, vehicle_id=15)}):
             self.api.getallvehicles.return_value = fleet
-            self.assertIsNone(car._restreamed_car(self.api, pos))
+            self.assertIsNone(car._candidate(self.api, self.actions, "drive_style", pos, None, {}))
         self.api.getallvehicles.return_value = {17: vehicle}
-        self.assertEqual(car._restreamed_car(self.api, pos), (17, 1))
+        self.assertEqual(car._candidate(self.api, self.actions, "drive_style", pos, None, {}), (17, 1, pos))
 
     def test_only_one_nearby_garage_pin_updates_the_route(self):
         from story_styling import GARAGE, garage_marker
-        last = routes()["drive_style.vehicle"]["points"][-1]
+        last = POINTS["styling"][-1]
         goal = (GARAGE[0] + 2, *GARAGE[1:])
         self.assertIsNone(garage_marker({1: goal, 2: GARAGE}))
         self.api.getbotposition.return_value = last
         self.api.getbotinterior.return_value = 0
         self.api.getbotsyncstate.return_value = "vehicle"
         self.api.getbotvehicle.return_value = dict(vehicle_id=17, seat_id=0)
-        route = RecordedRoute()
-        route.tick(self.api, "drive_style", True, (17, 1), parking_target=garage_marker({1: goal, 2: FIRST_DOOR}))
+        route = SlavaDrive()
+        route.stage, route.key = "drive_style", "styling"
+        route.index, route.goal = len(POINTS["styling"]) - 1, last
+        route.tick(self.api, "drive_style", True, True, parking=garage_marker({1: goal, 2: FIRST_DOOR}))
         self.assertEqual(self.api.MoveToCoord.call_args.args, goal)

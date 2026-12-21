@@ -1,0 +1,554 @@
+"""RakSAMP route, call and transfer cases using the RakBot worker interface."""
+import unittest
+from unittest.mock import Mock, patch
+
+from story_actions import StoryActions, dialog_choice
+from story_drive import CALL_GATE_INDEX, GAPS, POINTS, SlavaDrive, ride_offer
+from story_gps import DRIVE_PATHS
+from story_guard import MILESTONES, OPTIONAL_TASKS, StoryGuard
+from story_interfaces import StoryMenus
+from story_styling import GARAGE
+from story_transport import StoryTransport
+
+
+OFFER = dict(o=1, t=7, s=12, b=0, d=10, i="Хочешь пропустить поездку?", k="Да")
+
+
+class Interfaces:
+    INVENTORY, CASES, REWARD, SHOP_FOOD = 33, 73, 74, 3
+    CALL_NOTIFICATION, NOTIFICATION, DIALOG_NPC = 65, 13, 114
+
+
+class Car:
+    def __init__(self, pos):
+        self.pos = pos
+        self.interior = 0
+        self.seat = {"vehicle_id": 17, "seat_id": 0}
+        self.sync = "vehicle"
+        self.moves = []
+        self.target = None
+        self.stops = []
+        self.connected = True
+        self.send_notification_response = Mock()
+        self.setbotvehicle = Mock(return_value=True)
+        self.vehicles = {}
+
+    def is_connected(self):
+        return self.connected
+
+    def getbotposition(self):
+        return self.pos
+
+    def getbotvehicle(self):
+        return self.seat
+
+    def getbotsyncstate(self):
+        return self.sync
+
+    def getbotinterior(self):
+        return self.interior
+
+    def getbottargetposition(self):
+        return self.target
+
+    def getvehicle(self, key):
+        return self.vehicles.get(key)
+
+    def getallvehicles(self):
+        return self.vehicles
+
+    def MoveToCoord(self, *xyz, mode, stop_on_dialog, completion_distance=None):
+        assert self.target is None and stop_on_dialog
+        assert mode == ("walk" if self.sync == "onfoot" else "vehicle")
+        self.target = xyz
+        self.moves.append((xyz, completion_distance))
+        return len(self.moves)
+
+    def StopMoveToCoord(self, movement_id):
+        self.stops.append(movement_id)
+        if movement_id != len(self.moves):
+            return False
+        self.target = None
+        return True
+
+    def arrive(self):
+        assert self.target
+        self.pos, self.target = self.target, None
+
+
+class DriveTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.transport = StoryTransport()
+        self.transport.car = (17, 1)
+        self.drive = SlavaDrive(clock=lambda: self.now)
+        self.api = Car(POINTS["first_shop"][0])
+
+    def tick(self, stage="drive_shop", ready=True, **kw):
+        return self.drive.tick(self.api, stage, ready, self.transport.driving_assigned(self.api), **kw)
+
+    def test_exact_recorded_points_and_completion_radii(self):
+        sizes = {"first_shop": 26, "styling": 32, "fuel": 77, "pull_out": 3, "arzamas": 33,
+                 "mine_road": 50, "mine_park": 6, "home_road": 43, "home_park": 26}
+        self.assertEqual({k: len(v) for k, v in POINTS.items()}, sizes)
+        self.assertEqual([k for names in DRIVE_PATHS.values() for k in names], list(POINTS))
+        for stage, keys in DRIVE_PATHS.items():
+            for key in keys:
+                with self.subTest(key=key):
+                    path = POINTS[key]
+                    self.api = Car(path[0])
+                    for i, expected in enumerate(path[1:], 1):
+                        self.assertTrue(self.tick(stage, answered=True))
+                        self.assertEqual(self.api.target, expected, (self.drive.status, i))
+                        self.assertEqual(self.drive.snapshot(self.api.pos)["index"], i + 1)
+                        self.assertEqual(self.drive.snapshot(self.api.pos)["total"], len(path))
+                        if key in ("first_shop", "styling"):
+                            radius = 0.5 if key == "styling" and i == len(path)-1 else 1.5
+                        else:
+                            radius = (0.25 if i == len(path)-1 and key in
+                                      ("fuel", "pull_out", "mine_park", "home_park") else 1.2)
+                        self.assertEqual(self.api.moves[-1], (expected, radius))
+                        self.tick(stage, answered=True)
+                        self.assertEqual(len(self.api.moves), i)
+                        self.api.arrive()
+                    self.tick(stage, answered=True)
+                    self.assertEqual(self.drive.index, len(path))
+                    self.assertIsNone(self.api.target)
+                    self.assertFalse(self.drive.failed)
+
+    def test_first_call_waits_at_point_22_then_continues(self):
+        for _ in range(CALL_GATE_INDEX):
+            self.tick()
+            self.api.arrive()
+        for _ in range(3):
+            self.tick()
+            self.assertIsNone(self.api.target)
+            self.assertIn("звонка", self.drive.status)
+        self.assertEqual(self.api.pos, (2237.89, -2093.1, 21.04))
+        self.tick(answered=True)
+        self.assertEqual(self.api.target, POINTS["first_shop"][22])
+
+    def test_completed_line_holds_next_dispatch_without_interrupting_current_target(self):
+        self.tick(answered=True)
+        self.tick(answered=True, awaiting_hud=True)
+        self.assertFalse(self.api.stops)
+        self.api.arrive()
+        self.tick(answered=True, awaiting_hud=True)
+        self.assertIsNone(self.api.target)
+        self.tick(answered=True)
+        self.assertEqual(self.api.target, POINTS["first_shop"][2])
+        self.assertEqual(len(self.api.moves), 2)
+
+    def test_pause_resume_and_task_cancellation(self):
+        self.tick()
+        target = self.api.target
+        self.tick(ready=False)
+        self.tick(ready=False)
+        self.assertEqual(self.api.stops, [1])
+        self.assertEqual(self.drive.snapshot(self.api.pos)["target"], target)
+        self.tick(answered=True)
+        self.assertEqual(self.api.target, target)
+        self.tick(None, False)
+        self.assertEqual(self.api.stops, [1, 2])
+        self.assertIsNone(self.drive.snapshot(self.api.pos))
+
+    def test_first_routes_cannot_start_from_an_arbitrary_bend(self):
+        for stage, key in (("drive_shop", "first_shop"), ("drive_style", "styling")):
+            self.api.pos = POINTS[key][-3]
+            self.tick(stage, checkpoint=POINTS[key][-2])
+            self.assertTrue(self.drive.failed)
+            self.assertFalse(self.api.moves)
+
+    def test_stalled_leg_and_interruption_never_skip_a_bend(self):
+        for stalled in (True, False):
+            with self.subTest(stalled=stalled):
+                self.setUp()
+                self.tick()
+                if stalled:
+                    self.now = 7
+                else:
+                    self.api.target = None
+                self.tick()
+                self.tick()
+                self.assertTrue(self.drive.failed)
+                self.assertEqual(len(self.api.moves), 1)
+                self.assertEqual(self.api.stops, [1] if stalled else [])
+
+    def test_large_position_correction_during_pause_cannot_restart_a_distant_leg(self):
+        self.tick()
+        self.tick(ready=False)
+        self.api.pos = POINTS["first_shop"][9]
+        self.tick()
+        self.assertTrue(self.drive.failed)
+        self.assertIsNone(self.api.target)
+
+    def test_foreign_driver_passenger_freeze_invalid_position_and_interior(self):
+        for key, seat in ((18, 0), (17, 1), (17, False)):
+            self.api.seat = dict(vehicle_id=key, seat_id=seat)
+            self.tick()
+        self.api.seat = dict(vehicle_id=17, seat_id=0)
+        self.api.interior = 1
+        self.tick()
+        self.api.interior = 0
+        self.tick(ready=False)
+        self.api.pos = (1, float("nan"), 3)
+        self.tick()
+        self.assertFalse(self.api.moves)
+        self.api.pos = POINTS["first_shop"][0]
+        self.tick()
+        self.api.sync = "passenger"
+        self.tick()
+        self.assertIsNone(self.api.target)
+        self.assertEqual(self.api.stops, [1])
+
+    def test_garage_marker_remains_fixed_during_last_command(self):
+        self.api.pos = POINTS["styling"][0]
+        for _ in POINTS["styling"][1:-1]:
+            self.tick("drive_style")
+            self.api.arrive()
+        self.tick("drive_style", parking=GARAGE)
+        moved = (GARAGE[0]+2, *GARAGE[1:])
+        self.tick("drive_style", parking=moved)
+        self.assertEqual(self.drive.goal, GARAGE)
+        self.assertEqual(self.api.target, GARAGE)
+        self.api.arrive()
+        self.tick("drive_style")
+        self.assertEqual(self.drive.finish, "wait")
+        self.assertIsNone(self.api.target)
+
+    def test_garage_to_fuel_connector_and_dynamic_last_meter(self):
+        self.api.pos = GARAGE
+        self.tick("drive_fuel")
+        self.assertEqual(self.api.target, POINTS["fuel"][0])
+        last = (2241.5676, -1783.5953, 21.7)
+        for _ in POINTS["fuel"][:-1]:
+            self.api.arrive()
+            self.tick("drive_fuel", icons={7: last})
+        self.assertEqual(self.api.moves[-1], ((*last[:2], 20.94), 0.25))
+        self.api.arrive()
+        self.tick("drive_fuel")  # The icon can disappear at the trigger.
+        self.assertEqual(self.drive.finish, "wait")
+        self.assertIsNone(self.api.target)
+
+    def test_ambiguous_marker_does_not_change_fuel_stop(self):
+        self.api.pos = POINTS["fuel"][-2]
+        stop = POINTS["fuel"][-1]
+        self.tick("drive_fuel", icons={1: stop, 2: (stop[0]+1, *stop[1:])})
+        self.assertEqual(self.api.target, stop)
+
+    def test_resume_on_later_road_uses_the_forward_segment(self):
+        a, b = POINTS["arzamas"][14:16]
+        self.api.pos = tuple(0.7*x + 0.3*y for x, y in zip(a, b))
+        self.tick("drive_arzamas", checkpoint=POINTS["arzamas"][-1])
+        self.assertEqual(self.api.target, b)
+
+    def test_early_hud_change_finishes_the_ramp_before_mine_road(self):
+        self.api.pos = POINTS["arzamas"][-3]
+        self.tick("drive_arzamas")
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, POINTS["arzamas"][-2])
+        self.api.arrive()
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, POINTS["arzamas"][-1])
+        self.api.arrive()
+        self.tick("drive_mine")
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, POINTS["mine_road"][1])
+        self.assertFalse(self.api.stops)
+
+    def test_fresh_checkpoint_only_off_route_and_within_40_m(self):
+        self.api.pos = (0, 0, 20)
+        for target in ((41, 0, 20), (1, 1, 25), None):
+            self.tick("drive_fuel", checkpoint=target)
+        self.assertFalse(self.api.moves)
+        self.tick("drive_fuel", checkpoint=(20, 0, 20))
+        self.api.arrive()
+        self.tick("drive_fuel", checkpoint=(20, 0, 20))
+        self.assertEqual(self.api.moves, [((20, 0, 20), 1.5)])
+
+    def test_live_checkpoint_finishes_before_rejoining_recorded_road(self):
+        start = POINTS["pull_out"][0]
+        self.api.pos = (start[0]+20, *start[1:])
+        self.tick("leave_fuel", checkpoint=start)
+        self.api.pos = (start[0]+4, *start[1:])
+        self.tick("leave_fuel")
+        self.assertEqual(self.api.target, start)
+        self.api.arrive()
+        self.tick("leave_fuel")
+        self.assertEqual(self.api.target, POINTS["pull_out"][1])
+        self.assertFalse(self.api.stops)
+
+
+class TransferTests(unittest.TestCase):
+    def begin(self, key="mine_road", pos=None):
+        self.now = 1
+        self.api = Car(pos or POINTS[key][-3])
+        self.drive = SlavaDrive(clock=lambda: self.now)
+        self.stage = "drive_mine" if key == "mine_road" else "return_final"
+        self.tick()
+        self.offer = ride_offer(OFFER, self.now)
+
+    def tick(self, offer=None, ready=True, driver=True, current=lambda: True):
+        return self.drive.tick(self.api, self.stage, ready, driver, offer=offer, current=current)
+
+    def test_exact_offer_with_no_pricing_or_quest_skip(self):
+        for change in ({"k": "Нет"}, {"o": 0}, {"s": False}, {"price": 0}, {"price": 1}, {"b": -1},
+                       {"i": "Пропустить задание?"}, {"d": 0}, {"d": 61}, {"t": 256}, {"cost": 1},
+                       {"b": 256}, {"s": 2**31}, {"k": "Купить"}, {"c": 1}, {"o": True}):
+            self.assertIsNone(ride_offer({**OFFER, **change}, 1), change)
+        self.assertEqual(ride_offer(OFFER, 1), (11, 7, 12, 0))
+
+    def test_offer_already_visible_when_rejoining_end_of_road(self):
+        for key in GAPS:
+            with self.subTest(key=key):
+                self.now = 1
+                self.stage = "drive_mine" if key == "mine_road" else "return_final"
+                self.api = Car(POINTS[key][-3])
+                self.drive = SlavaDrive(clock=lambda: self.now)
+                self.tick(ride_offer(OFFER, self.now))
+                self.api.send_notification_response.assert_called_once()
+                self.assertFalse(self.api.moves)
+
+    def test_duplicate_offer_requires_driver_back_on_the_far_side(self):
+        for key, after in GAPS.items():
+            with self.subTest(key=key):
+                self.begin(key)
+                self.tick(self.offer)
+                self.assertEqual(self.api.stops, [1])
+                self.assertIsNone(self.api.target)
+                self.now = 4
+                self.tick(ride_offer(OFFER, self.now))
+                self.api.pos = POINTS[after][0]
+                self.assertTrue(self.tick(driver=False))
+                self.tick(ready=False)
+                self.api.interior = 1
+                self.tick()
+                self.assertIsNone(self.api.target)
+                self.api.interior = 0
+                self.tick()
+                self.assertEqual(self.drive.key, after)
+                self.assertEqual(self.api.target, POINTS[after][1])
+                self.api.send_notification_response.assert_called_once_with(
+                    notification_type=7, notification_s=12, button=0)
+
+    def test_no_offer_means_no_skip_or_move_across_either_gap(self):
+        for key, after in GAPS.items():
+            with self.subTest(key=key):
+                self.begin(key, POINTS[key][-1])
+                for _ in range(3):
+                    self.drive.tick(self.api, self.stage, True, True, checkpoint=POINTS[after][0])
+                self.assertFalse(self.api.moves)
+                self.api.send_notification_response.assert_not_called()
+                self.assertIn("предложение", self.drive.status)
+                self.api.pos = POINTS[after][0]
+                self.tick()
+                self.assertEqual(self.api.target, POINTS[after][1])
+
+    def test_ordinary_notification_close_expiry_and_task_change(self):
+        menus = StoryMenus()
+        for stage in ("drive_shop", "drive_arzamas", "enter_mine", "gift"):
+            menus.enter(stage)
+            menus.receive(13, OFFER, Interfaces)
+            self.assertIsNone(menus.ride_offer)
+        menus.enter("drive_mine")
+        menus.receive(13, OFFER, Interfaces)
+        self.assertIsNotNone(menus.ride_offer)
+        menus.receive(13, {"c": 1}, Interfaces)
+        self.assertIsNone(menus.ride_offer)
+        menus.receive(13, OFFER, Interfaces)
+        menus.enter("enter_mine")
+        self.assertIsNone(menus.ride_offer)
+        self.begin()
+        self.api.pos = tuple((x+y)/2 for x, y in zip(self.api.pos, self.api.target))
+        self.now = 11
+        self.tick(self.offer)
+        self.api.send_notification_response.assert_not_called()
+        self.assertFalse(self.api.stops)
+
+    def test_no_response_on_stale_far_or_replaced_motion(self):
+        for case in ("far", "elsewhere", "unrelated", "disconnected", "changed"):
+            with self.subTest(case=case):
+                self.begin()
+                if case == "far":
+                    self.api.pos = POINTS["mine_road"][0]
+                elif case == "elsewhere":
+                    end = POINTS["mine_road"][-1]
+                    self.api.pos = (end[0]+30, *end[1:])
+                elif case == "unrelated":
+                    self.api.target = (0, 0, 0)
+                elif case == "disconnected":
+                    self.api.connected = False
+                self.tick(self.offer, current=lambda: case != "changed")
+                self.api.send_notification_response.assert_not_called()
+                if case != "changed":
+                    self.assertFalse(self.api.stops)
+                self.assertEqual(len(self.api.moves), 1)
+
+    def test_async_stop_at_recorded_offer_locations(self):
+        for key, pos in (("mine_road", (2752.92, -1251.14, 32.78)),
+                         ("home_road", (2715.13, 1899.55, 15.18))):
+            with self.subTest(key=key):
+                self.begin(key, pos)
+                self.api.StopMoveToCoord = Mock(return_value=True)
+                self.tick(self.offer)
+                self.tick(self.offer)
+                self.api.StopMoveToCoord.assert_called_once_with(movement_id=1)
+                self.api.send_notification_response.assert_not_called()
+                self.api.target = None
+                self.tick(self.offer)
+                self.api.send_notification_response.assert_called_once()
+
+    def test_stop_rejected_or_offer_closed_while_stopping(self):
+        for reject in (False, True):
+            with self.subTest(reject=reject):
+                self.begin()
+                self.api.StopMoveToCoord = Mock(return_value=not reject)
+                self.tick(self.offer)
+                self.api.target = None
+                self.tick()
+                self.assertEqual(self.drive.failed, reject)
+                self.assertIsNone(self.api.target)
+                self.api.send_notification_response.assert_not_called()
+
+    def test_timeout_does_not_repeat_or_advance(self):
+        self.begin()
+        self.tick(self.offer)
+        self.now = 16
+        self.tick(self.offer)
+        self.tick(self.offer)
+        self.assertTrue(self.drive.failed)
+        self.assertIn("15 с", self.drive.status)
+        self.assertIsNone(self.api.target)
+        self.api.send_notification_response.assert_called_once()
+
+
+class TransportTests(unittest.TestCase):
+    def setUp(self):
+        self.api = Car((2307, -1910, 21))
+        self.api.sync = "onfoot"
+        self.api.seat = {"vehicle_id": 0}
+        self.api.vehicles = {17: dict(vehicle_id=17, model_id=1, x=2307, y=-1918, z=21)}
+        self.transport = StoryTransport()
+        self.transport.car = self.transport.parked = (17, 1)
+        self.actions = StoryActions()
+        self.actions.enter("enter_style_car")
+
+    def enter(self, icons=None):
+        self.transport.enter(self.actions, self.api, self.actions.stage, None, icons or {})
+
+    def test_live_approach_once_and_no_reboard_during_delayed_sync(self):
+        self.enter()
+        self.enter()
+        self.assertEqual(self.api.moves, [((2307, -1918, 21), None)])
+        self.api.arrive()
+        self.api.pos = (2307, -1913, 21)
+        self.enter()
+        self.actions.enter("drive_style")
+        self.enter()
+        self.api.setbotvehicle.assert_called_once_with(17, seat_id=0)
+
+    def test_freeze_interrupts_only_our_approach_then_resumes(self):
+        self.enter()
+        self.transport.stop_return(self.api)
+        self.enter()
+        self.assertEqual(self.api.stops, [1])
+        self.assertEqual(self.api.target, (2307, -1918, 21))
+        self.api.arrive()
+        self.enter()
+        self.api.setbotvehicle.assert_called_once_with(17, seat_id=0)
+
+    def test_many_cars_require_unique_pin_for_known_id(self):
+        self.api.vehicles[18] = dict(vehicle_id=18, model_id=1, x=2307, y=-1917, z=21)
+        self.enter()
+        self.assertIsNone(self.api.target)
+        pin = dict(type=85, style=0, position=(2307, -1917, 21))
+        self.enter({3: pin, 4: dict(pin, position=(2311, -1917, 21))})
+        self.assertIsNone(self.api.target)
+        self.enter({3: pin})
+        self.assertEqual(self.api.target, (2307, -1918, 21))
+
+    def test_missing_or_distant_car_wrong_level_and_reused_id(self):
+        original = self.api.vehicles[17]
+        for changes in (dict(x=2360), dict(x=float("nan")), dict(model_id=3), dict(z=26),
+                        dict(interior=1), dict(vehicle_id=18)):
+            self.api.vehicles = {17: {**original, **changes}}
+            self.enter()
+        self.api.vehicles = {}
+        self.enter()
+        self.assertIsNone(self.api.target)
+        self.api.setbotvehicle.assert_not_called()
+
+    def test_leave_only_at_mine_or_home_parking_after_one_second(self):
+        for stage, key in (("enter_mine", "mine_park"), ("return_final", "home_park")):
+            with self.subTest(stage=stage):
+                self.actions.enter(stage)
+                api = Car(POINTS[key][0])
+                with patch("time.monotonic", return_value=0) as now:
+                    self.transport.exit(self.actions, api)
+                    now.return_value = 10
+                    api.pos = POINTS[key][-1]
+                    self.transport.exit(self.actions, api)
+                    now.return_value = 10.99
+                    self.transport.exit(self.actions, api)
+                    api.setbotvehicle.assert_not_called()
+                    now.return_value = 11
+                    self.transport.exit(self.actions, api)
+                    self.transport.exit(self.actions, api)
+                    api.setbotvehicle.assert_called_once_with(0)
+
+    def test_free_rental_menu_variants_reject_ambiguous_or_paid_rows(self):
+        menu = dict(dialog_id=25, dialog_style=2, dialog_title="Вызов транспорта",
+                    dialog_button1="Выбрать", dialog_info="Ласточка дяди Славы\tБесплатно")
+        for style, body, index in (
+                (2, menu["dialog_info"], 0),
+                (4, "1. Ласточка дяди Славы\tБесплатно\tВызвать", 0),
+                (5, "Номер\tНазвание\tСтоимость\n1\tТакси\t300\n2\tЛасточка дяди Славы\tБесплатно", 1)):
+            data = dict(menu, dialog_style=style, dialog_info=body)
+            self.assertEqual(dialog_choice("parking", data), {"r": 1, "l": index})
+            self.assertIsNone(dialog_choice("enter_first", data))
+            for bad in (body + "\n" + menu["dialog_info"], body.replace("Бесплатно", "300 руб"),
+                        body.replace("Бесплатно", "Бесплатно\t100 BC")):
+                self.assertIsNone(dialog_choice("parking", dict(data, dialog_info=bad)))
+
+    def test_engine_captions_only_after_first_boarding(self):
+        for prompt in OPTIONAL_TASKS["start_engine"][1]:
+            guard = StoryGuard()
+            for row in MILESTONES[:4]:
+                guard.observe(row["task"])
+            guard.observe("Сесть в “ласточку” дяди Славы")
+            guard.observe(prompt)
+            self.assertEqual(guard.snapshot()["stage_id"], "start_engine")
+            guard.observe(MILESTONES[5]["task"])
+            self.assertEqual(guard.snapshot()["stage_id"], "drive_shop")
+
+    def test_vehicle_guide_survives_task_change_and_retries_only_if_frozen(self):
+        menus = StoryMenus()
+        menus.enter("parking")
+        api = Mock()
+        with patch("time.monotonic", return_value=0) as now:
+            menus.receive(87, {"o": 1, "id": 21}, Interfaces)
+            menus.enter("enter_first")
+            self.assertTrue(menus.shop_guide_pending)
+            self.assertIsNone(menus.next_prompt(0))
+            for t in (2.7, 5.5, 8.3):
+                now.return_value = t
+                prompt = menus.next_prompt(0, frozen=True)
+                menus.start_prompt(prompt)
+                prompt.send(api)
+                menus.sent_prompt(prompt)
+                self.assertIsNone(menus.next_prompt(0, frozen=True))
+            now.return_value = 12
+            self.assertIsNone(menus.next_prompt(0, frozen=True))
+            self.assertFalse(menus.shop_guide_pending)
+            api.session.send_json.assert_called_with(87, {"c": 1}, packet_name="interface_vehicle_hint_close")
+            self.assertEqual(api.session.send_json.call_count, 3)
+
+    def test_vehicle_guide_close_before_timer_cancels_the_click(self):
+        menus = StoryMenus()
+        menus.enter("enter_first")
+        with patch("time.monotonic", return_value=0) as now:
+            menus.receive(87, {"o": 1, "id": 21}, Interfaces)
+            menus.receive(87, {"c": 1, "id": 21}, Interfaces)
+            now.return_value = 5
+            self.assertIsNone(menus.next_prompt(0))
+            self.assertFalse(menus.shop_guide_pending)

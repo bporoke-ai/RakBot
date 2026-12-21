@@ -8,7 +8,6 @@ import time
 from pathlib import Path
 from game_interaction import standing_at, sync_standing
 from story_guard import skip_label, task_key
-from story_gps import LiveGPSDriver
 from story_mine import MineController
 from story_medkit import INVENTORY_WAIT, MedkitPress, MedkitUse, packed_medkit, read_health
 from story_kiosk import GUIDE_MENU_WAIT, FOOD_GUIDE_ID, HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row, hint_button
@@ -19,8 +18,6 @@ from story_station import PUMP, STATION, near
 
 BUY_TASKS = {"medkit_buy": ("аптечка",),
              "repair_buy": ("ремонтный набор",)}
-DRIVE_TASKS = {"drive_shop", "drive_style", "drive_fuel", "leave_fuel",
-               "drive_arzamas", "drive_mine", "return_final"}
 SHOP_TITLE = "магазин 24/7"
 MEDKIT_PRICE = 300
 REPAIR_MAX_PRICE = 790
@@ -147,8 +144,11 @@ def dialog_choice(stage, dialog, food_max_cost=100):
     if (stage == "parking" and title == "вызов транспорта" and first == "выбрать"
             and style in (2, 4, 5)):
         rows = body.splitlines()[int(style == 5):]
+        # The free rental may be shown as two columns, with a row number in
+        # the tablist, or with a separate "Вызвать" action. No paid extras.
         options = [i for i, row in enumerate(rows) if re.fullmatch(
-            r"(?:\d+[.)]? )?ласточка дяди славы бесплатно вызвать", clean(row))]
+            r"(?:\d+[.)]? )?(?:'ласточка дяди славы'|ласточка дяди славы) бесплатно(?: вызвать)?",
+            clean(row))]
         return {"r": 1, "l": options[0]} if len(options) == 1 else None
     if stage in BUY_TASKS and title == SHOP_TITLE and first == "купить" and style in (2,4,5):
         rows = body.replace("\r\n","\n").split("\n")
@@ -227,40 +227,6 @@ def valid_point(p):
     return (isinstance(p, (list, tuple)) and len(p)==3 and
             all(type(x) in (int,float) and math.isfinite(x) for x in p))
 
-class RouteRunner:
-    """Ordered waypoint executor, requires a separately verified route.
-    Never seeks the nearest waypoint or jumps directly to the destination.
-    """
-    def __init__(self, points):
-        self.points = tuple(tuple(p) for p in points) if isinstance(points,list) and all(valid_point(p) for p in points) else ()
-        self.index = 0
-        self.pending = False
-        self.failed = None
-        if len(self.points)<2 or any(math.dist(a,b)>25 or abs(a[2]-b[2])>4
-                                      for a,b in zip(self.points,self.points[1:])):
-            self.failed = "Маршрут отсутствует или содержит непроверенный разрыв"
-    @property
-    def finished(self):
-        return not self.failed and self.index==len(self.points)
-    def tick(self, api, position, active, ready):
-        if self.failed or self.finished or not ready or not valid_point(position):
-            return None
-        if active:
-            return None
-        point = self.points[self.index]
-        dist = math.dist(position, point)
-        if dist <= 1.5:
-            self.index += 1
-            self.pending = False
-            return "Достигнута точка маршрута %s/%s" % (self.index,len(self.points))
-        if self.pending or self.index == 0 or dist>27 or abs(position[2]-point[2])>5:
-            self.failed = "Маршрут прерван или начат не с первой точки"
-            return self.failed
-        self.pending = True
-        api.MoveToCoord(*point, mode="vehicle", stop_on_dialog=True, completion_distance=1.0,
-                        randomization=0)
-        return "Движение к точке %s/%s" % (self.index+1,len(self.points))
-
 class StoryActions:
     kiosk_version = 4
 
@@ -270,8 +236,6 @@ class StoryActions:
         self.sent = set()
         self.sent_by_stage = {}
         self.status = "Ожидание этапа"
-        self.route = None
-        self.gps = LiveGPSDriver()
         self.mine = MineController()
         self.fuel_requested = False
         self.pump_point = None
@@ -311,7 +275,6 @@ class StoryActions:
             self.cancel_medkit_press()
             self.stage = stage
             self.sent = self.sent_by_stage.setdefault(stage, set())
-            self.route = None
             self.inventory_requested_at = None
             self.shop_opened_at = None
             if self.fresh_dialog and self.fresh_dialog[0] != stage:
@@ -923,26 +886,6 @@ class StoryActions:
         self.case_requested=True
         return self._once("case_open",lambda:api.CaseOpen(case_id,skip_animation=False),
                           "Открытие принадлежащего игроку кейса")
-
-    def tick_route(self, api, stage, position, ready, live_gps=None):
-        if self.disconnected or stage not in DRIVE_TASKS:
-            return None
-        self.enter(stage)
-        if live_gps is not None:
-            note = self.gps.tick(api,stage,position,ready,live_gps)
-            self.status = self.gps.status
-            return note
-        if self.route is None:
-            routes=self.config.get("routes",{})
-            route=routes.get(stage) if isinstance(routes,dict) else None
-            if not isinstance(route,dict) or route.get("verified") is not True:
-                self.status="Нет проверенного дорожного маршрута: "+stage
-                return None
-            self.route=RouteRunner(route.get("points"))
-        note=self.route.tick(api,position,api.getbottargetposition() is not None,ready)
-        if note or self.route.failed:
-            self.status=note or self.route.failed
-        return note
 
     def tick_mine(self, api, stage, labels, position, ready, checkpoint=None, *, at_dig_site=False):
         """Continue the mining portion only after the actual hiring dialog.

@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from story_actions import StoryActions, dialog_choice, named_inventory_item
+from story_drive import POINTS
 from story_gps import GPSFeed
 from story_guard import MILESTONES, StoryGuard
 from story_log import format_story_log
@@ -29,46 +30,25 @@ class ShopTests(unittest.TestCase):
         self.api.getbotsyncstate.return_value = "vehicle"
         self.api.getbotvehicle.return_value = {"vehicle_id": 23, "seat_id": 0}
 
-    def test_driver_confirmation_then_one_command_across_tasks(self):
+    def test_start_only_on_explicit_task_once_after_driver_confirmation(self):
         engine = self.transport.first_engine
-        self.api.getbotsyncstate.return_value = "onfoot"
-        self.assertIn("посадки", engine(self.api, "enter_first"))
-        self.api.getbotsyncstate.return_value = "vehicle"
-        self.api.getbotvehicle.return_value["vehicle_id"] = 42
-        self.assertIn("ID", engine(self.api, "enter_first"))
-        self.api.getbotvehicle.return_value.update(vehicle_id=23, seat_id=1)
-        self.assertIn("водителя", engine(self.api, "drive_shop"))
+        for stage in ("enter_first", "drive_shop"):
+            engine(self.api, stage)
         self.api.sendchat.assert_not_called()
-        self.api.getbotvehicle.return_value["seat_id"] = 0
-        with patch("time.monotonic", return_value=10) as clock:
-            self.assertIn("жду", engine(self.api, "enter_first"))
-            self.api.sendchat.assert_not_called()
-            clock.return_value = 11.99
-            self.assertIn("жду", engine(self.api, "drive_shop"))
-            self.api.sendchat.assert_not_called()
-            clock.return_value = 12
-            self.assertIn("отправлена", engine(self.api, "drive_shop"))
-            self.api.sendchat.assert_called_once_with("/e")
-            self.assertIn("жду", engine(self.api, "drive_shop"))
-            clock.return_value = 13
-            self.assertIsNone(engine(self.api, "drive_shop"))
-            self.assertIsNone(engine(self.api, "drive_style"))
-        self.api.sendchat.assert_called_once_with("/e")
-
-    def test_recorded_engine_prompt_requires_driver_and_next_task(self):
-        engine = self.transport.first_engine
-        with patch("time.monotonic", return_value=0) as clock:
-            engine(self.api, "enter_first")
-            clock.return_value = 1
-            engine(self.api, "start_engine")
-            clock.return_value = 5.52
-            engine(self.api, "start_engine")
-            self.api.sendchat.assert_not_called()
-            clock.return_value = 5.54
-            engine(self.api, "start_engine")
-            clock.return_value = 10
-            self.assertIn("жду задание", engine(self.api, "start_engine"))
-            self.assertIsNone(engine(self.api, "drive_shop"))
+        self.api.getbotsyncstate.return_value = "onfoot"
+        self.assertIn("посадки", engine(self.api, "start_engine"))
+        self.api.getbotsyncstate.return_value = "vehicle"
+        for key, seat in ((17, 0), (23, 1)):
+            self.api.getbotvehicle.return_value = dict(vehicle_id=key, seat_id=seat)
+            self.assertIn("водителя", engine(self.api, "start_engine"))
+        self.api.getbotvehicle.return_value = dict(vehicle_id=23, seat_id=0)
+        self.api.session.connected = False
+        self.assertIn("соединения", engine(self.api, "start_engine"))
+        self.api.sendchat.assert_not_called()
+        self.api.session.connected = True
+        self.assertIn("отправлена", engine(self.api, "start_engine"))
+        self.assertIn("жду задание", engine(self.api, "start_engine"))
+        self.assertIsNone(engine(self.api, "drive_shop"))
         self.api.sendchat.assert_called_once_with("/e")
 
     def test_two_new_tasks_are_scoped_to_their_predecessors(self):
@@ -88,12 +68,9 @@ class ShopTests(unittest.TestCase):
                     self.assertTrue(guard.allowed)
 
     def test_recorded_stop_door_and_counter(self):
-        leg = routes()["drive_shop.vehicle"]
-        self.assertEqual(leg["part"], 1)
-        self.assertEqual((leg["pcap_seconds"][0], leg["pcap_seconds"][-1]), (215.977, 270.282))
-        drive = leg["points"]
-        self.assertEqual(drive[0], [2750.61, -2419.57, 20.90])
-        self.assertEqual(drive[-1], [2307.31, -1918.29, 21.04])
+        drive = POINTS["first_shop"]
+        self.assertEqual(drive[0], (2750.61, -2419.57, 20.90))
+        self.assertEqual(drive[-1], (2307.31, -1918.29, 21.04))
         self.assertEqual(self.door, (2310.625, -1911.559448, 22.008751))
         self.assertEqual(routes()["medkit_buy.walk"]["points"][-1], [1547.1553955, 414.3533325, 1001.0393066])
         for key in ("drive_shop.walk", "medkit_buy.walk"):
@@ -282,40 +259,8 @@ class ShopTests(unittest.TestCase):
 
     def test_rejected_command_blocks_driving_without_spam(self):
         self.api.sendchat.return_value = False
-        with patch("time.monotonic", return_value=10) as clock:
-            self.assertIn("жду", self.transport.first_engine(self.api, "enter_first"))
-            self.api.sendchat.assert_not_called()
-            clock.return_value = 12
-            for stage in ("enter_first", "drive_shop", "drive_shop"):
-                self.assertIn("ошибка", self.transport.first_engine(self.api, stage))
-        self.api.sendchat.assert_called_once_with("/e")
-
-    def test_engine_wait_restarts_if_driver_confirmation_is_lost(self):
-        engine = self.transport.first_engine
-        with patch("time.monotonic", return_value=0) as clock:
-            self.assertIn("жду", engine(self.api, "enter_first"))
-            clock.return_value = 1
-            self.api.getbotsyncstate.return_value = "onfoot"
-            self.assertIn("посадки", engine(self.api, "enter_first"))
-            clock.return_value = 5
-            self.api.getbotsyncstate.return_value = "vehicle"
-            self.assertIn("жду", engine(self.api, "drive_shop"))
-            clock.return_value = 6
-            self.api.getbotvehicle.return_value["seat_id"] = 1
-            self.assertIn("водителя", engine(self.api, "drive_shop"))
-            clock.return_value = 8
-            self.api.getbotvehicle.return_value["seat_id"] = 0
-            self.assertIn("жду", engine(self.api, "drive_shop"))
-            self.api.session.connected = False
-            self.assertIn("соединения", engine(self.api, "drive_shop"))
-            clock.return_value = 10
-            self.api.session.connected = True
-            self.assertIn("жду", engine(self.api, "drive_shop"))
-            clock.return_value = 11.99
-            self.assertIn("жду", engine(self.api, "drive_shop"))
-            self.api.sendchat.assert_not_called()
-            clock.return_value = 12
-            self.assertIn("отправлена", engine(self.api, "drive_shop"))
+        for stage in ("start_engine", "start_engine", "drive_shop"):
+            self.assertIn("ошибка", self.transport.first_engine(self.api, stage))
         self.api.sendchat.assert_called_once_with("/e")
 
     def test_wait_starts_only_after_stopping_at_marker(self):
@@ -400,15 +345,15 @@ class ShopTests(unittest.TestCase):
         self.api.getbotsyncstate.return_value = "onfoot"
         self.api.MoveToCoord.return_value = 1
         self.api.getbotposition.return_value = routes()["drive_shop.walk"]["points"][-2]
-        path.tick(self.api, "drive_shop", True, None, door_target=self.door)
+        path.tick(self.api, "drive_shop", True, door_target=self.door)
         self.assertEqual(self.api.MoveToCoord.call_args.args, self.door)
         self.api.getbotposition.return_value = self.door
         shifted = (self.door[0] + 0.7, *self.door[1:])
         self.visit.prepare(self.api, "drive_shop", self.door, goal=shifted)
-        path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+        path.tick(self.api, "drive_shop", True, door_target=self.visit.door)
         self.assertEqual(self.api.MoveToCoord.call_args.args, shifted)
         self.api.getbotposition.return_value = shifted
-        path.tick(self.api, "drive_shop", True, None, door_target=shifted)
+        path.tick(self.api, "drive_shop", True, door_target=shifted)
         self.assertEqual(path.finish, "door")
 
     def test_late_door_pin_after_standing_retargets_even_within_old_tolerance(self):
@@ -416,18 +361,18 @@ class ShopTests(unittest.TestCase):
         self.api.getbotsyncstate.return_value = "onfoot"
         self.api.MoveToCoord.return_value = 42
         marker = (2310.49927, -1911.67737, 22.00875)
-        path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+        path.tick(self.api, "drive_shop", True, door_target=self.visit.door)
         self.assertEqual(path.finish, "door")
         self.visit.stand(self.api)
         self.visit.prepare(self.api, "drive_shop", self.door, goal=marker)
-        path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+        path.tick(self.api, "drive_shop", True, door_target=self.visit.door)
         self.api.MoveToCoord.assert_called_once()
         self.assertEqual(self.api.MoveToCoord.call_args.args, marker)
         self.assertIsNone(self.visit.arrived)
         self.assertIsNone(path.finish)
         self.api.getbotposition.return_value = marker
         self.visit.prepare(self.api, "drive_shop", marker, goal=None)
-        path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+        path.tick(self.api, "drive_shop", True, door_target=self.visit.door)
         self.assertEqual(path.finish, "door")
         self.assertEqual(self.visit.door, marker)
         self.assertFalse(self.visit.inside)
@@ -439,12 +384,12 @@ class ShopTests(unittest.TestCase):
         self.api.MoveToCoord.return_value = 43
         points = routes()["drive_shop.walk"]["points"]
         self.api.getbotposition.return_value = points[-3]
-        path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+        path.tick(self.api, "drive_shop", True, door_target=self.visit.door)
         self.assertEqual(self.api.MoveToCoord.call_args.args, tuple(points[-2]))
         self.assertGreater(points[-2][2], points[-3][2])
         self.api.getbotposition.return_value = self.api.MoveToCoord.call_args.args
         self.visit.prepare(self.api, "drive_shop", self.api.getbotposition(), goal=None)
-        path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+        path.tick(self.api, "drive_shop", True, door_target=self.visit.door)
         self.assertEqual(self.api.MoveToCoord.call_args.args, self.door)
 
     def test_pin_switch_overrides_old_checkpoint_and_delays_exit(self):
@@ -456,19 +401,19 @@ class ShopTests(unittest.TestCase):
         actions = StoryActions()
         actions.enter("drive_shop")
         with patch("time.monotonic", return_value=0) as now:
-            self.transport.exit_at_shop(actions, self.api, shop_marker(feed))
+            self.transport.exit(actions, self.api, parking=shop_marker(feed))
             now.return_value = 2
-            self.transport.exit_at_shop(actions, self.api, shop_marker(feed))
+            self.transport.exit(actions, self.api, parking=shop_marker(feed))
             self.api.setbotvehicle.assert_not_called()
             feed.set_icon(0, dict(position=self.door, type=85, style=0))
             self.assertEqual(shop_marker(feed), self.door)
-            for t in (2, 2.6):
+            for t in (2, 3.99):
                 now.return_value = t
-                self.transport.exit_at_shop(actions, self.api, shop_marker(feed))
+                self.transport.exit(actions, self.api, parking=shop_marker(feed))
             self.api.setbotvehicle.assert_not_called()
-            for t in (2.64, 4):
+            for t in (4, 5):
                 now.return_value = t
-                self.transport.exit_at_shop(actions, self.api, shop_marker(feed))
+                self.transport.exit(actions, self.api, parking=shop_marker(feed))
             self.api.setbotvehicle.assert_called_once_with(0)
             feed.set_icon(0, None)
             self.assertIsNone(shop_marker(feed))
@@ -481,7 +426,7 @@ class ShopTests(unittest.TestCase):
             now.return_value = t
             pos = self.api.getbotposition()
             self.assertIsNone(self.visit.prepare(self.api, "drive_shop", pos, goal=self.door, route=path))
-            path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+            path.tick(self.api, "drive_shop", True, door_target=self.visit.door)
             if path.finish:
                 self.visit.stand(self.api)
             else:
@@ -520,16 +465,16 @@ class ShopTests(unittest.TestCase):
         self.api.getbotsyncstate.return_value = "onfoot"
         self.api.MoveToCoord.return_value = 74
         self.visit.prepare(self.api, "drive_shop", self.door, goal=self.door, route=path)
-        path.tick(self.api, "drive_shop", True, None, door_target=self.door)
+        path.tick(self.api, "drive_shop", True, door_target=self.door)
         with patch("time.monotonic", return_value=0) as now:
             self.visit.stand(self.api)
             now.return_value = 11
             self.visit.prepare(self.api, "drive_shop", self.door, goal=self.door, route=path)
-            path.tick(self.api, "drive_shop", True, None, door_target=self.door)
+            path.tick(self.api, "drive_shop", True, door_target=self.door)
         self.api.getbottargetposition.return_value = self.api.MoveToCoord.call_args.args
         hold = self.visit.prepare(self.api, "drive_shop", self.door, goal=None, route=path)
         self.assertIn("жду переноса", hold)
-        path.tick(self.api, "drive_shop", not hold, None, door_target=self.door)
+        path.tick(self.api, "drive_shop", not hold, door_target=self.door)
         self.api.StopMoveToCoord.assert_called_once_with(movement_id=74)
         self.api.getbottargetposition.return_value = None
         self.api.getbotposition.return_value = (1545.65, 416.499, 1001.039)
@@ -634,14 +579,14 @@ class ShopTests(unittest.TestCase):
         for pos, goal in [(points[-4], self.door), (points[-2], None)]:
             self.api.getbotposition.return_value = pos
             self.assertIsNone(self.visit.prepare(self.api, "drive_shop", pos, goal=goal, route=path))
-        path.tick(self.api, "drive_shop", True, None, door_target=self.door)
+        path.tick(self.api, "drive_shop", True, door_target=self.door)
         self.assertEqual(self.api.MoveToCoord.call_args.args, self.door)
 
     def test_only_new_vehicle_in_filmed_bay_without_marker_after_accepted_call(self):
         dialog = dict(dialog_id=8, dialog_style=2, dialog_title="Вызов транспорта",
                       dialog_info="1. Ласточка дяди Славы\tБесплатно\tВызвать",
                       dialog_button1="Выбрать", dialog_button2="")
-        bay = routes()["drive_shop.vehicle"]["points"][0]
+        bay = POINTS["first_shop"][0]
         def car(key):
             return dict(vehicle_id=key, model_id=1, **dict(zip("xyz", bay)))
 
@@ -651,7 +596,8 @@ class ShopTests(unittest.TestCase):
                 actions = StoryActions()
                 transport = StoryTransport()
                 self.api.getbotsyncstate.return_value = "onfoot"
-                self.api.getbotposition.return_value = routes()["enter_first.walk"]["points"][-1]
+                self.api.getbotvehicle.return_value = {"vehicle_id": 0}
+                self.api.getbotposition.return_value = bay
                 self.api.getallvehicles.return_value = {8: car(8)} if case == "existing" else {}
                 transport.remember(self.api)
                 self.api.GetDialog.return_value = dialog

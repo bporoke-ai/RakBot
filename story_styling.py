@@ -16,7 +16,15 @@ LINES = {
     "leave_fuel": ("алло! ну что, на месте?", "тогда канистру прикупи",
                    "и ремонтный набор не забудь"),
     "enter_second_car": ("слушай, а как у тебя с деньгами?", "если хочешь заработать"),
+    "drive_arzamas": ("алло! там на шахте мой приятель работает", "если что, он тебя всегда пристроит",
+                      "хороший бригадир"),
+    "exit_mine": ("алло! ну как, ручонки с коленками", "ладно, возвращайся"),
+    "enter_return_car": ("алло! учти, что работы у нас разной много", "да и где потратить заработанное",
+                         "хочешь тебе — машина"),
 }
+
+
+LATE_CALLS = {"enter_second_car", "drive_arzamas", "exit_mine", "enter_return_car"}
 
 
 def garage_marker(icons):
@@ -30,7 +38,7 @@ def line_duration(stage, index, data):
     text = task_key(data.get("t"))
     seconds = data.get("d")
     if (index >= len(lines) or type(seconds) not in (int, float)
-            or not 0 < seconds <= (15 if stage == "leave_fuel" else 60)):
+            or not 0 < seconds <= (15 if stage in LATE_CALLS or stage == "leave_fuel" else 60)):
         return None
     if stage == "exit_shop":
         return seconds if text.startswith("дядя слава: " + lines[index]) else None

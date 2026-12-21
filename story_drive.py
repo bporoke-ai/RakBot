@@ -1,0 +1,303 @@
+"""Vehicle part of blackhubadmin-pixel/raksamp 777349b, adapted to RakBot.
+
+FirstShopDrive and StylingDrive start at their own parking bay. PathFollower
+joins later roads by projection. A gap between tracks is a server transfer,
+never a movement command. StoryMenus owns the actual phone conversations.
+"""
+import json
+import math
+import time
+from pathlib import Path
+
+from story_gps import DRIVE_PATHS, point, route_snapshot
+from story_guard import task_key
+from story_styling import GARAGE
+
+
+with Path(__file__).with_suffix(".json").open(encoding="utf-8") as source:
+    POINTS = {key: tuple(map(tuple, path)) for key, path in json.load(source).items()}
+
+CALL_GATE_INDEX = 21
+GAPS = {"mine_road": "mine_park", "home_road": "home_park"}
+INITIAL = {"first_shop", "styling"}
+PRECISE = {"fuel", "pull_out", "mine_park", "home_park"}
+NAMES = {
+    "first_shop": "24/7", "styling": "Стайлинг", "fuel": "АЗС",
+    "pull_out": "Отъезд от АЗС", "arzamas": "До звонка Славы",
+    "mine_road": "К шахте", "mine_park": "Парковка шахты",
+    "home_road": "К Славе", "home_park": "Парковка у Славы",
+}
+
+
+def ride_offer(data, now):
+    """Only the live ordinary notification, with no price or extra fields."""
+    if (not isinstance(data, dict) or set(data) != {"o", "t", "i", "d", "s", "k", "b"}
+            or task_key(data["i"]) != "хочешь пропустить поездку?"
+            or task_key(data["k"]) != "да"
+            or not all(type(data[k]) is int for k in ("o", "t", "s", "b", "d"))
+            or data["o"] != 1 or not 1 <= data["d"] <= 60 or not 0 <= data["t"] <= 255
+            or not 0 <= data["s"] <= 2147483647 or not 0 <= data["b"] <= 255):
+        return None
+    return now + min(10, data["d"]), data["t"], data["s"], data["b"]
+
+
+def join_point(pos, path):
+    """Project onto a nearby leg, never cut across bends to the destination."""
+    best = (math.inf, 0)
+    for i, (a, b) in enumerate(zip(path, path[1:]), 1):
+        v = tuple(y - x for x, y in zip(a, b))
+        length2 = sum(x*x for x in v)
+        ratio = sum((p - x)*d for p, x, d in zip(pos, a, v)) / (length2 or 1)
+        projection = tuple(x + min(1, max(0, ratio))*d for x, d in zip(a, v))
+        best = min(best, (math.dist(pos, projection), i if ratio >= 0 else i-1))
+    return best
+
+
+def nearby_goal(icons, key):
+    """GPSFeed contains only current type 85/style 0 pins. Preserve road height."""
+    anchor = POINTS[key][-1]
+    matches = [p for p in icons.values() if point(p) and math.dist(p, anchor) <= 2]
+    if len(matches) == 1:
+        return (*matches[0][:2], anchor[2])
+
+
+class SlavaDrive:
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.move_id = None
+        self._reset(None)
+
+    def _reset(self, stage):
+        self.stage = stage
+        self.key = None
+        self.index = 0
+        self.goal = self.finish = self.status = None
+        self.failed = False
+        self.sent_checkpoints = set()
+        self.requested_at = self.used_offer = None
+        self.stopping = False
+        self.parking_target = None
+
+    def stop(self, api):
+        """Cancel only our own active command. Preserve the point across pauses."""
+        movement, self.move_id = self.move_id, None
+        if movement is not None and api.getbottargetposition() is not None:
+            if self.key == "first_shop" and self.parking_target:
+                self.parking_target = None
+            return api.StopMoveToCoord(movement_id=movement)
+        return True
+
+    def fail(self, api, reason):
+        self.failed = True
+        self.stop(api)
+        self.status = "Машина · " + reason
+        return True
+
+    def snapshot(self, position):
+        if self.key:
+            return route_snapshot(self.key, POINTS[self.key], self.index, self.goal, position)
+
+    def _select(self, pos):
+        options = DRIVE_PATHS[self.stage]
+        if options[0] in INITIAL:
+            if math.dist(pos, POINTS[options[0]][0]) > 18:
+                self.failed = True
+                self.status = "Машина · начальная позиция вне записанного маршрута"
+                return False
+            self.key = options[0]
+        else:
+            allowed = []
+            for key in options:
+                distance, index = join_point(pos, POINTS[key])
+                if distance <= 8:
+                    allowed.append((distance, key, index))
+                elif key == "fuel" and join_point(pos, (GARAGE, POINTS[key][0]))[0] <= 3:
+                    # Some garages place the car back at the entrance.
+                    allowed.append((distance, key, 0))
+            if not allowed:
+                return False
+            _, self.key, self.index = min(allowed)
+        self.goal = POINTS[self.key][-1]
+        return True
+
+    def _move(self, api, pos, target, radius, label, tolerance):
+        self.requested, self.tolerance = target, tolerance
+        self.best, self.progress = math.dist(pos, target), self.clock()
+        movement = api.MoveToCoord(*target, mode="vehicle", completion_distance=radius, stop_on_dialog=True)
+        if type(movement) is not int:
+            return self.fail(api, "движок отклонил движение")
+        self.move_id = movement
+        self.status = label
+        return True
+
+    def _checkpoint(self, api, pos, checkpoint):
+        """QuestDrive fallback only before joining a later recorded road."""
+        checkpoint = point(checkpoint)
+        if (not checkpoint or math.dist(pos, checkpoint) > 40
+                or abs(pos[2] - checkpoint[2]) > 4 or checkpoint in self.sent_checkpoints):
+            self.status = "Машина · жду ближайший участок маршрута или контрольную точку"
+            return True
+        self.sent_checkpoints.add(checkpoint)
+        if math.dist(pos, checkpoint) <= 1.5:
+            self.status = "Машина · жду следующую контрольную точку"
+            return True
+        return self._move(api, pos, checkpoint, 1.5, "Машина · к контрольной точке", 3)
+
+    def _transfer(self, api, pos, offer, current):
+        """The only way over either gap is an observed server position change."""
+        next_key = GAPS[self.key]
+        if math.dist(pos, POINTS[next_key][0]) <= 8:
+            self.stop(api)
+            self.requested_at = None
+            self.key, self.index, self.goal = next_key, 0, POINTS[next_key][-1]
+            return False
+        now = self.clock()
+        if self.requested_at is not None:
+            self.status = "Машина · жду подтверждения переноса от сервера"
+            return True
+        path = POINTS[self.key]
+        if (not offer or offer == self.used_offer or now >= offer[0] or math.dist(pos, path[-1]) > 75
+                or join_point(pos, path)[0] > 8 or not api.is_connected()):
+            self.used_offer = offer
+            if self.stopping:
+                self.status = "Машина · жду новое предложение пропустить поездку"
+            return self.stopping
+        target = api.getbottargetposition()
+        if target is not None:
+            if not self.stopping:
+                if self.move_id is None or not point(target) or math.dist(target, self.requested) > 0.1:
+                    self.used_offer = offer
+                    return False
+                self.stopping = True
+                if self.stop(api) is False:
+                    return self.fail(api, "не удалось остановиться перед пропуском поездки")
+            if api.getbottargetposition() is not None:
+                self.status = "Машина · жду остановки перед пропуском поездки"
+                return True
+        if not current() or not api.is_connected() or api.getbotinterior() != 0:
+            return True
+        self.stopping = False
+        self.used_offer = offer
+        _, kind, notification, button = offer
+        self.move_id = None
+        self.requested_at = now
+        sent = api.send_notification_response(notification_type=kind, notification_s=notification, button=button)
+        if sent is False:
+            return self.fail(api, "ответ на предложение поездки отклонён")
+        self.status = "Машина · выбран пропуск поездки, жду перенос"
+        return True
+
+    def _arrive(self, api, pos, parking):
+        if self.key in GAPS:
+            self.status = "Машина · жду предложение пропустить поездку или перенос от сервера"
+            return True
+        if self.key == "first_shop":
+            # The live pin can replace the parking bay only after point 26.
+            if (point(parking) and parking != self.parking_target and math.dist(pos, parking) <= 15
+                    and math.dist(pos, POINTS[self.key][-1]) <= 15 and math.dist(pos, parking) > 0.8):
+                self.goal = self.parking_target = parking
+                self.finish = None
+                return self._move(api, pos, parking, 0.5, "24/7 · подъезд к метке парковки", 0.8)
+        self.finish = "exit" if self.key in ("first_shop", "pull_out", "home_park") else "wait"
+        self.status = NAMES[self.key] + " · " + {
+            "styling": "жду перехода в гараж", "fuel": "жду меню заправки",
+            "arzamas": "жду звонка Славы", "mine_park": "жду задания войти в шахту",
+        }.get(self.key, "остановка на парковке")
+        return True
+
+    def tick(self, api, stage, ready, driver, *, answered=False, parking=None, icons=None,
+             checkpoint=None, offer=None, current=lambda: True, awaiting_hud=False):
+        """Own vehicle movement exclusively, including waits for calls and transfers."""
+        if (stage == "drive_mine" and self.key == "arzamas" and not self.finish
+                and not self.failed):
+            # Keep the last turn if the server updates the caption on the ramp.
+            stage = "drive_arzamas"
+        if stage != self.stage:
+            self.stop(api)
+            self._reset(stage)
+        if stage not in DRIVE_PATHS:
+            return False
+        if self.failed:
+            return True
+        if self.requested_at is not None and self.clock() - self.requested_at >= 15:
+            return self.fail(api, "за 15 с сервер не подтвердил перенос после пропуска поездки")
+        pos = point(api.getbotposition())
+        if not ready or not driver or api.getbotinterior() != 0 or not pos:
+            self.stop(api)
+            if self.requested_at is not None:
+                self.status = "Машина · жду переноса и подтверждения водительского места"
+                return True
+            self.status = "Машина · жду управления и подтверждения позиции водителя"
+            return False
+        if not current():
+            self.stop(api)
+            return True
+        # RakSAMP lets an already confirmed drive finish the current leg while
+        # waiting for the HUD to return after closing Slava's first subtitle.
+        if self.key == "first_shop" and awaiting_hud and answered:
+            self.status = "24/7 · жду возвращения задания после звонка Славы"
+            return True
+        # A fresh offer may be delivered together with the task/driver update.
+        if (offer and self.key is None and self.move_id is None
+                and DRIVE_PATHS[stage][0] in GAPS):
+            self._select(pos)
+        if self.key in GAPS and self._transfer(api, pos, offer, current):
+            return True
+        target = api.getbottargetposition()
+        if self.move_id is not None:
+            distance = math.dist(pos, self.requested)
+            if distance < self.best - 0.1:
+                self.best, self.progress = distance, self.clock()
+            if target is not None:
+                if not point(target) or math.dist(target, self.requested) > 0.1:
+                    self.move_id = None
+                    self.status = "Машина · жду завершения другого движения"
+                elif self.clock() - self.progress > 6:
+                    return self.fail(api, "нет движения к точке " + str(self.index + 1))
+                return True
+            self.move_id = None
+            if distance > self.tolerance:
+                return self.fail(api, "точка маршрута не достигнута")
+            if self.key and self.index < len(POINTS[self.key]):
+                self.index += 1
+        if target is not None:
+            self.status = "Машина · жду завершения другого движения"
+            return True
+        if self.key is None and not self._select(pos):
+            return self.failed or self._checkpoint(api, pos, checkpoint)
+
+        path = POINTS[self.key]
+        if (self.key == "styling" and self.index < len(path) and point(parking)
+                and math.dist(parking, GARAGE) <= 12):
+            self.goal = parking
+        while self.index < len(path):
+            if self.key == "first_shop" and self.index > CALL_GATE_INDEX and not answered:
+                self.status = "24/7 · жду звонка Дяди Славы по пути к магазину"
+                return True
+            last = self.index == len(path) - 1
+            if last and self.key in PRECISE:
+                self.goal = nearby_goal(icons or {}, self.key) or path[-1]
+            target = self.goal if last else path[self.index]
+            if self.key in INITIAL:
+                garage = last and self.key == "styling"
+                tolerance, radius, completion = (0.8, 0.5, 3) if garage else (2, 1.5, 3)
+            else:
+                precise = last and self.key in PRECISE
+                tolerance, radius = (0.45, 0.25) if precise else (1.8, 1.2)
+                completion = tolerance
+            if math.dist(pos, target) > tolerance:
+                break
+            self.index += 1
+        else:
+            return self._arrive(api, pos, parking)
+
+        if self.key in INITIAL:
+            # Even after a pause or position correction, only resume on this leg.
+            origin = path[max(0, self.index - 1)]
+            if join_point(pos, (origin, target))[0] > 18:
+                return self.fail(api, "машина покинула текущий участок дороги")
+        elif math.dist(pos, target) > 36 or abs(pos[2] - target[2]) > 4:
+            self.status = "Машина · жду возвращения на записанную дорогу"
+            return True
+        label = f"{NAMES[self.key]} · за рулём · точка {self.index + 1}/{len(path)}"
+        return self._move(api, pos, target, radius, label, completion)
