@@ -3,6 +3,7 @@ import time
 
 MEDKIT_ID = 22
 MEDKIT_HOLD = 1.8
+MEDKIT_RECOVERY = 6.5  # Recording: use at 02:11.5, walk at 02:18.
 INVENTORY_WAIT = 10.0
 
 
@@ -71,6 +72,9 @@ class MedkitUse:
         self.advanced = False
         self.close_sent = False
         self.close_error = False
+
+    def recovery_remaining(self):
+        return max(0.0, self.requested_at + MEDKIT_RECOVERY - time.monotonic())
 
     def close_inventory(self, api):
         if self.close_sent:

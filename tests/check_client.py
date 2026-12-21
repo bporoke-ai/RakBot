@@ -234,7 +234,7 @@ class StoryTrip:
         elif self.stage == "exit_shop" and self.interior:
             elapsed = self.state["ticks"] - self.used_at
             assert self.sent(33)[1:] == [{"t": 16}]
-            if elapsed <= 4:
+            if elapsed < 26:  # 6.5 seconds at 4 ticks per second
                 assert self.at("medkit_buy.walk") and not api.SendPickup.called
                 if elapsed == 4:
                     self.pickups[733] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SHOP_EXIT)))

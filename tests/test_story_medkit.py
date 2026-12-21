@@ -215,6 +215,19 @@ class Visit(unittest.TestCase):
         self.assertFalse(self.ui.inventory_open)
         self.assertIsNone(self.ui.inventory)
 
+    def test_recovery_starts_at_use_and_does_not_restart_on_exit_task(self):
+        with patch("time.monotonic", return_value=100) as now:
+            use = MedkitUse(7, 35)
+            now.return_value = 102
+            use.observe(self.api, "exit_shop", False)
+            use.close_inventory(self.api)
+            self.assertEqual(use.recovery_remaining(), 4.5)
+            now.return_value = 106.5
+            use.observe(self.api, "exit_shop", True)
+            self.assertEqual(use.recovery_remaining(), 0)
+            now.return_value = 110
+            self.assertEqual(use.recovery_remaining(), 0)
+
     def test_inventory_close_rejection_never_reuses_item(self):
         medkit = MedkitUse(7, 35)
         self.api.session.send_json.return_value = False

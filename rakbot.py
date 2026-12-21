@@ -1604,6 +1604,10 @@ def worker(profile, mode, tutorial=False):
                                         shop_visit.note(trip_status)
                                 elif medkit.close_error:
                                     trip_status = "24/7 · закройте инвентарь вручную"
+                            if video_stage == "exit_shop" and not trip_status and bot.api.getbotinterior() == 1:
+                                remaining = medkit.recovery_remaining()
+                                if remaining:
+                                    trip_status = f"24/7 · жду окончания лечения, осталось {remaining:.1f} с"
                         if video_stage == "drive_fuel" and (menus.menu is not None or menus.station.offer):
                             trip_status = "АЗС · меню открылось, жду задания заправить автомобиль"
                         if video_ready and not trip_status:
