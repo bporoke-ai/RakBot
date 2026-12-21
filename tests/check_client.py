@@ -112,6 +112,7 @@ class StoryTrip:
         self.hint_opened = None
         self.hud_restored = False
         self.used_at = None
+        self.exit_start = None
         self.drive_call = False
         self.instruction = False
         self.progress = False
@@ -221,9 +222,17 @@ class StoryTrip:
                     33, self.sent(33)[0], packet_name="interface_medkit_use")
                 api.inventory_action.assert_not_called()
                 self.used_at = self.state["ticks"]
+                # Exercise updates on either side of the new task. There is
+                # no matching inventory close event after using the medkit.
                 if not self.early_boarding:
+                    self.ui(33, t=19, i=22)
                     self.ui(13, o=1, t=3, i="Вы использовали аптечку. Здоровье пополнено на 60 единиц.")
+                else:
+                    self.state["position"] = (1546.37, 415.74, 1001.04)
+                    self.events.emit("OnSetPosition", api, *self.state["position"])
+                self.exit_start = self.state["position"]
                 self.task("exit_shop")
+                self.ui(13, o=1, t=3, b=0, s=-1, i="Цель изменена")
             elif self.early_boarding:
                 if self.state["ticks"] - self.inv_opened == 4 and not self.pickups:
                     self.ui(33, t=23)
@@ -234,17 +243,27 @@ class StoryTrip:
         elif self.stage == "exit_shop" and self.interior:
             elapsed = self.state["ticks"] - self.used_at
             assert len(self.sent(33)) == 1
+            if self.early_boarding and elapsed == 8:
+                # A delayed non-personal window must not prompt a second
+                # use, a forced close or a permanent pause at the counter.
+                self.ui(33, o=1, i=1)
             if elapsed < 26:  # 6.5 seconds at 4 ticks per second
-                assert self.at("medkit_buy.walk") and not api.SendPickup.called
+                assert self.state["position"] == self.exit_start and not api.SendPickup.called
                 if elapsed == 4:
                     self.pickups[733] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SHOP_EXIT)))
+            # The call can appear at the door before the interior changes.
+            # Even repeated notifications must yield just one answer outside.
+            if self.early_boarding and api.SendPickup.call_count == 1:
+                self.ui(65, o=1, t=2, h="Дядя Слава", b="Ответить")
+            assert len(self.sent(65)) == 1
             if api.SendPickup.call_count == 2:
                 assert [c.args[0] for c in api.SendPickup.call_args_list] == [733, 733]
                 assert math.dist(self.state["position"], SHOP_EXIT) < 0.18
                 self.pickups.clear()
                 self.transfer(0, "drive_style.walk")
                 self.ui(39, c=1)
-                self.ui(65, o=1, t=2, h="Дядя Слава", b="Ответить")
+                if not self.early_boarding:
+                    self.ui(65, o=1, t=2, h="Дядя Слава", b="Ответить")
         elif self.stage in ("exit_shop", "enter_style_car") and len(self.sent(65)) == 2:
             assert self.sent(65)[1] == {"t": 2, "b": 1}
             if len(self.sent(114)) == 1 + self.lines_sent and self.lines_sent < 3:

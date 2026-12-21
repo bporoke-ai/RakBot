@@ -209,11 +209,33 @@ class Visit(unittest.TestCase):
         self.assertIsNone(self.ui.inventory)
         self.assertFalse(self.ui.personal_inventory)
         self.event(33, o=1, i=0, it=rows)
-        self.ui.enter("exit_shop")
         self.assertTrue(self.ui.personal_inventory)
         self.event(33, t=16)
         self.assertFalse(self.ui.inventory_open)
         self.assertIsNone(self.ui.inventory)
+
+    def test_exit_discards_inventory_state_even_without_a_close_event(self):
+        for opening in (dict(o=1, i=0, it=[22, 1, 7, 0, 0]), dict(o=1, i=1), dict(t=17)):
+            with self.subTest(opening=opening):
+                self.ui.enter("medkit_use")
+                self.event(33, **opening)
+                self.assertTrue(self.ui.inventory_open)
+                self.ui.enter("exit_shop")
+                self.assertFalse(self.ui.inventory_open)
+                self.assertFalse(self.ui.personal_inventory)
+                self.assertIsNone(self.ui.inventory)
+                self.assertIsNone(self.ui.inventory_at)
+
+    def test_partial_item_update_invalidates_slot_without_opening_a_trade(self):
+        self.ui.enter("medkit_use")
+        self.event(33, o=1, i=0, it=[22, 1, 7, 0, 0])
+        self.event(33, t=19, i=22)
+        self.assertIsNone(self.ui.inventory)
+        self.assertIsNone(self.ui.inventory_at)
+        self.assertTrue(self.ui.personal_inventory)
+        self.ui.enter("exit_shop")
+        self.event(33, t=19, i=1)
+        self.assertFalse(self.ui.inventory_open)
 
     def test_recovery_starts_at_use_and_does_not_restart_on_exit_task(self):
         with patch("time.monotonic", return_value=100) as now:

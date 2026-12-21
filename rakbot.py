@@ -1591,12 +1591,8 @@ def worker(profile, mode, tutorial=False):
                         if story_actions.medkit is not None:
                             medkit = story_actions.medkit
                             medkit.observe(bot.api, video_stage, menus.medkit_notice)
-                            if (video_stage == "exit_shop" and menus.inventory_open
-                                    and bot.api.getbotinterior() == 1 and not manual_control_pending() and not manual
-                                    and not story_disconnected and not modal and bot.session.connected
-                                    and tutorial_walk_state != "manual_stage" and video_stage == menus.stage):
-                                if not menus.personal_inventory:
-                                    trip_status = "24/7 · жду закрытия другого окна инвентаря"
+                            # The game dismisses the inventory on use. Only the
+                            # recovery timer still applies to the walk out.
                             if video_stage == "exit_shop" and not trip_status and bot.api.getbotinterior() == 1:
                                 remaining = medkit.recovery_remaining()
                                 if remaining:

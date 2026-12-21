@@ -102,7 +102,9 @@ class StoryMenus:
             # to boarding. The medkit guide arrives while still on medkit_buy.
             guide = self.prompts.get("guide")
             progress = self.prompts.get("shop_progress") if stage == "medkit_buy" else None
-            keep_inventory = (self.stage, stage) in {("medkit_buy", "medkit_use"), ("medkit_use", "exit_shop")}
+            # The inventory may arrive before the use task. The exit task
+            # ends that interaction even when the game sends no close event.
+            keep_inventory = self.stage == "medkit_buy" and stage == "medkit_use"
             keep_call = (self.stage in ("exit_shop", "enter_style_car")
                          and stage in ("enter_style_car", "drive_style")
                          and (self.return_call or "call" in self.prompts or self.slava_answered))
@@ -371,10 +373,14 @@ class StoryMenus:
         # A partial change is not a fresh list. Never use a pre-move slot or
         # open /inv over a trade window. Only a new personal snapshot unlocks use.
         action = data.get("t")
+        # Only an open event identifies the window type via "i". A late
+        # item update can also contain "i" without opening any window.
+        window_type = data.get("i", 0)
+        nonpersonal = type(window_type) is not int or window_type != 0
         if data.get("c") == 1 or data.get("o") == 0 or data.get("open") is False or action in (16, 34):
             self.inventory_open = self.personal_inventory = False
             self.inventory = None
-        elif action == 17 or type(data.get("i", 0)) is not int or data.get("i", 0) != 0:
+        elif action == 17 or (data.get("o") == 1 and nonpersonal):
             self.inventory_open = True
             self.personal_inventory = False
             self.inventory = None
@@ -389,7 +395,7 @@ class StoryMenus:
             self.inventory = (list(rows) if isinstance(rows, list)
                               and self.stage in ("medkit_buy", "medkit_use", "canister_use", "repair_use") else None)
             self.inventory_at = time.monotonic() if self.stage == "medkit_use" else None
-        elif "it" in data or (action is not None and action not in (20, 33)):
+        elif nonpersonal or "it" in data or (action is not None and action not in (20, 33)):
             self.inventory = None
         if self.inventory is None:
             self.inventory_at = None
