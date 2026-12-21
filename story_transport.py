@@ -35,6 +35,7 @@ class StoryTransport:
         self.before_call = None
         self.car = None
         self.parked = None
+        self.parked_at = None
         self.return_since = None
         self.return_move = None
         self.walk_attempts = self.board_attempts = 0
@@ -139,6 +140,24 @@ class StoryTransport:
         if movement is not None and api.getbottargetposition() is not None:
             api.StopMoveToCoord(movement_id=movement)
 
+    def _restreamed_car(self, api, here):
+        """A shop transfer can replace the ID of the only tutorial vehicle."""
+        if not here or not self.parked_at or self.board_attempts:
+            return None
+        vehicles = api.getallvehicles()
+        if not isinstance(vehicles, dict) or self.parked[0] in vehicles:
+            return None
+        nearby = []
+        for key, row in vehicles.items():
+            pos = position_of(row)
+            if (type(key) is int and 0 < key < 65535 and pos and row.get("vehicle_id") == key
+                    and math.dist(here, pos) <= 40 and abs(here[2] - pos[2]) <= 4):
+                nearby.append((key, row.get("model_id"), pos))
+        if len(nearby) == 1:
+            key, model, pos = nearby[0]
+            if model is not None and model == self.parked[1] and math.dist(pos, self.parked_at) <= 3:
+                return key, model
+
     def _return_to_car(self, api, current):
         # The shop can remove the car from the stream, and its icon is optional.
         # Neither the door marker nor another car of the same model identifies it.
@@ -171,7 +190,14 @@ class StoryTransport:
         if now < self.retry_at:
             return "жду результата посадки"
         live = api.getvehicle(key)
-        here, target = point(api.getbotposition()), position_of(live)
+        here = point(api.getbotposition())
+        if live is None:
+            replacement = self._restreamed_car(api, here)
+            if replacement and current():
+                self.car = self.parked = replacement
+                key, model = replacement
+                live = api.getvehicle(key)
+        target = position_of(live)
         if (not target or live.get("vehicle_id") != key or live.get("model_id") != model
                 or not here or math.dist(here, target) > 40 or abs(here[2] - target[2]) > 4):
             self.stop_return(api)
@@ -313,6 +339,7 @@ class StoryTransport:
             # setbotvehicle(0) clears the live seat immediately, before the interior event.
             if actions.stage in ("drive_shop", "medkit_buy"):
                 self.parked = self.car
+                self.parked_at = point(api.getbotposition())
             def leave():
                 result = api.setbotvehicle(0)
                 if result is not False and actions.stage in ("drive_shop", "medkit_buy"):

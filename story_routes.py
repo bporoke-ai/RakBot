@@ -149,9 +149,10 @@ class RecordedRoute:
             name = RETURN_WALKS[stage]
             self.awaiting_task = "У машины · жду задания сесть за руль"
         elif mode == "walk" and stage == "leave_fuel":
-            # In part 1 the phone call continues while walking to the pump.
-            name = "canister"
-            self.awaiting_task = "У колонки · жду задания купить канистру"
+            self.stop(api)
+            self.finish = self.goal = None
+            self.status = "АЗС · жду окончания звонка и задания купить канистру"
+            return True
         elif mode == "walk" and stage == "enter_style_car":
             name = "drive_style"
         key = f"{name}.{mode}"
@@ -196,10 +197,11 @@ class RecordedRoute:
 
         pos = point(api.getbotposition())
         points = leg["points"]
-        if key == "drive_shop.vehicle":
+        if key in ("drive_shop.vehicle", "drive_style.vehicle"):
             # A live parking icon often becomes a door icon as soon as the
             # car reaches the bay. Do not drive back to the recorded stop.
             if (pos and parking_target and math.dist(pos, points[-1]) <= 15
+                    and (key == "drive_shop.vehicle" or self.move_id is None)
                     and math.dist(pos, parking_target) <= 15
                     and abs(pos[2] - parking_target[2]) <= 3):
                 self.parking = parking_target

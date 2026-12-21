@@ -15,7 +15,7 @@ def task_key(text):
 OPTIONAL_TASKS = {
     "start_engine": ({"enter_first"}, ("Заведите двигатель автомобиля", "Завести мотор")),
     # This same caption is also used after the second shop and after the mine.
-    "enter_style_car": ({"exit_shop"}, ("Сесть в автомобиль",)),
+    "enter_style_car": ({"exit_shop"}, ("Сесть в автомобиль", "Сядьте в автомобиль")),
     "canister_use": ({"canister", "enter_shop"}, ("Использовать канистру с бензином", "Заправить автомобиль из канистры")),
     "repair_use": ({"repair_buy", "exit_second_shop", "enter_second_car"}, ("Использовать ремонтный набор", "Починить автомобиль ремонтным набором")),
 }
@@ -58,6 +58,14 @@ class StoryGuard:
             # The car and the walk to the first shop share one milestone.
             self.unmapped = None
             return
+        if anchor in {"medkit_buy", "medkit_use"} and key in {
+                "открыть инвентарь и применить аптечку", "откройте инвентарь и используйте аптечку"}:
+            key = "откройте инвентарь и примените аптечку"
+        if anchor in {"medkit_use", "exit_shop", "repair_buy", "exit_second_shop"}:
+            if key in {"выйдите из магазина", "выйдите из магазина '24/7'"}:
+                key = "выйти из магазина"
+        if anchor in {"exit_second_shop", "enter_second_car"} and key == "сядьте в автомобиль":
+            key = "сесть в автомобиль"
         if anchor in {"repair_buy", "exit_second_shop"} and key == "выйти из магазина":
             key = "выйти из магазина '24/7'"
         if anchor in {"medkit_use", "exit_shop"} and key in {"выйти из магазина 24/7", "выйти из магазина '24/7'"}:

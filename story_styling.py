@@ -13,18 +13,28 @@ LINES = {
                   "сгоняй в сервис и освежи ей краску"),
     "drive_style": ("цвет посолидней подбери", "мокрый асфальт", "у молодежи модный"),
     "after_paint": ("алло! блин, я же совсем забыл!", "там в 'ласточке' бензина", "срочно езжай на заправку"),
-    "leave_fuel": ("ну что, на месте? и даже толкать не пришлось", "тогда канистру прикупи",
+    "leave_fuel": ("алло! ну что, на месте?", "тогда канистру прикупи",
                    "и ремонтный набор не забудь"),
     "enter_second_car": ("слушай, а как у тебя с деньгами?", "если хочешь заработать"),
 }
+
+
+def garage_marker(icons):
+    """GPSFeed keeps only active destination icons for this stage."""
+    targets = {p for p in icons.values() if math.dist(p, GARAGE) <= 12 and abs(p[2] - GARAGE[2]) <= 3}
+    return targets.pop() if len(targets) == 1 else None
 
 
 def line_duration(stage, index, data):
     lines = LINES.get(stage, ())
     text = task_key(data.get("t"))
     seconds = data.get("d")
-    if (index < len(lines) and text.startswith("дядя слава:") and lines[index] in text
-            and type(seconds) in (int, float) and 0 < seconds <= 60):
+    if (index >= len(lines) or type(seconds) not in (int, float)
+            or not 0 < seconds <= (15 if stage == "leave_fuel" else 60)):
+        return None
+    if stage == "exit_shop":
+        return seconds if text.startswith("дядя слава: " + lines[index]) else None
+    if text.startswith("дядя слава:") and lines[index] in text:
         return seconds
 
 
@@ -68,7 +78,7 @@ class TutorialGarage:
             self.opened = None
             self.closed = self.sent
         elif not self.sent:
-            if data.get("o") == 1 and self.opened is None:
+            if data.get("o") == 1 and (self.opened is None or self.blocked):
                 self.opened = now
                 self.blocked = False
             if self.opened is not None and (not black_available(data)

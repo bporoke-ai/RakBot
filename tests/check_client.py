@@ -19,6 +19,7 @@ from story_kiosk import KioskRun, PATH
 from story_routes import INDOOR_LEGS, RecordedRoute, routes
 from story_guard import MILESTONES
 from story_shop import MEDKIT_COUNTER, SECOND_DOOR, SHOP_EXIT
+from story_station import PUMP
 
 
 def check_movement(Bot):
@@ -97,7 +98,8 @@ class StoryTrip:
     Commands arrive instantly here. The separate movement test exercises
     the PyRakBR motion controller. Purchases and quest results are fixtures.
     """
-    def __init__(self, emitter, state):
+    def __init__(self, emitter, state, *, early_boarding=False):
+        self.early_boarding = early_boarding
         self.events = emitter
         self.state = state
         self.seat = 0
@@ -106,7 +108,9 @@ class StoryTrip:
         self.car = dict(vehicle_id=9, model_id=1, **dict(zip("xyz", routes()["drive_shop.vehicle"]["points"][0])))
         self.fleet = {}
         self.pickups = {}
-        self.inv_opened = False
+        self.inv_opened = None
+        self.hint_opened = None
+        self.hud_restored = False
         self.used_at = None
         self.drive_call = False
         self.instruction = False
@@ -115,13 +119,15 @@ class StoryTrip:
         self.lines = iter(("Алло! Ну что там, жить будешь?", "Слушай, раз уж я тебе свою",
                            "Сгоняй в сервис и освежи ей краску."))
         self.lines_sent = 0
+        self.paint_opened = self.painted = self.station_called = False
+        self.next_line = 4
         self.stage = None
         self.done = False
 
     def task(self, key):
         self.stage = key
         task = next(m["task"] for m in MILESTONES if m["id"] == key)
-        self.events.emit("onQuestTask", self.api, task)
+        self.ui(39, o=1, mq=task)
 
     def move(self, *xyz, mode, **kwargs):
         assert mode == ("vehicle" if self.seat else "walk")
@@ -146,8 +152,9 @@ class StoryTrip:
         api.getallvehicles = lambda: self.fleet
         api.getvehicle = self.fleet.get
         api.getallpickups = lambda: self.pickups
+        api.getbotmoney = lambda: 1200
         api.SendPickup = Mock(return_value=True)
-        api.send_call_notification_response = Mock(return_value=True)
+        api.inventory_action = Mock(side_effect=AssertionError)
         api.getall3dtextlabels = lambda: {
             1: dict(text="Дядя Слава", attached_player_id=65535, attached_vehicle_id=65535,
                     **dict(zip("xyz", ROUTES[3].goal)))}
@@ -174,7 +181,11 @@ class StoryTrip:
         self.events.emit("OnSetPosition", self.api, *self.state["position"])
 
     def ui(self, interface, **data):
-        self.events.emit("onReceiveJSON", self.api, interface, data)
+        # Use the same parser and the same event order as PyRakBR.
+        from samp.interfaces import build_json_packet, parse_json_payload
+        parsed = parse_json_payload(build_json_packet(interface, data)[1:])
+        self.api.session.json_ui.handle(parsed)
+        self.events.emit("onReceiveJSON", self.api, interface, parsed["json"], key=interface)
 
     def sent(self, interface):
         return [c.args[1] for c in self.api.session.send_json.call_args_list if c.args[0] == interface]
@@ -189,39 +200,139 @@ class StoryTrip:
             elif api.SendDialogResponse.call_count == 2:
                 api.SendDialogResponse.assert_called_with(r=1, l=1)
                 self.dialog = None
+                self.hint_opened = self.state["ticks"]
+                self.ui(39, c=1)
                 self.ui(87, o=1, id=22)
                 self.task("medkit_use")
         elif self.stage == "medkit_use" and "/inv" in commands:
             assert commands == ["/e", "/buy", "/inv"]
             assert self.sent(87) == [{"c": 1}]
-            if not self.inv_opened:
-                self.inv_opened = True
+            if self.inv_opened is None:
+                assert 2.9 <= (self.state["ticks"] - self.hint_opened) * .25 <= 3.5
+                self.inv_opened = self.state["ticks"]
+                self.ui(39, c=1)
                 self.ui(33, o=1, i=0, it=[58, 1, 0, 0, 0, 22, 1, 7, 0, 0])
             elif self.sent(33):
-                # PyRakBR itself builds the use message from the inventory action.
-                assert self.sent(33) == [{"t": 19, "ga": 22, "s": 7, "os": 7}]
+                slot = 0 if self.early_boarding else 7
+                delay = (self.state["ticks"] - self.inv_opened) * .25
+                assert 1.8 <= delay <= 2.5, delay
+                assert self.sent(33) == [{"t": 19, "ga": 22, "s": slot, "os": slot}]
+                api.session.send_json.assert_called_with(
+                    33, self.sent(33)[0], packet_name="interface_medkit_use")
+                api.inventory_action.assert_not_called()
                 self.used_at = self.state["ticks"]
-                self.ui(13, o=1, t=3, i="Вы использовали аптечку. Здоровье пополнено на 60 единиц.")
-                self.pickups[733] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SHOP_EXIT)))
+                if not self.early_boarding:
+                    self.ui(13, o=1, t=3, i="Вы использовали аптечку. Здоровье пополнено на 60 единиц.")
                 self.task("exit_shop")
+            elif self.early_boarding:
+                if self.state["ticks"] - self.inv_opened == 4 and not self.pickups:
+                    self.ui(33, t=23)
+                    self.inv_opened = self.state["ticks"]
+                    self.pickups[200] = dict(model_id=1314, spawn_type=23, **dict(zip("xyz", MEDKIT_COUNTER)))
+                if self.pickups:
+                    self.ui(33, o=1, i=0, it=[22, 1, 0, None, ""])
         elif self.stage == "exit_shop" and self.interior:
-            if not self.at("medkit_buy.walk"):
-                assert self.state["ticks"] - self.used_at >= 24
-                assert self.sent(33) == [{"t": 19, "ga": 22, "s": 7, "os": 7}, {"t": 16}]
+            elapsed = self.state["ticks"] - self.used_at
+            assert self.sent(33)[1:] == [{"t": 16}]
+            if elapsed <= 4:
+                assert self.at("medkit_buy.walk") and not api.SendPickup.called
+                if elapsed == 4:
+                    self.pickups[733] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SHOP_EXIT)))
             if api.SendPickup.call_count == 2:
                 assert [c.args[0] for c in api.SendPickup.call_args_list] == [733, 733]
                 assert math.dist(self.state["position"], SHOP_EXIT) < 0.18
                 self.pickups.clear()
                 self.transfer(0, "drive_style.walk")
+                self.ui(39, c=1)
                 self.ui(65, o=1, t=2, h="Дядя Слава", b="Ответить")
-        elif self.stage == "exit_shop" and api.send_call_notification_response.call_count == 2:
-            api.send_call_notification_response.assert_called_with(notification_type=2, button=1)
+        elif self.stage in ("exit_shop", "enter_style_car") and len(self.sent(65)) == 2:
+            assert self.sent(65)[1] == {"t": 2, "b": 1}
             if len(self.sent(114)) == 1 + self.lines_sent and self.lines_sent < 3:
                 self.ui(114, o=1, t="Дядя Слава: " + next(self.lines), d=1)
                 self.lines_sent += 1
-            if self.at("drive_style.walk") and self.sent(114) == [{"c": 1}] * 4:
-                assert self.seat == 0
-                self.task("drive_style")
+                if self.early_boarding and self.lines_sent == 1:
+                    self.stage = "enter_style_car"
+                    self.ui(39, o=1, mq="Сядьте в автомобиль")
+            if self.sent(114) == [{"c": 1}] * 4:
+                if self.early_boarding and self.seat:
+                    self.task("drive_style")
+                elif not self.early_boarding and self.at("drive_style.walk"):
+                    assert self.seat == 0
+                    self.task("drive_style")
+
+    def show_dialog(self, title, info, first, second="", style=0):
+        self.dialog = dict(dialog_id=15, dialog_style=style, dialog_title=title,
+                           dialog_info=info, dialog_button1=first, dialog_button2=second)
+        self.events.emit("onShowDialog", self.api, 15, style, title, info, first, second)
+
+    def conversation(self, start, lines):
+        count = len(self.sent(114))
+        if count >= start + len(lines):
+            return True
+        if count == self.next_line:
+            self.ui(114, o=1, t="Дядя Слава: " + lines[count - start], d=1)
+            self.next_line += 1
+        return False
+
+    def styling_step(self):
+        if not self.seat:
+            return
+        if not self.conversation(4, ("Цвет посолидней подбери", "Мокрый асфальт", "У молодежи модный")):
+            return
+        if not self.paint_opened and self.at("drive_style.vehicle"):
+            self.paint_opened = True
+            self.ui(13, o=1, i="Прогресс сохранён", t=3, s=-1, b=0)
+            self.ui(28, o=1, m=200, n="Нива", w=0, s=485, j=0)
+            self.interior = 1
+            self.events.emit("OnSetInterior", self.api, 1)
+        elif not self.painted and self.sent(28):
+            assert self.sent(28) == [{"d": "FF000000", "m": 0, "t": 1}]
+            self.painted = True
+            self.ui(28, c=1)
+            self.ui(65, o=1, t=5, h="Дядя Слава", b="Ответить")
+            self.transfer(0, "drive_fuel.vehicle")
+        elif self.painted and len(self.sent(65)) == 3:
+            assert self.sent(65)[-1] == {"t": 5, "b": 1}
+            if self.conversation(7, ("Алло! Блин, я же совсем забыл!", "Там в “ласточке” бензина",
+                                     "Срочно езжай на заправку")):
+                self.task("drive_fuel")
+                self.ui(87, o=1, id=2)
+
+    def station_step(self):
+        api = self.api
+        if self.stage == "drive_fuel" and self.at("drive_fuel.vehicle"):
+            assert len(self.sent(87)) == 2
+            self.ui(2, o=1, r=1, v=1, m=112, ma=[25]*5,
+                    h="Рекомендуемый тип топлива: [color=#ffc700]95[/color]")
+            self.task("refuel")
+        elif self.stage == "refuel" and self.sent(2):
+            assert self.sent(2) == [{"f": 1, "t": 0, "v": 5}]
+            self.task("leave_fuel")
+        elif self.stage == "leave_fuel" and self.at("leave_fuel.vehicle"):
+            if not self.station_called:
+                self.station_called = True
+                self.ui(39, c=1)
+                self.ui(65, o=1, t=7, h="Дядя Слава", b="Ответить",
+                        s="Нажмите 'Ответить' для ответа на звонок дяди Славы.")
+            elif len(self.sent(65)) == 4:
+                assert self.sent(65)[-1] == {"t": 7, "b": 1}
+                if self.conversation(10, ("Алло! Ну что, на месте?", "Тогда канистру прикупи",
+                                          "А, и ремонтный набор не забудь")):
+                    assert self.seat == 0 and api.SendPickup.call_count == 2
+                    self.pickups[811] = dict(model_id=1650, spawn_type=23, **dict(zip("xyz", PUMP)))
+                    self.task("canister")
+        elif self.stage == "canister" and api.SendPickup.call_count == 3:
+            api.SendPickup.assert_called_with(811)
+            assert math.dist(self.state["position"], PUMP) <= 0.18
+            if not self.dialog:
+                self.show_dialog("Покупка канистры",
+                                 "Канистра на этой заправке стоит 500 руб Вы хотите купить ее?", "Да", "Нет")
+            elif api.SendDialogResponse.call_count == 3:
+                api.SendDialogResponse.assert_called_with(r=1, i="")
+                self.dialog = None
+                self.pickups.clear()
+                self.pickups[901] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SECOND_DOOR)))
+                self.task("enter_shop")
 
     def step(self):
         api = self.api
@@ -244,10 +355,12 @@ class StoryTrip:
                 self.drive_call = True
                 self.ui(39, c=1)
                 self.ui(65, o=1, t=3, h="Дядя Слава", b="Ответить")
-            elif api.send_call_notification_response.called and not self.instruction:
-                api.send_call_notification_response.assert_called_once_with(notification_type=3, button=1)
+            elif self.sent(65) and not self.instruction:
+                assert self.sent(65) == [{"t": 3, "b": 1}]
                 self.instruction = True
                 self.ui(114, o=1, d=1, t="Дядя Слава: Алло! Аккуратней там за рулём, чтоб ни царапины!")
+            elif self.sent(114) and not self.hud_restored:
+                self.hud_restored = True
                 self.task("drive_shop")
             elif self.at("drive_shop.walk"):
                 api.sendchat.assert_called_once_with("/e")
@@ -258,22 +371,13 @@ class StoryTrip:
                 elif self.sent(13) == [{"b": 7, "s": -1, "t": 1}]:
                     self.transfer(1, "medkit_buy.walk")
                     self.task("medkit_buy")
-        elif self.stage in ("medkit_buy", "medkit_use", "exit_shop"):
+        elif self.stage in ("medkit_buy", "medkit_use", "exit_shop", "enter_style_car"):
             self.shop_step()
-        elif self.stage == "drive_style" and self.at("drive_style.vehicle"):
-            self.transfer(0, "drive_fuel.vehicle")
-            self.task("drive_fuel")
-        elif self.stage == "drive_fuel" and self.at("drive_fuel.vehicle"):
-            self.task("refuel")
-            self.task("leave_fuel")
-        elif self.stage == "leave_fuel" and self.at("canister.walk"):
-            assert self.seat == 0
-            api.pickup_interact.assert_called_once()
-            self.task("canister")
-        elif self.stage == "canister" and api.pickup_interact.call_count == 2:
-            self.pickups[901] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SECOND_DOOR)))
-            self.task("enter_shop")
-        elif self.stage == "enter_shop" and api.SendPickup.call_count == 3:
+        elif self.stage == "drive_style":
+            self.styling_step()
+        elif self.stage in ("drive_fuel", "refuel", "leave_fuel", "canister"):
+            self.station_step()
+        elif self.stage == "enter_shop" and api.SendPickup.call_count == 4:
             api.SendPickup.assert_called_with(901)
             assert self.at("enter_shop.walk")
             self.pickups.clear()
@@ -286,10 +390,9 @@ class StoryTrip:
                              attached_vehicle_id=65535, **dict(zip("xyz", MEDKIT_COUNTER)))}
             elif not self.dialog:
                 api.sendchat.assert_called_with("/buy")
-                self.dialog = dict(dialog_id=15, dialog_style=5, dialog_title="Магазин 24/7",
-                                   dialog_info="Название\tЦена\nАптечка\t300 руб\nРемонтный набор\t790 руб",
-                                   dialog_button1="Купить")
-            elif api.SendDialogResponse.call_count == 3:
+                self.show_dialog("Магазин 24/7", "Название\tЦена\nАптечка\t300 руб\nРемонтный набор\t790 руб",
+                                 "Купить", style=5)
+            elif api.SendDialogResponse.call_count == 4:
                 api.SendDialogResponse.assert_called_with(r=1, l=1)
                 self.dialog = None
                 self.pickups[996] = dict(model_id=19132, spawn_type=23, **dict(zip("xyz", SHOP_EXIT)))
@@ -297,12 +400,12 @@ class StoryTrip:
                 self.ui(87, o=1, id=24)
         elif self.stage == "exit_second_shop" and self.interior and not self.repair_guide_closed:
             assert self.at("repair_buy.walk")
-            if len(self.sent(87)) == 2:
+            if len(self.sent(87)) == 3:
                 self.ui(87, c=1, id=24)
                 self.repair_guide_closed = True
-        elif self.stage == "exit_second_shop" and self.interior and api.SendPickup.call_count == 4:
+        elif self.stage == "exit_second_shop" and self.interior and api.SendPickup.call_count == 5:
             api.SendPickup.assert_called_with(996)
-            assert self.sent(87) == [{"c": 1}, {"c": 1}]
+            assert self.sent(87) == [{"c": 1}] * 3
             assert math.dist(self.state["position"], SHOP_EXIT) <= 0.18
             self.pickups.clear()
             api.getall3dtextlabels = lambda: {
@@ -317,11 +420,11 @@ class StoryTrip:
             self.task("drive_mine")
         elif self.stage == "drive_mine" and self.at("drive_mine.vehicle"):
             self.task("enter_mine")
-        elif self.stage == "enter_mine" and self.at("enter_mine.walk") and api.pickup_interact.call_count == 3:
+        elif self.stage == "enter_mine" and self.at("enter_mine.walk") and api.pickup_interact.call_count == 2:
             self.transfer(3, "uniform.walk")
             self.task("uniform")
-        elif self.stage == "uniform" and self.at("uniform.walk") and api.pickup_interact.call_count == 4:
-            if api.SendDialogResponse.call_count == 3:
+        elif self.stage == "uniform" and self.at("uniform.walk") and api.pickup_interact.call_count == 3:
+            if api.SendDialogResponse.call_count == 4:
                 self.dialog = dict(dialog_id=9, dialog_style=0, dialog_title="Работа шахтера",
                                    dialog_info="Вы хотите устроиться на работу шахтера?",
                                    dialog_button1="Да", dialog_button2="Нет")
@@ -329,18 +432,18 @@ class StoryTrip:
                 self.dialog = None
         elif self.stage == "uniform" and self.at("dig.walk"):
             self.task("deliver_ore")
-        elif self.stage == "deliver_ore" and self.at("deliver_ore.walk") and api.pickup_interact.call_count == 5:
+        elif self.stage == "deliver_ore" and self.at("deliver_ore.walk") and api.pickup_interact.call_count == 4:
             self.task("quit_mine")
-        elif self.stage == "quit_mine" and self.at("quit_mine.walk") and api.pickup_interact.call_count == 6:
+        elif self.stage == "quit_mine" and self.at("quit_mine.walk") and api.pickup_interact.call_count == 5:
             self.task("exit_mine")
-        elif self.stage == "exit_mine" and self.interior and api.pickup_interact.call_count == 7:
+        elif self.stage == "exit_mine" and self.interior and api.pickup_interact.call_count == 6:
             assert self.at("exit_mine.walk")
             self.transfer(0, "enter_return_car.walk")
         elif self.stage == "exit_mine" and self.at("enter_return_car.walk"):
             self.task("enter_return_car")
         elif self.stage == "enter_return_car" and self.seat:
             self.task("return_final")
-        elif self.stage == "return_final" and api.pickup_interact.call_count == 8:
+        elif self.stage == "return_final" and api.pickup_interact.call_count == 7:
             assert self.seat == 0 and self.at("return_final.walk")
             self.done = True
         if self.done or self.state["ticks"] >= 2200:
@@ -359,7 +462,7 @@ def check(case):
     state = {"ticks": 0, "position": ROUTES[0].spawn, "responses": [], "next": None}
     registering = case in ("auto", "taken")
     invalid = case in ("taken", "registration_required")
-    trip = StoryTrip(emitter, state) if case == "trip" else None
+    trip = StoryTrip(emitter, state, early_boarding=case == "trip_early") if case in ("trip", "trip_early") else None
     south = case == "south"
     if south:
         state["position"] = ROUTES[3].spawn
@@ -374,7 +477,7 @@ def check(case):
         def server(message):
             registration.handle(dict(interface_id=InterfaceID.AUTH, json=message))
 
-        server({"o": 1, "r": int(case in ("taken", "existing", "south", "trip"))})
+        server({"o": 1, "r": int(case in ("taken", "existing", "south", "trip", "trip_early"))})
         if invalid:
             session.send_json.assert_not_called()
             return True
@@ -448,7 +551,7 @@ def check(case):
           patch.object(Bot, "_start_window_title_updater"),
           patch("story_transport.time", clock), patch.object(rakbot, "time", clock),
           patch("story_actions.time", clock), patch("story_interfaces.time", clock),
-          patch("story_shop.time", clock),
+          patch("story_shop.time", clock), patch("story_medkit.time", clock),
           patch.object(BotAPI, "connect", connect), patch.object(BotAPI, "is_connected", return_value=True),
           patch.object(Bot, "_load_scripts"), patch.object(Bot, "close"),
           patch("socket.socket.connect", side_effect=AssertionError),
@@ -469,7 +572,7 @@ def check(case):
             assert json.loads(expected)["password"] not in json.dumps(info)
             if trip:
                 assert trip.done, (trip.stage, state["position"], info["story_action_status"], info["tutorial_trace"][-4:])
-                print("worker trip including 24/7, medkit, inventory close, exit, calls and return to Slava OK")
+                print(case, "including 24/7, medkit, inventory close, exit, calls and return to Slava OK")
                 return
             assert state["responses"] == [7, 11], info["tutorial_trace"][-12:]
             state["api"].sendchat.assert_not_called()
@@ -483,7 +586,7 @@ def check(case):
 
 if __name__ == "__main__":
     if len(sys.argv) == 1:
-        for variant in ("existing", "auto", "taken", "registration_required", "south", "routes", "trip"):
+        for variant in ("existing", "auto", "taken", "registration_required", "south", "routes", "trip", "trip_early"):
             subprocess.run([sys.executable, __file__, variant], check=True, timeout=15)
     else:
         check(sys.argv[1])

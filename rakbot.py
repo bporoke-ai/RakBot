@@ -20,8 +20,10 @@ from story_guard import StoryGuard, skip_label
 from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
 from story_interfaces import StoryMenus
 from story_transport import ENTER_CAR, StoryTransport
+from story_station import PUMP
+from story_styling import garage_marker
 from story_routes import RecordedRoute
-from story_shop import (SHOP_EXITS, SHOP_STAGES, ShopVisit, at_cashier, parking_marker,
+from story_shop import (SHOP_EXITS, SHOP_STAGES, ShopVisit, at_cashier, parking_marker, pickup_near,
                         shop_marker, shop_object)
 from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFACE, KioskRun,
                          START as KIOSK_START, decode_food_rows)
@@ -641,9 +643,9 @@ def worker(profile, mode, tutorial=False):
             if story_mode:
                 story_guard.observe(task)
                 stage = story_guard.snapshot()["stage_id"] if story_guard.allowed else None
-                if stage == "drive_shop" and task_key:
-                    menus.shop_call_wait = False
                 menus.enter(stage)
+                if stage == "drive_shop" and task_key:
+                    menus.shop_quest(visible=True)
                 story_gps_feed.enter(stage)
                 mine_adapter.enter(story_started and story_guard.allowed and story_guard.snapshot()["stage_id"] == "uniform")
                 if story_guard.blocked:
@@ -829,7 +831,13 @@ def worker(profile, mode, tutorial=False):
             if data.get("c") == 1 and data.get("o") != 1 and interface_id in names:
                 if interface_id == InterfaceID.QUEST_TASK:
                     tutorial_quest_active = False
-                    tutorial_task = None
+                    # Brief HUD closes precede both calls and the inventory.
+                    # Keep the current quest until a new caption actually arrives.
+                    if story_mode and menus.stage == "drive_shop":
+                        menus.shop_quest(visible=False)
+                    if not (story_mode and menus.stage in SHOP_STAGES.keys() | SHOP_EXITS | {
+                            "medkit_use", "enter_style_car", "drive_style", "drive_fuel", "leave_fuel", "canister"}):
+                        tutorial_task = None
                     if story_mode:
                         mine_adapter.enter(False)
                 if interface_id == InterfaceID.NPC_DIALOG:
@@ -1524,6 +1532,7 @@ def worker(profile, mode, tutorial=False):
                         if prompt:
                             menus.start_prompt(prompt)
                     if prompt and menus.prompts.get(prompt.kind) is prompt:
+                        ok = False
                         try:
                             ok = prompt.send(bot.api) is not False
                             if ok:
@@ -1533,6 +1542,8 @@ def worker(profile, mode, tutorial=False):
                         except Exception as exc:
                             line = prompt.label + " · ошибка " + type(exc).__name__
                         with lock:
+                            if not ok:
+                                menus.failed_prompt(prompt, line)
                             tutorial_trace.append(line)
                             story_actions.status = line
                             if shop_visit and (menus.stage in SHOP_STAGES or menus.stage in SHOP_EXITS
@@ -1547,6 +1558,8 @@ def worker(profile, mode, tutorial=False):
                     with lock:
                         video_stage = menus.stage if story_started and story_guard.allowed and world_seen else None
                         shop_goal = shop_marker(story_gps_feed) if video_stage == "drive_shop" else None
+                        parking_goal = (garage_marker(story_gps_feed.icons) if video_stage == "drive_style"
+                                        else shop_goal if parking_marker(shop_goal) else None)
                         video_ready = (video_stage is not None and not story_disconnected and not manual
                                        and not waiting_guide and not (prompt and prompt.kind == "guide")
                                        and tutorial_walk_state != "manual_stage" and frozen is False
@@ -1561,12 +1574,23 @@ def worker(profile, mode, tutorial=False):
                             transport.stop_return(bot.api)
                         route_stage = video_stage
                         if waiting_guide:
-                            story_actions.status = "24/7 · жду закрытия подсказки"
-                        if video_stage == "drive_shop" and menus.shop_call_wait:
-                            trip_status = "24/7 · жду указания Славы или метку магазина после звонка"
+                            story_actions.status = menus.shop_error or "Жду закрытия сюжетной подсказки"
+                        if video_stage:
+                            trip_status = menus.shop_wait(bot.api.getbotposition())
+                        if video_stage in ("leave_fuel", "canister") and not trip_status:
+                            on_foot = bot.api.getbotsyncstate() == "onfoot"
+                            trip_status = menus.station.wait(video_stage, on_foot, time.monotonic())
+                            if video_stage == "canister" and not trip_status:
+                                if on_foot:
+                                    pump = pickup_near(bot.api, PUMP, 1650, 2)
+                                    door_target = pump[1] if pump else PUMP
+                                elif "leave_car" in story_actions.sent_by_stage.get("leave_fuel", ()):
+                                    trip_status = "АЗС · жду подтверждения выхода из машины"
+                                else:
+                                    trip_status = menus.station.parking_wait(bot.api, time.monotonic())
                         if story_actions.medkit is not None:
                             medkit = story_actions.medkit
-                            trip_status = medkit.observe(bot.api, video_stage, menus.medkit_notice)
+                            medkit.observe(bot.api, video_stage, menus.medkit_notice)
                             if (video_stage == "exit_shop" and menus.inventory_open
                                     and bot.api.getbotinterior() == 1 and not manual_control_pending() and not manual
                                     and not story_disconnected and not modal and bot.session.connected
@@ -1580,7 +1604,7 @@ def worker(profile, mode, tutorial=False):
                                         shop_visit.note(trip_status)
                                 elif medkit.close_error:
                                     trip_status = "24/7 · закройте инвентарь вручную"
-                        if video_stage == "drive_fuel" and menus.menu is not None:
+                        if video_stage == "drive_fuel" and (menus.menu is not None or menus.station.offer):
                             trip_status = "АЗС · меню открылось, жду задания заправить автомобиль"
                         if video_ready and not trip_status:
                             trip_status = transport.first_engine(bot.api, video_stage)
@@ -1593,6 +1617,8 @@ def worker(profile, mode, tutorial=False):
                                 exit_point = shop_object(bot.api, leaving=True)
                                 if exit_point:
                                     door_target = exit_point[1]
+                                elif video_stage == "exit_shop":
+                                    trip_status = "24/7 · жду единственную активную точку выхода"
                             if video_stage in SHOP_STAGES and bot.api.getbotsyncstate() == "onfoot" and not trip_status:
                                 entrance = SHOP_STAGES[video_stage]
                                 shop_pos = world_point(bot.api.getbotposition())
@@ -1635,7 +1661,7 @@ def worker(profile, mode, tutorial=False):
                         video_busy = recording.tick(
                             bot.api, route_stage, can_move, transport.car,
                             hired="dialog" in story_actions.sent_by_stage.get("uniform", set()),
-                            door_target=door_target, parking_target=shop_goal if parking_marker(shop_goal) else None,
+                            door_target=door_target, parking_target=parking_goal,
                             gps=story_actions.gps)
                         if (video_stage in SHOP_STAGES and door_target and not video_busy
                                 and not trip_status and video_ready):
@@ -1821,6 +1847,7 @@ def worker(profile, mode, tutorial=False):
                         action_icons = (dict(map_icons) if menus.stage in ENTER_CAR or menus.stage in BUY_TASKS
                                         or menus.stage == "parking" else {})
                         action_inventory = menus.inventory
+                        inventory_at = menus.inventory_at
                         inventory_open = menus.inventory_open
                         action_cases = menus.cases
                         action_prizes = menus.prizes
@@ -1837,6 +1864,11 @@ def worker(profile, mode, tutorial=False):
                         controls = menus.controls(action_api, live_menu, action_draws) if live_menu else action_api
                         action_dialog = action_api.GetDialog()
                         action_note = None
+                        def current_action():
+                            return (action_stage == menus.stage and story_guard.allowed and bot.session.connected
+                                    and not story_disconnected and not manual_control_pending()
+                                    and not (tutorial_npc or npc_keys or menus.shop_guide_pending or menus.shop_error))
+
                         if action_stage != menus.stage or not story_guard.allowed:
                             action_note = None
                         elif story_actions.pending_dialog(action_dialog):
@@ -1846,7 +1878,8 @@ def worker(profile, mode, tutorial=False):
                                 if action_stage in BUY_TASKS and not at_cashier(action_api):
                                     story_actions.status = "24/7 · жду подтверждения позиции у кассы"
                                 else:
-                                    action_note = story_actions.tick_dialog(action_api, action_stage, action_dialog)
+                                    action_note = story_actions.tick_dialog(
+                                        action_api, action_stage, action_dialog, current=current_action)
                         elif action_npc:
                             if tutorial_walk_state == "npc_answered":
                                 story_actions.status = "Ответ отправлен, жду новое задание"
@@ -1879,12 +1912,24 @@ def worker(profile, mode, tutorial=False):
                                         and not manual_control_pending() and not menus.shop_guide_pending
                                         and not story_actions.pending_dialog(action_api.GetDialog()))
                                 elif recording.finish == "door" and action_stage in SHOP_EXITS and can_walk:
-                                    action_note = story_actions.tick_shop_exit(action_api, action_stage)
+                                    action_note = story_actions.tick_shop_exit(
+                                        action_api, action_stage, current=lambda: frozen is False and current_action())
                                 elif recording.finish == "exit" and action_frozen is False:
                                     if action_stage == "drive_shop":
                                         action_note = transport.exit_at_shop(story_actions, action_api, shop_goal)
+                                    elif action_stage == "leave_fuel":
+                                        wait = menus.station.parking_wait(action_api, time.monotonic())
+                                        if wait:
+                                            story_actions.status = wait
+                                        elif current_action():
+                                            action_note = transport.exit(story_actions, action_api)
                                     else:
                                         action_note = transport.exit(story_actions, action_api)
+                                elif recording.finish == "interact" and action_stage == "canister" and can_walk:
+                                    action_note = story_actions.tick_pump(
+                                        action_api, menus.station,
+                                        current=lambda: not story_actions.pending_dialog(action_api.GetDialog())
+                                        and frozen is False and current_action())
                                 elif recording.finish in ("door", "interact") and can_walk:
                                     label = {"enter_mine": "Вход в шахту", "exit_mine": "Выход из шахты",
                                              "uniform": "Рабочая форма", "deliver_ore": "Лента сдачи руды",
@@ -1933,22 +1978,25 @@ def worker(profile, mode, tutorial=False):
                                 if action_stage == "medkit_use" and menus.medkit_notice and story_actions.medkit is None:
                                     story_actions.status = "Аптечка уже применена · жду смены задания"
                                 elif (action_stage == "medkit_use" and (sync != "onfoot"
-                                        or not action_api.getbotinterior() or action_api.getbottargetposition() is not None)):
+                                        or action_api.getbotinterior() != 1 or action_api.getbottargetposition() is not None)):
                                     story_actions.status = "Аптечка · жду остановки у прилавка в 24/7"
                                 else:
                                     action_note = story_actions.tick_inventory(
                                         action_api, action_stage, action_inventory, inventory_open,
+                                        received_at=inventory_at,
                                         current=lambda: not story_actions.pending_dialog(action_api.GetDialog())
-                                        and not manual_control_pending() and not story_disconnected and bot.session.connected
-                                        and story_guard.allowed and action_stage == menus.stage
-                                        and not (action_stage == "medkit_use" and menus.medkit_notice)
+                                        and not (action_stage == "medkit_use" and (
+                                            menus.medkit_notice or action_api.getbotinterior() != 1
+                                            or action_api.getbotsyncstate() != "onfoot"
+                                            or action_api.getbottargetposition() is not None
+                                            or (inventory_open and not menus.personal_inventory)))
                                         and menus.inventory is action_inventory and menus.inventory_open == inventory_open
-                                        and not (tutorial_npc or npc_keys or menus.shop_guide_pending or menus.next_prompt()))
+                                        and current_action() and not menus.next_prompt())
                                     medkit_ticked = action_stage == "medkit_use"
                             elif action_stage in BUY_TASKS:
                                 action_note = story_actions.tick_shop(action_api, action_stage, action_labels,
                                     action_api.getbotposition(), action_frozen is False and action_api.getbotsyncstate() == "onfoot",
-                                    icons=action_icons)
+                                    icons=action_icons, current=lambda: frozen is False and current_action())
                             elif action_stage == "drive_style":
                                 get_style = getattr(action_api, "get_story_styling_menu", None)
                                 style_menu = get_style() if callable(get_style) else live_menu
@@ -1967,6 +2015,11 @@ def worker(profile, mode, tutorial=False):
                                 quote = get_quote() if callable(get_quote) else live_menu
                                 if not transport.driving_assigned(action_api) or action_api.getbottargetposition() is not None:
                                     story_actions.status = "АЗС · жду остановки за рулём сюжетной машины"
+                                elif quote is None and menus.station.offer is not None:
+                                    action_note = story_actions.tick_station_offer(
+                                        action_api, menus.station,
+                                        current=lambda: transport.driving_assigned(action_api)
+                                        and not story_actions.pending_dialog(action_api.GetDialog()) and current_action())
                                 elif quote is None:
                                     story_actions.status = "АЗС · нет подтверждённого меню или адаптера оплаты"
                                 elif (story_guard.allowed and menus.stage == action_stage and not story_disconnected
@@ -2003,6 +2056,10 @@ def worker(profile, mode, tutorial=False):
                 # A dialog, manual control or movement interrupts a long press.
                 # Never count time spent outside the inventory handler.
                 if story_mode and not medkit_ticked:
+                    if story_actions.medkit_press is not None:
+                        with lock:
+                            if menus.inventory is story_actions.medkit_press.items:
+                                menus.inventory_at = None
                     story_actions.cancel_medkit_press()
                 execute_control(bot.api, auth_state)
                 press_on_arrival(bot.api, auth_state)

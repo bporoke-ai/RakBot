@@ -138,14 +138,22 @@ class Visit(unittest.TestCase):
         self.api.sendchat.assert_called_once_with("/buy")
         self.api.SendPickup.assert_not_called()
 
-    def test_ignored_counter_pickup_falls_back_to_buy_exactly_once(self):
+    def test_first_counter_immediately_uses_buy_even_with_live_pickup(self):
         self.api.getallpickups.return_value = {14: pickup(MEDKIT_COUNTER, 1314)}
+        for _ in range(3):
+            self.actions.tick_shop(self.api, "medkit_buy", [], MEDKIT_COUNTER, True)
+            self.api.sendchat.assert_called_once_with("/buy")
+        self.api.SendPickup.assert_not_called()
+
+    def test_second_counter_can_fall_back_to_buy_with_a_sign(self):
+        self.api.getallpickups.return_value = {14: pickup(MEDKIT_COUNTER, 1314)}
+        labels = [dict(position=MEDKIT_COUNTER, text="Список товаров Введите /buy")]
         with patch("time.monotonic") as now:
             for now.return_value in (0, 1.9):
-                self.actions.tick_shop(self.api, "medkit_buy", [], MEDKIT_COUNTER, True)
+                self.actions.tick_shop(self.api, "repair_buy", labels, MEDKIT_COUNTER, True)
             self.api.sendchat.assert_not_called()
             for now.return_value in (2.0, 5.1):
-                self.actions.tick_shop(self.api, "medkit_buy", [], MEDKIT_COUNTER, True)
+                self.actions.tick_shop(self.api, "repair_buy", labels, MEDKIT_COUNTER, True)
         self.api.SendPickup.assert_called_once_with(14)
         self.api.sendchat.assert_called_once_with("/buy")
 
@@ -324,3 +332,104 @@ class Visit(unittest.TestCase):
             self.assertIsNone(self.ui.next_prompt(1))
         self.api.session.send_json.assert_called_once_with(13, {"b": 77, "s": -1, "t": 1},
                                                           packet_name="interface_notification_response")
+
+    def test_full_snapshot_repeats_but_does_not_restart_the_use_timer(self):
+        rows = [58, 1, 11, None, 0, 22, 2, 0, "meta", None]
+        self.ui.enter("medkit_use")
+        with patch("time.monotonic", return_value=0) as now:
+            self.event(33, o=1, i=0, it=rows)
+            for now.return_value in (.1, .3, 1, 1.79, 1.8, 2, 10):
+                self.event(33, o=1, i=0, it=list(rows))
+                self.actions.tick_inventory(self.api, self.ui.stage, self.ui.inventory,
+                                            self.ui.inventory_open, received_at=self.ui.inventory_at)
+                self.assertEqual(self.api.session.send_json.call_count, int(now.return_value >= 1.8))
+        self.api.session.send_json.assert_called_once_with(
+            33, {"ga": 22, "s": 0, "os": 0, "t": 19}, packet_name="interface_medkit_use")
+
+    def test_trade_close_and_partial_update_invalidate_the_hold(self):
+        self.ui.enter("medkit_use")
+        for event in (dict(c=1), dict(t=23), dict(o=1, i=1, it=[22, 1, 9, 0, 0]), dict(t=17)):
+            with self.subTest(event=event), patch("time.monotonic", return_value=0) as now:
+                self.event(33, o=1, i=0, it=[22, 1, 7, 0, 0])
+                self.actions.tick_inventory(self.api, self.ui.stage, self.ui.inventory, self.ui.inventory_open)
+                self.event(33, **event)
+                self.assertIsNone(self.ui.inventory)
+                now.return_value = 4
+                self.actions.tick_inventory(self.api, self.ui.stage, self.ui.inventory, self.ui.inventory_open)
+                self.assertIsNone(self.actions.medkit_press)
+                self.api.session.send_json.assert_not_called()
+
+    def test_three_lines_even_if_next_one_arrives_inside_send(self):
+        self.ui.enter("exit_shop")
+        self.event(65, o=1, h="Дядя Слава", t=6, b="Ответить")
+        lines = ["Алло! Ну что там, жить будешь?", "Слушай, раз уж я тебе свою машину дал,",
+                 "Сгоняй в сервис и освежи ей краску."]
+        def next_line(*args, **kwargs):
+            if lines:
+                self.event(114, o=1, t="Дядя Слава: " + lines.pop(0), d=2)
+            return True
+        self.api.session.send_json.side_effect = next_line
+        with patch("time.monotonic") as now:
+            for now.return_value in (0, 2, 4, 6):
+                if now.return_value == 2:
+                    self.ui.enter("enter_style_car")
+                if now.return_value == 4:
+                    self.ui.enter("drive_style")
+                prompt = self.ui.next_prompt(0)
+                self.assertIsNotNone(prompt)
+                self.ui.start_prompt(prompt)
+                self.assertTrue(prompt.send(self.api))
+                self.ui.sent_prompt(prompt)
+                self.assertIsNone(self.ui.next_prompt(0))
+            self.assertEqual(self.ui.line_counts["exit_shop"], 3)
+            self.assertFalse(self.ui.return_call)
+        self.assertEqual(self.api.session.send_json.call_args_list, [
+            call(65, {"b": 1, "t": 6}, packet_name="interface_call_notification_response"),
+            *[call(114, {"c": 1}, packet_name="interface_npc_dialog_response")] * 3])
+
+    def test_drive_call_gate_and_restore_only_after_line(self):
+        self.ui.enter("drive_shop")
+        pos = (2237.89, -2087.29, 21.03)
+        self.assertIn("звонка", self.ui.shop_wait(pos))
+        self.ui.shop_quest(False)
+        self.ui.shop_destination(FIRST_DOOR)
+        self.assertIn("звонка", self.ui.shop_wait(pos))
+        self.event(65, o=1, h="Дядя Слава", t=6, b="Ответить")
+        prompt = self.ui.next_prompt(0)
+        self.ui.start_prompt(prompt)
+        self.ui.sent_prompt(prompt)
+        with patch("time.monotonic", return_value=0) as now:
+            self.event(114, o=1, t="Дядя Слава: Алло! Аккуратней там за рулем. Чтоб ни царапины.", d=5)
+            self.assertIsNone(self.ui.shop_wait(pos))
+            now.return_value = 5
+            self.ui.start_prompt(self.ui.next_prompt(0))
+            self.assertIn("возвращения", self.ui.shop_wait(pos))
+            self.ui.shop_quest(True)
+            self.assertIsNone(self.ui.shop_wait(pos))
+            self.ui.shop_quest(False)
+            self.assertIsNone(self.ui.shop_wait(FIRST_DOOR))
+
+    def test_replaced_car_must_be_alone_and_match_the_parking_space(self):
+        car = StoryTransport()
+        car.parked = car.car = (9, 1)
+        pos = car.parked_at = (2307, -1918, 21)
+        vehicle = dict(vehicle_id=17, model_id=1, x=2307, y=-1918, z=21)
+        for fleet in ({}, {17: dict(vehicle, x=2320)}, {17: dict(vehicle, model_id=2)},
+                      {17: vehicle, 15: dict(vehicle, vehicle_id=15)}):
+            self.api.getallvehicles.return_value = fleet
+            self.assertIsNone(car._restreamed_car(self.api, pos))
+        self.api.getallvehicles.return_value = {17: vehicle}
+        self.assertEqual(car._restreamed_car(self.api, pos), (17, 1))
+
+    def test_only_one_nearby_garage_pin_updates_the_route(self):
+        from story_styling import GARAGE, garage_marker
+        last = routes()["drive_style.vehicle"]["points"][-1]
+        goal = (GARAGE[0] + 2, *GARAGE[1:])
+        self.assertIsNone(garage_marker({1: goal, 2: GARAGE}))
+        self.api.getbotposition.return_value = last
+        self.api.getbotinterior.return_value = 0
+        self.api.getbotsyncstate.return_value = "vehicle"
+        self.api.getbotvehicle.return_value = dict(vehicle_id=17, seat_id=0)
+        route = RecordedRoute()
+        route.tick(self.api, "drive_style", True, (17, 1), parking_target=garage_marker({1: goal, 2: FIRST_DOOR}))
+        self.assertEqual(self.api.MoveToCoord.call_args.args, goal)

@@ -13,7 +13,7 @@ from story_transport import StoryTransport
 class ShopTests(unittest.TestCase):
     def setUp(self):
         self.api = Mock()
-        self.api.INVENTORY_ITEM_ACTIONS = {18: "delete_item", 19: "use_item"}
+        self.api.session.send_json.return_value = True
         self.api.session.connected = True
         self.api.session.sync.enabled = True
         self.api.session.players.bot.frozen = False
@@ -117,7 +117,7 @@ class ShopTests(unittest.TestCase):
         self.api.getallpickups.return_value = {404: row}
         self.assertIsNone(counter_pickup(self.api, self.door))
         for _ in range(2):
-            actions.tick_shop(self.api, "medkit_buy", [], position, True)
+            actions.tick_shop(self.api, "repair_buy", [], position, True)
         self.api.SendPickup.assert_called_once_with(404)
         self.api.session.sync.send_player_sync.assert_called_once_with()
         self.api.sendchat.assert_not_called()
@@ -141,7 +141,7 @@ class ShopTests(unittest.TestCase):
         for result in (True, False, RuntimeError("timeout")):
             actions = StoryActions()
             self.api.reset_mock()
-            self.api.inventory_action.side_effect = [result]
+            self.api.session.send_json.side_effect = [result]
             items = [22, 1, 7, 0, 0]
             with patch("time.monotonic", return_value=0) as clock:
                 actions.tick_inventory(self.api, "medkit_use", None, False)
@@ -153,54 +153,52 @@ class ShopTests(unittest.TestCase):
                 self.assertIn("повтор отключён", actions.status)
             self.api.open_inventory.assert_called_once_with()
             self.api.send_json.assert_not_called()
-            self.api.inventory_action.assert_called_once_with(22, 19, position=7, old_position=7)
+            self.assert_used(7)
             self.assertEqual(actions.medkit is not None, result is True)
 
-    def test_late_tick_cannot_skip_menu_or_choose_another_action(self):
+    def assert_used(self, slot):
+        self.api.session.send_json.assert_called_once_with(
+            33, {"ga": 22, "os": slot, "s": slot, "t": 19}, packet_name="interface_medkit_use")
+        self.api.inventory_action.assert_not_called()
+
+    def test_exact_hold_and_action_without_a_local_menu(self):
         actions = StoryActions()
         items = [22, 1, 4, 0, 0]
         def tick():
             return actions.tick_inventory(self.api, "medkit_use", items, True)
+        self.api.INVENTORY_ITEM_ACTIONS = {18: "delete_item"}
         with patch("time.monotonic", return_value=0) as clock:
             self.assertIn("удерживаю", tick())
-            clock.return_value = 12
-            self.assertIn("Использовать", tick())
-            self.api.inventory_action.assert_not_called()
-            for mapping in ({18: "delete_item"}, {19: "delete_item", 18: "use_item"}):
-                self.api.INVENTORY_ITEM_ACTIONS = mapping
-                clock.return_value += 3
-                tick()
-                self.assertIn("недоступно", actions.status)
-            self.api.INVENTORY_ITEM_ACTIONS = {19: "use_item"}
-            clock.return_value += 3
-            self.assertIn("Использовать", tick())
-            self.api.getbothealth.assert_not_called()
-            self.api.inventory_action.assert_not_called()
-            clock.return_value += 2
+            clock.return_value = 1.79
             tick()
-            self.api.inventory_action.assert_called_once_with(22, 19, position=4, old_position=4)
+            self.api.getbothealth.assert_not_called()
+            self.api.session.send_json.assert_not_called()
+            clock.return_value = 1.8
+            tick()
+            self.assert_used(4)
+            clock.return_value = 12
+            tick()
+            self.assert_used(4)
 
-    def test_changed_inventory_restarts_hold_even_in_the_same_slot(self):
+    def test_reopened_inventory_and_moved_slot_restart_hold(self):
         actions = StoryActions()
         items = [22, 1, 4, 0, 0]
         def tick():
             return actions.tick_inventory(self.api, "medkit_use", items, True)
         with patch("time.monotonic", return_value=0) as clock:
             tick()
-            clock.return_value = 2
-            self.assertIn("Использовать", tick())
-            clock.return_value = 4
+            clock.return_value = 1
             items = list(items)
             self.assertIn("удерживаю", tick())
-            clock.return_value = 6
+            clock.return_value = 2
             items[2] = 9
             self.assertIn("удерживаю слот 9", tick())
-            clock.return_value = 8
-            self.assertIn("Использовать", tick())
-            self.api.inventory_action.assert_not_called()
-            clock.return_value = 10
+            clock.return_value = 3.79
             tick()
-            self.api.inventory_action.assert_called_once_with(22, 19, position=9, old_position=9)
+            self.api.session.send_json.assert_not_called()
+            clock.return_value = 3.8
+            tick()
+            self.assert_used(9)
 
     def test_interrupted_press_does_not_consume_the_item(self):
         items = [22, 1, 4, 0, 0]
@@ -210,7 +208,7 @@ class ShopTests(unittest.TestCase):
                 tick = actions.tick_inventory
                 tick(self.api, "medkit_use", None, False)
                 tick(self.api, "medkit_use", items, True)
-                clock.return_value = 2
+                clock.return_value = 1.7
                 tick(self.api, "medkit_use", items, True)
                 if interruption == "stage":
                     actions.enter("exit_shop")
@@ -225,6 +223,7 @@ class ShopTests(unittest.TestCase):
                 self.assertIsNone(actions.medkit_press)
                 clock.return_value = 10
                 tick(self.api, "medkit_use", items, True)
+                self.api.session.send_json.assert_not_called()
                 self.api.inventory_action.assert_not_called()
                 self.assertNotIn("use_medkit", actions.sent)
 
@@ -251,15 +250,15 @@ class ShopTests(unittest.TestCase):
             for clock.return_value in (22, 24, 26):
                 actions.tick_inventory(self.api, "medkit_use", items, True, current=lambda: current[0])
             self.api.getbothealth.assert_called_once_with()
-            self.api.inventory_action.assert_not_called()
+            self.api.session.send_json.assert_not_called()
             self.api.getbothealth.side_effect = None
             items = [22, 1, 0, 0, 0]
             for clock.return_value in (27, 29, 31):
                 actions.tick_inventory(self.api, "medkit_use", items, True, current=lambda: True)
         self.api.open_inventory.assert_called_once_with()
-        self.api.inventory_action.assert_called_once_with(22, 19, position=0, old_position=0)
+        self.assert_used(0)
 
-    def test_health_does_not_change_quest_and_animation_is_scoped_to_first_exit(self):
+    def test_health_is_telemetry_only_and_exit_does_not_need_a_fixed_timer(self):
         actions = StoryActions()
         self.api.getbothealth.return_value = 50
         with patch("time.monotonic", return_value=0) as clock:
@@ -274,7 +273,9 @@ class ShopTests(unittest.TestCase):
             self.assertIsNone(use.observe(self.api, "medkit_use", True))
             clock.return_value = 4
             self.assertIsNone(use.observe(self.api, "exit_second_shop", False))
-            self.assertIn("анимации", use.observe(self.api, "exit_shop", False))
+            self.assertFalse(use.advanced)
+            self.assertIsNone(use.observe(self.api, "exit_shop", False))
+            self.assertTrue(use.advanced)
             clock.return_value = 6
             self.assertIsNone(use.observe(self.api, "exit_shop", False))
             self.assertIn("HP 50 → 100", use.describe())
@@ -572,6 +573,7 @@ class ShopTests(unittest.TestCase):
         order = []
         self.api.session.sync.send_player_sync.side_effect = lambda: order.append(self.api.getbotposition())
         self.api.SendPickup.side_effect = lambda key: order.append(key)
+        self.api.sendchat.side_effect = lambda command: order.append(command)
         for buy, leave, key in (("medkit_buy", "exit_shop", 615), ("repair_buy", "exit_second_shop", 287)):
             self.api.getallpickups.return_value = {
                 key: dict(model_id=1314, spawn_type=23, x=counter[0], y=counter[1], z=counter[2]),
@@ -582,10 +584,11 @@ class ShopTests(unittest.TestCase):
             self.api.getbotposition.return_value = inside_exit
             for _ in range(3):
                 actions.tick_shop_exit(self.api, leave)
-            self.assertEqual(order, [counter, key, inside_exit, key + 1])
+            opening = "/buy" if buy == "medkit_buy" else key
+            self.assertEqual(order, [counter, opening, inside_exit, key + 1])
             order.clear()
         self.api.pickup_interact.assert_not_called()
-        self.api.sendchat.assert_not_called()
+        self.api.sendchat.assert_called_once_with("/buy")
 
     def test_pickup_disappears_during_sync_or_player_leaves(self):
         pos = (1547.13, 414.24, 1001.04)
@@ -596,14 +599,14 @@ class ShopTests(unittest.TestCase):
         self.api.getallpickups.return_value = {5: row}
         self.api.session.sync.send_player_sync.side_effect = self.api.getallpickups.return_value.clear
         actions = StoryActions()
-        actions.tick_shop(self.api, "medkit_buy", [], pos, True)
+        actions.tick_shop(self.api, "repair_buy", [], pos, True)
         self.api.SendPickup.assert_not_called()
         self.api.getallpickups.return_value = {87: row}
         self.api.getbotposition.return_value = self.door
-        actions.tick_shop(self.api, "medkit_buy", [], pos, True)
+        actions.tick_shop(self.api, "repair_buy", [], pos, True)
         self.api.SendPickup.assert_not_called()
         self.api.getbotposition.return_value = pos
-        actions.tick_shop(self.api, "medkit_buy", [], pos, True)
+        actions.tick_shop(self.api, "repair_buy", [], pos, True)
         self.api.SendPickup.assert_called_once_with(87)
 
     def test_exiting_on_marker_without_pickup_never_sends_an_arbitrary_id(self):

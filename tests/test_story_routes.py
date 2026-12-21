@@ -218,7 +218,7 @@ class TestRecordedRoute(unittest.TestCase):
                     self.assertFalse(runner.tick(api, boarding, True, CAR))
                     self.assertIsNone(api.target, "must not walk back when caption catches up")
 
-    def test_fuel_call_walks_to_pump_before_the_canister_task(self):
+    def test_station_call_holds_at_car_until_the_canister_task(self):
         api = Client("leave_fuel.vehicle")
         runner = RecordedRoute()
         for _ in routes()["leave_fuel.vehicle"]["points"]:
@@ -228,16 +228,16 @@ class TestRecordedRoute(unittest.TestCase):
             api.arrive()
         self.assertEqual(runner.finish, "exit")
         api.sync = "onfoot"
-        for _ in range(len(routes()["canister.walk"]["points"]) + 1):
+        for _ in range(5):
             self.assertTrue(runner.tick(api, "leave_fuel", True, CAR))
+            self.assertIsNone(api.target)
+            self.assertIn("канистру", runner.status)
+        for _ in range(len(routes()["canister.walk"]["points"]) + 1):
+            self.assertTrue(runner.tick(api, "canister", True, CAR))
             if runner.finish:
                 break
             api.arrive()
         self.assertEqual(runner.key, "canister.walk")
-        self.assertTrue(runner.awaiting_task)
-        self.assertIn("канистру", runner.status)
-        self.assertTrue(runner.tick(api, "canister", True, CAR))
-        self.assertIsNone(runner.awaiting_task)
         self.assertEqual(runner.finish, "interact")
         self.assertIsNone(api.target)
 
