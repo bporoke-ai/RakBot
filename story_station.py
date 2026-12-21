@@ -4,14 +4,29 @@ import re
 
 from story_gps import point
 from story_guard import task_key
+from story_shop import pickup_near
 
-PUMP = (2242.37, -1783.58, 21.76)
+# Centre of the streamed pickup. The menu opens while still walking towards it.
+PUMP = (2241.567627, -1783.595337, 21.756336)
+PUMP_SETTLE = 0.25
 STATION = (2240.49, -1783.95, 20.94)
 PARKED = (2199.32, -1786.51, 20.98)
 
 
 def near(xyz, anchor, radius):
     return point(xyz) is not None and math.dist(xyz, anchor) <= radius
+
+
+def canister_pickup(api):
+    # One ID is reused for the information icon, canister and shop entrance.
+    return pickup_near(api, PUMP, 1650, 2)
+
+
+def canister_contact(api):
+    match = canister_pickup(api)
+    if (match and api.getbotinterior() == 0 and api.getbotsyncstate() == "onfoot"
+            and near(api.getbotposition(), match[1], 1.5)):
+        return match
 
 
 def tutorial_offer(data, now):
@@ -79,4 +94,6 @@ class StationStop:
                 return ("АЗС · жду задание купить канистру" if self.call_done else
                         "АЗС · стою у машины до конца разговора со Славой")
         if stage == "canister" and not self.can_buy:
+            if self.task_seen and now < self.deadline:
+                return "АЗС · жду окончания разговора со Славой"
             return "АЗС · нет подтверждения трёх реплик Славы перед покупкой канистры"

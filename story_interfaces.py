@@ -112,6 +112,10 @@ class StoryMenus:
             keep_call = (self.stage in ("exit_shop", "enter_style_car")
                          and stage in ("enter_style_car", "drive_style")
                          and (self.return_call or "call" in self.prompts or self.slava_answered))
+            # The canister caption can race the last timed line or its send callback.
+            station_call = (self.stage == "leave_fuel" and stage == "canister"
+                            and self.slava_answered and self.station.task_seen and not self.station.call_done)
+            call_error = self.shop_error
             previous = self.inventory, self.inventory_open, self.personal_inventory
             old_call = self.slava_answered, self.line_counts, self.prompts
             healed = self.stage == "medkit_use" and stage == "exit_shop" and self.medkit_notice
@@ -123,10 +127,12 @@ class StoryMenus:
             self.medkit_notice = healed
             if keep_inventory:
                 self.inventory, self.inventory_open, self.personal_inventory = previous
-            if keep_call:
+            if keep_call or station_call:
                 self.slava_answered, self.line_counts, prompts = old_call
                 self.prompts.update({k: v for k, v in prompts.items() if k in ("line", "call")})
-                self.return_call = self.line_counts.get("exit_shop", 0) < len(LINES["exit_shop"])
+                self.return_call = keep_call and self.line_counts.get("exit_shop", 0) < len(LINES["exit_shop"])
+                if station_call:
+                    self.shop_error = call_error
             if progress and not progress.sent:
                 self.prompts["shop_progress"] = progress
             if fuel is not None:
@@ -299,7 +305,7 @@ class StoryMenus:
                 else:
                     self.prompts.pop("guide", None)
         elif interface == getattr(ids, "CALL_NOTIFICATION", None):
-            if not (opening or closed):
+            if self.stage == "canister" or not (opening or closed):
                 return
             header = task_key(data.get("h"))
             caller = CALLERS.get(header)
@@ -330,6 +336,8 @@ class StoryMenus:
                 stage = "after_paint" if self.garage.closed else self.stage
                 if stage == "enter_style_car" or self.return_call:
                     stage = "exit_shop"
+                elif stage == "canister" and self.station.task_seen and not self.station.call_done:
+                    stage = "leave_fuel"
                 index = self.line_counts.get(stage, 0)
                 if stage == "drive_shop":
                     self.shop_instruction(data.get("t"))
@@ -390,7 +398,7 @@ class StoryMenus:
             return
         if (self.prompts.get(prompt.kind) is prompt
                 and self.stage in SHOP_CALL_STAGES | LATE_CALLS | {"parking", "enter_first", "start_engine", "medkit_buy", "medkit_use", "repair_buy", "exit_second_shop",
-                                                      "drive_fuel", "leave_fuel"}
+                                                      "drive_fuel", "leave_fuel", "canister"}
                 and prompt.kind in ("guide", "call", "line", "shop_progress")):
             self.shop_error = message + " · повтор отключён"
 

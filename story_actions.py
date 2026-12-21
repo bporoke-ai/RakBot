@@ -5,6 +5,7 @@ import json
 import math
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from game_interaction import standing_at, sync_standing
 from story_guard import skip_label, task_key
@@ -13,8 +14,8 @@ from story_medkit import INVENTORY_WAIT, MedkitPress, MedkitUse, packed_medkit, 
 from story_kiosk import GUIDE_MENU_WAIT, FOOD_GUIDE_ID, HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row, hint_button
 from story_interfaces import MenuControls
 from story_shop import (EXIT_RETRY_DELAY, MEDKIT_COUNTER, MENU_WAIT, SHOP_EXIT, SHOP_EXITS,
-                        cashier_marker, pickup_near, shop_object, shop_pickup)
-from story_station import PUMP, STATION, near
+                        cashier_marker, shop_object, shop_pickup)
+from story_station import PUMP_SETTLE, STATION, canister_contact, canister_pickup, near
 
 BUY_TASKS = {"medkit_buy": ("аптечка",),
              "repair_buy": ("ремонтный набор",)}
@@ -179,7 +180,8 @@ def dialog_choice(stage, dialog, food_max_cost=100):
         if (first == "да" and second == "нет" and re.fullmatch(
                 r"канистра на этой заправке стоит 500\s*(?:руб(?:лей)?|₽)\.? вы хотите купить ее\??",
                 clean(body))):
-            return {"r":1,"i":""}
+            # The game's Yes button sends row zero even for this message box.
+            return {"r": 1, "l": 0, "i": ""}
     if style == 0 and stage == "uniform" and title == "работа шахтера":
         if first == "да" and second == "нет" and "устроиться" in clean(body) and "шахтер" in clean(body):
             return {"r":1,"i":""}
@@ -227,6 +229,14 @@ def valid_point(p):
     return (isinstance(p, (list, tuple)) and len(p)==3 and
             all(type(x) in (int,float) and math.isfinite(x) for x in p))
 
+
+@dataclass(frozen=True)
+class ShopDialog:
+    stage: str
+    fields: dict
+    pickup: tuple | None
+
+
 class StoryActions:
     kiosk_version = 4
 
@@ -238,7 +248,7 @@ class StoryActions:
         self.status = "Ожидание этапа"
         self.mine = MineController()
         self.fuel_requested = False
-        self.pump_point = None
+        self.pump_contact = None
         self.fresh_dialog = None
         self.answered_dialog = None
         self.parking_called = False
@@ -277,8 +287,9 @@ class StoryActions:
             self.sent = self.sent_by_stage.setdefault(stage, set())
             self.inventory_requested_at = None
             self.shop_opened_at = None
-            if self.fresh_dialog and self.fresh_dialog[0] != stage:
+            if self.fresh_dialog and self.fresh_dialog.stage != stage:
                 self.fresh_dialog = None
+            self.pump_contact = None
             self.exit_attempts = 0
             self.exit_next = 0.0
             self.status = STAGE_STATUS.get(stage, "Жду метку задания")
@@ -329,19 +340,26 @@ class StoryActions:
                            else " · запрос отправлен, жду подтверждения")
         return self.status
 
-    def shop_dialog_shown(self, stage, dialog_id, style, title, info, button1, button2):
+    def shop_dialog_shown(self, stage, dialog_id, style, title, info, button1, button2, *, api=None):
         """An identical second-store list is new only after another live show event."""
-        if "dialog" in self.sent_by_stage.get(stage, ()):
+        self.fresh_dialog = None
+        if dialog_id in (None, -1, 65535) or "dialog" in self.sent_by_stage.get(stage, ()):
             return
+        pickup = None
         if stage == "repair_buy":
             if clean(title) != SHOP_TITLE:
                 return
-        elif (stage != "canister" or self.stage != stage or self.pump_point is None
-              or clean(title) != "покупка канистры"):
+        elif stage == "canister" and clean(title) == "покупка канистры" and api is not None:
+            # The quest and dialog can both arrive between two worker ticks,
+            # before enter() or SendPickup. Bind the window to the live object.
+            pickup = canister_contact(api)
+            if not pickup:
+                return
+        else:
             return
         shown = dict(dialog_id=dialog_id, dialog_style=style, dialog_title=title,
                      dialog_info=info, dialog_button1=button1, dialog_button2=button2)
-        self.fresh_dialog = (stage, shown)
+        self.fresh_dialog = ShopDialog(stage, shown, pickup)
         if self.answered_dialog and all(self.answered_dialog.get(k, "") == v for k, v in shown.items()):
             self.answered_dialog = None
 
@@ -349,19 +367,22 @@ class StoryActions:
         # GetDialog returns the last snapshot even after a successful response.
         return active_dialog(dialog) and dialog != self.answered_dialog
 
-    def tick_dialog(self, api, stage, dialog, *, current=lambda: True):
+    def tick_dialog(self, api, stage, dialog, *, current=lambda: True, station=None):
         if self.disconnected or not self.pending_dialog(dialog):
             return None
         self.enter(stage)
+        fresh = self.fresh_dialog
         if stage in ("canister", "repair_buy"):
-            if (not self.fresh_dialog or self.fresh_dialog[0] != stage
-                    or any(dialog.get(k, "") != v for k, v in self.fresh_dialog[1].items())):
+            if (not fresh or fresh.stage != stage
+                    or any(dialog.get(k, "") != v for k, v in fresh.fields.items())):
                 self.status = "Жду новый диалог от игры у точки покупки"
                 return None
-            if stage == "canister" and (self.pump_point is None or api.getbotinterior() != 0
-                    or api.getbotsyncstate() != "onfoot" or api.getbottargetposition() is not None
-                    or not near(api.getbotposition(), self.pump_point, 1.5)):
-                self.status = "АЗС · жду остановки у выбранной колонки"
+            if stage == "canister" and (station is None or not station.can_buy):
+                self.status = "АЗС · жду окончания звонка и задания купить канистру"
+                return None
+            if stage == "canister" and (api.getbottargetposition() is not None
+                                        or canister_contact(api) != fresh.pickup):
+                self.status = "АЗС · жду остановки у подтверждённой канистры"
                 return None
         choice = dialog_choice(stage, dialog, self.config.get("food_max_cost", 100))
         if choice is None:
@@ -376,8 +397,10 @@ class StoryActions:
                 key, label = "food_buy", "Выбор еды"
         elif "награду за прохождение этапа обучения" in clean(dialog.get("dialog_info")):
             key = "intermediate_reward"
-        if key in self.sent or api.GetDialog() != dialog or not current():
+        if (key in self.sent or api.GetDialog() != dialog or not current()
+                or self.fresh_dialog is not fresh):
             return None
+
         def respond():
             result = api.SendDialogResponse(**choice)
             if result is not False:
@@ -725,26 +748,25 @@ class StoryActions:
         return self._once("style_buy", lambda: buy(color_id, 0), "Покупка чёрного цвета")
 
     def tick_pump(self, api, station, current):
-        """Only a unique current pump may open the canister purchase dialog."""
-        if self.disconnected or self.stage != "canister" or not station.can_buy or "pump" in self.sent:
+        """Allow the automatic dialog first, then request the same pickup once."""
+        if (self.disconnected or self.stage != "canister" or not station.can_buy
+                or "dialog" in self.sent or "pump" in self.sent):
             return None
-        match = pickup_near(api, PUMP, 1650, 2)
-        if (not match or not sync_standing(api, match[1], 1.5, inside=False)
-                or pickup_near(api, PUMP, 1650, 2) != match or not current()):
+        match = canister_pickup(api)
+        if not match or not standing_at(api, match[1], 0.5, inside=False) or not current():
+            self.pump_contact = None
             self.status = "АЗС · жду точку покупки канистры у колонки"
             return None
-
-        def activate():
-            self.pump_point = match[1]
-            try:
-                if api.SendPickup(match[0]) is not False:
-                    return True
-            except Exception:
-                self.pump_point = None
-                raise
-            self.pump_point = None
-            return False
-        return self._once("pump", activate, f"АЗС · канистра у колонки {match[0]}")
+        if not self.pump_contact or self.pump_contact[0] != match:
+            self.pump_contact = None
+            if sync_standing(api, match[1], 0.5, inside=False):
+                self.pump_contact = (match, time.monotonic())
+                self.status = "АЗС · у канистры, жду окно покупки"
+            return None
+        if (time.monotonic() - self.pump_contact[1] < PUMP_SETTLE or self.pending_dialog(api.GetDialog())
+                or canister_pickup(api) != match or not current()):
+            return None
+        return self._once("pump", lambda: api.SendPickup(match[0]), f"АЗС · канистра у колонки {match[0]}")
 
     def tick_station_offer(self, api, station, current):
         offer = station.offer

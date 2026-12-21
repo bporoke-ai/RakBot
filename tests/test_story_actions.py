@@ -32,7 +32,7 @@ class ActionsTests(unittest.TestCase):
         self.assertEqual(dialog_choice("repair_buy",d),{"r":1,"l":1})
     def test_canister_yes(self):
         d=dialog("Покупка канистры","Канистра на этой заправке стоит 500 руб\nВы хотите купить ее?","Да","Нет",0)
-        self.assertEqual(dialog_choice("canister",d),{"r":1,"i":""})
+        self.assertEqual(dialog_choice("canister", d), {"r": 1, "l": 0, "i": ""})
         for value in ("1 500", "1.500", "500 руб + 500", "500 BC", "-500"):
             changed = dict(d, dialog_info=d["dialog_info"].replace("500", value))
             self.assertIsNone(dialog_choice("canister", changed), value)

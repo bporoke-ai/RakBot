@@ -11,7 +11,7 @@ SHOP_STAGES = {"drive_shop": "drive_shop", "medkit_buy": "drive_shop",
                "enter_shop": "enter_shop", "repair_buy": "enter_shop"}
 # RakSAMP first-shop anchors. Pickups and item slots always come from this visit.
 FIRST_DOOR = (2310.625, -1911.559448, 22.008751)
-SECOND_DOOR = (2241.53, -1796.38, 21.76)
+SECOND_DOOR = (2241.656494, -1796.442627, 21.763676)
 MEDKIT_COUNTER = (1547.1553955, 414.3533325, 1001.0393066)
 SHOP_EXIT = (1544.0500488, 416.29599, 1001.039978)
 SHOP_EXITS = {"exit_shop", "exit_second_shop"}
@@ -194,9 +194,15 @@ class ShopVisit:
         if (stage == self.entrance == "enter_shop" and not self.entry_requested
                 and not self.progress_saved and elapsed >= EXIT_RETRY_DELAY):
             entry = pickup_near(api, SECOND_DOOR, 19132, 2)
-            if (entry and math.dist(pos, entry[1]) <= 1.5 and math.dist(pos, SECOND_DOOR) <= 2
+            if (entry and math.dist(pos, SECOND_DOOR) <= 2
                     and current is not None and current() and api.getbotinterior() == 0
-                    and api.getbotsyncstate() == "onfoot" and api.getbottargetposition() is None):
+                    and api.getbotsyncstate() == "onfoot" and api.getbottargetposition() is None
+                    and pickup_near(api, SECOND_DOOR, 19132, 2) == entry):
+                if math.dist(pos, entry[1]) > 1.5:
+                    self.door = entry[1]
+                    self.arrived = None
+                    self.note("Второй 24/7 · уточняю подход к активной двери")
+                    return self.events[-1]
                 self.entry_requested = True
                 accepted = api.SendPickup(entry[0])
                 self.note(f"Второй 24/7 · точка входа {entry[0]} · "

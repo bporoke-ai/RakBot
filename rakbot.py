@@ -21,10 +21,10 @@ from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
 from story_interfaces import StoryMenus
 from story_transport import BOARDING, ENTER_CAR, StoryTransport
 from story_drive import SlavaDrive
-from story_station import PUMP
+from story_station import canister_pickup
 from story_styling import garage_marker
 from story_routes import RecordedRoute
-from story_shop import (SHOP_EXITS, SHOP_STAGES, ShopVisit, at_cashier, pickup_near,
+from story_shop import (SHOP_EXITS, SHOP_STAGES, ShopVisit, at_cashier,
                         shop_marker, shop_object, shop_parking)
 from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFACE, KioskRun,
                          START as KIOSK_START, decode_food_rows)
@@ -204,6 +204,21 @@ def configure_guide_delivery():
     PACKET_DELIVERY[GUIDE_CLOSE_PACKET] = (PacketReliability.RELIABLE, priority, channel)
 
 
+def configure_client_logging(logger):
+    """Keep PyRakBR's move-stop log from interrupting onShowDialog."""
+    from inspect import signature
+
+    logger.configure(info=False, debug=False, packet=False, event=False,
+                     chat=False, dialog=False, gametext=False)
+    # In the pinned client, _handle_coord_movement_dialog passes flush=True
+    # before emitting the dialog. Its queued logger only accepts the message.
+    info = logger.info
+    if "flush" not in signature(info).parameters:
+        def client_info(message, *, flush=False):
+            return info(message)
+        logger.info = client_info
+
+
 def worker(profile, mode, tutorial=False):
     story_mode = bool(tutorial)
     story_started = False
@@ -233,8 +248,7 @@ def worker(profile, mode, tutorial=False):
     from samp.sync import PlayerSyncScheduler
 
     # Console output is discarded by the parent; keep structured diagnostics instead.
-    logger.configure(info=False, debug=False, packet=False, event=False,
-                     chat=False, dialog=False, gametext=False)
+    configure_client_logging(logger)
 
     class HeadlessBot(Bot):
         def _start_window_title_updater(self):
@@ -392,8 +406,9 @@ def worker(profile, mode, tutorial=False):
         with lock:
             if dialog_id not in (None, -1, 65535) and (title or info or button1 or button2):
                 interaction_reply.observe("dialog", dialog_id, "открытие", clean(title or "Диалог")[:120])
-                if story_mode:
-                    story_actions.shop_dialog_shown(menus.stage, dialog_id, style, title, info, button1, button2)
+            if story_mode:
+                story_actions.shop_dialog_shown(menus.stage, dialog_id, style, title, info, button1, button2,
+                                                 api=api)
 
     @emitter.on("OnShowTextDraw", sync=True)
     def on_textdraw(api, textdraw_id, info):
@@ -1588,9 +1603,12 @@ def worker(profile, mode, tutorial=False):
                             on_foot = bot.api.getbotsyncstate() == "onfoot"
                             trip_status = menus.station.wait(video_stage, on_foot, time.monotonic())
                             if video_stage == "canister" and not trip_status:
-                                if on_foot:
-                                    pump = pickup_near(bot.api, PUMP, 1650, 2)
-                                    door_target = pump[1] if pump else PUMP
+                                if "dialog" in story_actions.sent_by_stage.get("canister", ()):
+                                    trip_status = "АЗС · жду задание войти в магазин 24/7"
+                                elif on_foot:
+                                    pump = canister_pickup(bot.api)
+                                    if pump:
+                                        door_target = pump[1]
                                 elif "leave_car" in story_actions.sent_by_stage.get("leave_fuel", ()):
                                     trip_status = "АЗС · жду подтверждения выхода из машины"
                                 else:
@@ -1880,7 +1898,8 @@ def worker(profile, mode, tutorial=False):
                                     story_actions.status = "24/7 · жду подтверждения позиции у кассы"
                                 else:
                                     action_note = story_actions.tick_dialog(
-                                        action_api, action_stage, action_dialog, current=current_action)
+                                        action_api, action_stage, action_dialog, current=current_action,
+                                        station=menus.station)
                         elif action_npc:
                             if tutorial_walk_state == "npc_answered":
                                 story_actions.status = "Ответ отправлен, жду новое задание"
