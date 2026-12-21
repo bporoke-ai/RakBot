@@ -22,6 +22,7 @@ class TelegramStoryTests(unittest.IsolatedAsyncioTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.enterContext(patch.object(rakbot, "DATA", Path(tmp.name)))
+        self.enterContext(patch.object(rakbot, "launch", side_effect=AssertionError("Unexpected client launch")))
         self.enterContext(patch.dict(os.environ, {"BOT_OWNER_ID": "41"}, clear=True))
         self.send = self.enterContext(patch.object(main, "show_screen", new_callable=AsyncMock))
         self.enterContext(patch.object(main, "proxy_enabled", return_value=False))
@@ -56,23 +57,29 @@ class TelegramStoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.data)
 
     async def test_five_mixed_accounts(self):
-        await self.button("mode:slava")
+        story = [button for row in main.menu().inline_keyboard for button in row
+                 if button.text == "Сюжет Дяди Славы"]
+        self.assertEqual(len(story), 1)
+        await self.button(story[0].callback_data)
         self.assertEqual(self.data["step"], "ip")
         await self.write("1.1.1.1:7777")
-        self.assertEqual(self.data["step"], "nick")
-        await self.write("Test_First", "-")
         self.assertEqual(self.data["step"], "count")
         buttons = self.send.call_args.kwargs["reply_markup"].inline_keyboard[0]
         self.assertEqual([b.text for b in buttons], list("12345"))
-        await self.write("0", "6", "-2")
+        await self.write("0", "6", "-2", "Test_First")
         self.assertNotIn("count", self.data)
+        self.assertEqual(self.data["accounts"], [])
         await self.button(buttons[-1].callback_data)
-        await self.write("test_first")
+        self.assertEqual(self.data["count"], 5)
         self.assertEqual(self.data["step"], "nick")
+        await self.write("Test_First", "-", "test_first")
+        self.assertEqual(self.data["step"], "nick")
+        self.assertEqual(self.data["accounts"], [("Test_First", "-")])
         await self.write("Test_Second", "example-only", "Test_Third", "-", "Test_Fourth", "-")
         self.assertNotIn("launch_task", self.ctx.bot_data)
         rakbot.get_profile("1.1.1.1", 7777, "Test_Fifth", "sample")
         await self.write("Test_Fifth")
+        saved = self.send.call_args.kwargs["reply_markup"].inline_keyboard[0][0]
         # Simulate the launch deadlines without waiting or contacting a game server.
         proc = Mock(pid=os.getpid())
         proc.poll.return_value = None
@@ -84,7 +91,7 @@ class TelegramStoryTests(unittest.IsolatedAsyncioTestCase):
               patch.object(main, "read_state", return_value="authenticated"),
               patch.object(main.asyncio, "get_running_loop", return_value=clock),
               patch.object(main.asyncio, "to_thread", new=AsyncMock(side_effect=lambda fn, *a: fn(*a)))):
-            await self.button("saved")
+            await self.button(saved.callback_data)
             await self.ctx.bot_data["launch_task"]
         self.assertEqual(launch.call_count, 5)
         self.assertEqual([c.args[3:5] for c in launch.call_args_list],
@@ -99,17 +106,95 @@ class TelegramStoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_buttons_and_single_login(self):
         await self.button("mode:slava")
-        await self.write("1.1.1.1", "0", "7777", "Test_Player", "-")
-        old = self.data["wizard"]
+        await self.write("1.1.1.1", "0")
+        self.assertEqual(self.data["step"], "port")
+        await self.write("7777")
+        self.assertEqual(self.data["step"], "count")
+        old = self.send.call_args.kwargs["reply_markup"].inline_keyboard[0][-1].callback_data
+        await self.write("2", "Test_Player", "-", "Test_Other")
         await self.button("menu")
+        self.assertFalse(self.data)
+        self.assertNotIn("launch_task", self.ctx.bot_data)
         await self.button("mode:slava")
-        await self.write("1.1.1.1:7777", "Test_New", "demo-pass")
+        await self.write("1.1.1.1:7777")
         with patch.object(main, "launch_accounts", new_callable=AsyncMock) as launch:
-            await self.button(f"slava-count:{old}:5")
+            await self.button(old)
             self.assertNotIn("count", self.data)
             await self.write("1")
+            self.assertEqual(self.data["count"], 1)
+            await self.write("NoUnderscore", "Bad_123", "Too_Many_Parts")
+            self.assertEqual(self.data["step"], "nick")
+            await self.write("Test_New")
+            self.assertEqual(self.data["step"], "password")
+            launch.assert_not_awaited()
+            await self.write("demo-pass")
             launch.assert_awaited_once()
             self.assertEqual(self.data["accounts"], [("Test_New", "demo-pass")])
+
+    async def test_one_message_per_account_deletes_credentials(self):
+        await self.button("mode:slava")
+        await self.write("1.1.1.1:7777", "2", "Invalid Name")
+        self.assertEqual(self.data["step"], "nick")
+        self.assertEqual(self.data["accounts"], [])
+        self.update.message.delete.reset_mock()
+        with patch.object(main, "launch_accounts", new_callable=AsyncMock) as launch:
+            await self.write("Test_First demo-only-password")
+            self.assertEqual(self.data["step"], "nick")
+            self.update.message.delete.assert_awaited_once()
+            launch.assert_not_awaited()
+            await self.write("Test_Second -")
+            launch.assert_awaited_once()
+            self.assertEqual(self.data["accounts"], [("Test_First", "demo-only-password"), ("Test_Second", "-")])
+        self.assertEqual(self.update.message.delete.await_count, 2)
+        self.assertNotIn("demo-only-password", str(self.send.call_args_list))
+        self.assertNotIn("demo-only-password", str(self.update.effective_chat.send_message.call_args_list))
+
+    async def test_saved_password_button_belongs_to_current_bot(self):
+        for nick in ("Test_First", "Test_Second"):
+            rakbot.get_profile("1.1.1.1", 7777, nick, "sample")
+        await self.button("mode:slava")
+        await self.write("1.1.1.1:7777", "2", "Test_First")
+        first = self.send.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        await self.button(first)
+        await self.write("Test_Second")
+        second = self.send.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        with patch.object(main, "launch_accounts", new_callable=AsyncMock) as launch:
+            await self.button(first)
+            launch.assert_not_awaited()
+            self.assertEqual(self.data["pending_nick"], "Test_Second")
+            await self.button(second)
+            launch.assert_awaited_once()
+            self.assertEqual(self.data["accounts"], [("Test_First", None), ("Test_Second", None)])
+
+    async def test_retry_server_and_credentials_before_single_registration(self):
+        await self.button("mode:slava")
+        await self.write("1.1.1.1:65536", "8.8.8.8:7777")
+        self.assertEqual((self.data["ip"], self.data["port"]), ("8.8.8.8", 7777))
+        await self.write("1")
+        with patch.object(main, "launch_accounts", new_callable=AsyncMock) as launch:
+            await self.write("Test_First -\nTest_Other -")
+            self.assertEqual(self.data["step"], "nick")
+            await self.write("Test_First " + "x" * 129, "  ")
+            self.assertEqual(self.data["step"], "password")
+            self.assertEqual(self.data["accounts"], [])
+            launch.assert_not_awaited()
+            await self.write("-")
+            launch.assert_awaited_once()
+            self.assertEqual(self.data["accounts"], [("Test_First", "-")])
+
+    async def test_other_modes_keep_their_original_order(self):
+        with patch.object(main, "launch_accounts", new_callable=AsyncMock) as launch:
+            await self.button("mode:existing")
+            await self.write("1.1.1.1", "7777", "Test_Login", "example-only")
+            launch.assert_awaited_once()
+            self.assertEqual(self.data["accounts"], [("Test_Login", "example-only")])
+            launch.reset_mock()
+            await self.button("mode:auto")
+            self.assertEqual(self.data["step"], "count")
+            await self.write("1", "1.1.1.1", "7777")
+            launch.assert_awaited_once()
+            self.assertEqual(len(self.data["accounts"]), 1)
+            self.assertIsNone(self.data["accounts"][0][1])
 
     async def test_password_is_only_shown_for_confirmed_registration(self):
         path = rakbot.get_profile("1.1.1.1", 7777, "Test_Player", "dummy-value")
@@ -126,6 +211,12 @@ class TelegramStoryTests(unittest.IsolatedAsyncioTestCase):
         for value, expected in [("2", 2), ("9", 5)]:
             os.environ["BOT_MAX"] = value
             self.assertEqual(main.mode_limit("slava"), expected)
+            await self.button("mode:slava")
+            await self.write("1.1.1.1:7777")
+            buttons = self.send.call_args.kwargs["reply_markup"].inline_keyboard[0]
+            self.assertEqual([b.text for b in buttons], [str(i) for i in range(1, expected + 1)])
+            await self.write(str(expected + 1))
+            self.assertEqual(self.data["step"], "count")
 
 
 class StoryTests(unittest.TestCase):
