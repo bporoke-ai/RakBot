@@ -459,7 +459,7 @@ class StoryMenus:
         if prompt.kind == "guide" and prompt.values[0] == "24" and self.stage in REPAIR_STAGES:
             self.repair_walk_at = time.monotonic() + 0.59
         if prompt.kind == "call" and self.stage == "enter_second_car" and prompt.values[1] == "дядя слава":
-            # PCAP 525.564 answer, 526.066 reverse during Slava's first line.
+            # PCAP 525.564 answer, 526.066 departure during Slava's first line.
             self.depart_at = time.monotonic() + 0.50
         if prompt.kind == "call" and self.return_call and prompt.values[1] == "дядя слава":
             # First step on foot at 309.122 s, after the answer at 308.395 s.

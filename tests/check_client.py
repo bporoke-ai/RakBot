@@ -18,7 +18,7 @@ from slava_routes import ALTERNATE_SPAWN, ROUTES, SpawnApproach
 from story_kiosk import KioskRun, PATH
 from story_routes import INDOOR_LEGS, RecordedRoute, routes
 from story_guard import MILESTONES
-from story_drive import CALL_GATE_INDEX, DEPARTURE, GAPS, POINTS, SlavaDrive
+from story_drive import CALL_GATE_INDEX, GAPS, POINTS, SlavaDrive
 from story_gps import DRIVE_PATHS
 from story_shop import MEDKIT_COUNTER, SECOND_DOOR, SHOP_EXIT
 from story_station import PUMP
@@ -107,27 +107,20 @@ def check_movement(Bot):
                 path = POINTS[key]
                 if key in GAPS.values():
                     player.update_position(*path[0])
-                started = now
-                first_gas = None
                 for _ in range(300 * len(path)):
                     drive.tick(api, stage, True, True, answered=answered)
                     assert not drive.failed, (key, drive.index, drive.status, api.getbotposition())
-                    if key == "arzamas" and drive.index == 3 and first_gas is None:
-                        first_gas = now - started
-                        assert abs(first_gas - 1.824) < .21, first_gas
                     if key == "first_shop" and drive.index > CALL_GATE_INDEX and not answered:
                         assert api.getbottargetposition() is None
                         answered = True
                         continue
                     if drive.finish or (key in GAPS and drive.index == len(path)):
                         break
-                    assert api.getbottargetposition() is not None, (key, drive.status, api.getbotposition())
+                    assert api.getbottargetposition() == path[drive.index], (key, drive.status, api.getbotposition())
                     step()
-                    if key == "arzamas" and drive.index <= 3 and api.getbottargetposition() is not None:
-                        assert player.keys == (32 if drive.index <= 2 else 8), (drive.index, player.keys)
+                    if key == "arzamas":
+                        assert not player.keys & 32, (drive.index, player.keys)
                 assert drive.key == key and drive.index == len(path), (key, drive.status, drive.index)
-                if key == "arzamas":
-                    assert first_gas is not None
                 assert math.dist(api.getbotposition(), path[-1]) <= 1.8, (key, api.getbotposition())
         print("PyRakBR movement OK", len(ROUTES), "spawns + alternate, kiosk,",
               len(routes()), "walks,", len(POINTS), "vehicle tracks")
@@ -201,12 +194,10 @@ class StoryTrip:
             assert xyz in POINTS[key] or (key == "first_shop" and xyz == self.parking) or (
                 key == "styling" and xyz == self.garage), (key, xyz)
             assert kwargs["stop_on_dialog"]
-            if key == "arzamas" and len(self.moves[key]) < len(DEPARTURE) - 1:
-                assert kwargs["movement_keys_mode"] == ("always:32" if len(self.moves[key]) < 2 else "always:8")
-                if not self.moves[key]:
-                    assert self.stage == "enter_second_car" and {"t": 8, "b": 1} in self.sent(65)
-            else:
-                assert "coord_delay" not in kwargs
+            assert "coord_delay" not in kwargs and "movement_keys_mode" not in kwargs
+            if key == "arzamas" and not self.moves[key]:
+                assert self.stage == "enter_second_car" and {"t": 8, "b": 1} in self.sent(65)
+                assert xyz == (2195.64, -1783.43, 20.98)
             assert math.dist(xyz, self.state["position"]) <= (96 if key in ("first_shop", "styling") else 36)
             self.moves[key].append(xyz)
         elif self.stage == "enter_first":

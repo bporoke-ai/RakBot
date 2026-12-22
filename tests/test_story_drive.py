@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from story_actions import StoryActions, dialog_choice
-from story_drive import CALL_GATE_INDEX, DEPARTURE, GAPS, POINTS, SlavaDrive, ride_offer
+from story_drive import CALL_GATE_INDEX, DEPARTURE_LIMIT, GAPS, POINTS, SlavaDrive, ride_offer
 from story_gps import DRIVE_PATHS
 from story_guard import MILESTONES, OPTIONAL_TASKS, StoryGuard
 from story_interfaces import StoryMenus
@@ -104,8 +104,6 @@ class DriveTests(unittest.TestCase):
                         self.assertEqual(self.drive.snapshot(self.api.pos)["total"], len(path))
                         if key in ("first_shop", "styling"):
                             radius = 0.5 if key == "styling" and i == len(path)-1 else 1.5
-                        elif key == "arzamas" and i < len(DEPARTURE):
-                            radius = 0.1
                         else:
                             radius = (0.25 if i == len(path)-1 and key in
                                       ("fuel", "pull_out", "mine_park", "home_park") else 1.2)
@@ -246,21 +244,37 @@ class DriveTests(unittest.TestCase):
 
     def test_departure_requires_call_and_driver_then_waits_for_the_road_task(self):
         path = POINTS["arzamas"]
-        self.api.pos = path[0]
+        self.api.pos = POINTS["pull_out"][-1]
         self.tick("enter_second_car")
         self.api.seat["seat_id"] = 1
         self.tick("enter_second_car", departing=True)
         self.api.seat["seat_id"] = 0
         self.tick("enter_second_car", departing=True, current=lambda: False)
         self.assertFalse(self.api.moves)
-        for expected in path[1:len(DEPARTURE)]:
+        for expected in path[1:DEPARTURE_LIMIT]:
             self.tick("enter_second_car", departing=True)
             self.assertEqual(self.api.target, expected)
             self.api.arrive()
         self.tick("enter_second_car", departing=True)
         self.assertIsNone(self.api.target)
+        self.assertEqual(self.api.pos, (2356.18, -1761.47, 23.99))
         self.tick("drive_arzamas")
-        self.assertEqual(self.api.target, path[len(DEPARTURE)])
+        self.assertEqual(self.api.target, path[DEPARTURE_LIMIT])
+
+    def test_shifted_station_start_and_task_change_keep_the_raksamp_turn(self):
+        # A car behind the first sample should join at the bay, then turn
+        # towards decreasing X before heading east along the road.
+        self.api.pos = (2201.84, -1786.58, 20.98)
+        self.tick("enter_second_car", departing=True)
+        self.assertEqual(self.api.target, (2199.34, -1786.58, 20.98))
+        self.api.arrive()
+        self.tick("enter_second_car", departing=True)
+        self.tick("drive_arzamas")
+        self.assertFalse(self.api.stops)
+        self.assertEqual(self.api.target, (2195.64, -1783.43, 20.98))
+        self.api.arrive()
+        self.tick("drive_arzamas")
+        self.assertEqual(self.api.target, (2196.91, -1778.85, 21.11))
 
     def test_second_shop_call_has_one_answer_and_a_half_second_before_motion(self):
         menus = StoryMenus()

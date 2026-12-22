@@ -1,4 +1,4 @@
-"""Vehicle part of blackhubadmin-pixel/raksamp 777349b, adapted to RakBot.
+"""Vehicle tracks from blackhubadmin-pixel/raksamp f549209, adapted to RakBot.
 
 FirstShopDrive and StylingDrive start at their own parking bay. PathFollower
 joins later roads by projection. A gap between tracks is a server transfer,
@@ -11,7 +11,6 @@ from pathlib import Path
 
 from story_gps import DRIVE_PATHS, point, route_snapshot
 from story_guard import task_key
-from story_routes import recorded_motion
 from story_styling import GARAGE
 
 
@@ -19,10 +18,9 @@ with Path(__file__).with_suffix(".json").open(encoding="utf-8") as source:
     POINTS = {key: tuple(map(tuple, path)) for key, path in json.load(source).items()}
 
 CALL_GATE_INDEX = 21
-# PCAP seconds at the first Arzamas waypoints, starting in reverse.
-# The destination appears only after Slava finishes speaking on the road.
-DEPARTURE = (526.066, 527.038, 527.889, 528.340, 530.338, 532.318, 533.845,
-             534.875, 536.378, 537.423, 538.429, 539.481, 540.755)
+# RakBot can leave the station during Slava's call. Beyond point 13
+# the server must have assigned the Arzamas quest.
+DEPARTURE_LIMIT = 13
 GAPS = {"mine_road": "mine_park", "home_road": "home_park"}
 INITIAL = {"first_shop", "styling"}
 PRECISE = {"fuel", "pull_out", "mine_park", "home_park"}
@@ -125,11 +123,11 @@ class SlavaDrive:
         self.goal = POINTS[self.key][-1]
         return True
 
-    def _move(self, api, pos, target, radius, label, tolerance, **motion):
+    def _move(self, api, pos, target, radius, label, tolerance):
         self.requested, self.tolerance = target, tolerance
         self.best, self.progress = math.dist(pos, target), self.clock()
         movement = api.MoveToCoord(*target, mode="vehicle", completion_distance=radius,
-                                   stop_on_dialog=True, **motion)
+                                   stop_on_dialog=True)
         if type(movement) is not int:
             return self.fail(api, "движок отклонил движение")
         self.move_id = movement
@@ -272,11 +270,9 @@ class SlavaDrive:
         if target is not None:
             self.status = "Машина · жду завершения другого движения"
             return True
-        if early and self.key is None:
-            if math.dist(pos, POINTS["arzamas"][0]) > 4:
-                self.status = "24/7 · жду машину на парковке АЗС"
-                return True
-            self.key, self.index, self.goal = "arzamas", 1, POINTS["arzamas"][-1]
+        if early and self.key is None and math.dist(pos, POINTS["arzamas"][0]) > 4:
+            self.status = "24/7 · жду машину на парковке АЗС"
+            return True
         if self.key is None and not self._select(pos):
             return self.failed or self._checkpoint(api, pos, checkpoint)
 
@@ -285,7 +281,7 @@ class SlavaDrive:
                 and math.dist(parking, GARAGE) <= 12):
             self.goal = parking
         while self.index < len(path):
-            if early and self.index >= len(DEPARTURE):
+            if early and self.index >= DEPARTURE_LIMIT:
                 self.status = "Выезд с АЗС · жду задание ехать в Арзамас"
                 return True
             if self.key == "first_shop" and self.index > CALL_GATE_INDEX and not answered:
@@ -295,10 +291,7 @@ class SlavaDrive:
             if last and self.key in PRECISE:
                 self.goal = nearby_goal(icons or {}, self.key) or path[-1]
             target = self.goal if last else path[self.index]
-            on_departure = self.key == "arzamas" and 0 < self.index < len(DEPARTURE)
-            if on_departure:
-                tolerance, radius, completion = 0.18, 0.1, 0.18
-            elif self.key in INITIAL:
+            if self.key in INITIAL:
                 garage = last and self.key == "styling"
                 tolerance, radius, completion = (0.8, 0.5, 3) if garage else (2, 1.5, 3)
             else:
@@ -320,10 +313,4 @@ class SlavaDrive:
             self.status = "Машина · жду возвращения на записанную дорогу"
             return True
         label = f"{NAMES[self.key]} · за рулём · точка {self.index + 1}/{len(path)}"
-        if on_departure:
-            keys = 32 if self.index <= 2 else 8
-            motion = recorded_motion(math.dist(pos, target), DEPARTURE, self.index, keys, 5.0)
-            if keys == 32:
-                label = "Выезд с АЗС · задний ход"
-            return self._move(api, pos, target, radius, label, completion, randomization=0, **motion)
         return self._move(api, pos, target, radius, label, completion)
