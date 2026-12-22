@@ -115,6 +115,10 @@ class SlavaDrive:
 
     def _select(self, pos):
         options = DRIVE_PATHS[self.stage]
+        if self.stage == "drive_mine":
+            # Stage 20 can start anywhere on the continuous approach from the
+            # station. At the shared endpoint prefer the onward mine road.
+            options += ("arzamas",)
         if options[0] in INITIAL:
             if math.dist(pos, POINTS[options[0]][0]) > 18:
                 self.failed = True
@@ -132,7 +136,7 @@ class SlavaDrive:
                     allowed.append((distance, key, 0))
             if not allowed:
                 return False
-            _, self.key, self.index = min(allowed)
+            _, self.key, self.index = min(allowed, key=lambda match: match[0])
         self.goal = POINTS[self.key][-1]
         return True
 
@@ -228,10 +232,11 @@ class SlavaDrive:
         early = stage == "enter_second_car" and departing
         if early:
             stage = "drive_arzamas"
-        on_ramp = stage == "drive_mine" and self.key == "arzamas" and not self.finish and not self.failed
-        if on_ramp:
-            # The next caption clears the old call state while the car is turning.
-            stage = "drive_arzamas"
+        if (stage == "drive_mine" and self.stage == "drive_arzamas" and self.key == "arzamas"
+                and self.move_id is not None and api.getbottargetposition() is not None):
+            # Keep an in-flight turn. If the task change cancelled movement,
+            # let the normal stage reset rejoin from the current position.
+            self.stage = stage
         if (stage == "enter_mine" and driver and self.key == "mine_road"
                 and self.index >= len(POINTS["mine_road"]) - 2 and not self.finish and not self.failed):
             # The entrance task can appear as we cross the pin, before braking ends.
@@ -297,14 +302,21 @@ class SlavaDrive:
         if (self.key == "styling" and self.index < len(path) and point(parking)
                 and math.dist(parking, GARAGE) <= 12):
             self.goal = parking
-        while self.index < len(path):
+        while True:
+            if self.index >= len(path):
+                if self.key != "arzamas" or stage != "drive_mine":
+                    return self._arrive(api, pos, parking)
+                # The last Arzamas point is also the first mine point.
+                self.key, self.index = "mine_road", 1
+                path = POINTS[self.key]
+                self.goal = path[-1]
             if early and self.index >= DEPARTURE_LIMIT:
                 self.status = "Выезд с АЗС · жду задание ехать в Арзамас"
                 return True
             if self.key == "first_shop" and self.index > CALL_GATE_INDEX and not answered:
                 self.status = "24/7 · жду звонка Дяди Славы по пути к магазину"
                 return True
-            if self.key == "arzamas" and self.index > MINE_CALL_INDEX and not (answered or on_ramp):
+            if self.key == "arzamas" and self.index > MINE_CALL_INDEX and stage != "drive_mine" and not answered:
                 self.status = "Развязка Арзамаса · жду звонка Дяди Славы о шахте"
                 return True
             last = self.index == len(path) - 1
@@ -324,8 +336,6 @@ class SlavaDrive:
             if math.dist(pos, target) > tolerance:
                 break
             self.index += 1
-        else:
-            return self._arrive(api, pos, parking)
 
         if self.key in INITIAL:
             # Even after a pause or position correction, only resume on this leg.

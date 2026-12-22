@@ -378,6 +378,49 @@ class DriveTests(unittest.TestCase):
         self.assertEqual(self.api.target, POINTS["mine_road"][1])
         self.assertFalse(self.api.stops)
 
+    def test_mine_task_rejoins_station_road_without_previous_route_state(self):
+        self.api.pos = (2265.53, -1760.67, 21.03)
+        # A nearby checkpoint behind the car must not take it back to the station.
+        self.tick("drive_mine", checkpoint=POINTS["arzamas"][17])
+        self.assertEqual(self.api.target, (2272.13, -1760.81, 21.03))
+        self.assertEqual(self.drive.snapshot(self.api.pos)["index"], 19)
+        self.tick("drive_mine")
+        self.assertFalse(self.api.stops)
+        self.assertEqual(len(self.api.moves), 1)
+
+    def test_change_to_mine_task_cancels_engine_target_mid_segment(self):
+        self.api.pos = POINTS["arzamas"][17]
+        self.tick("drive_arzamas")
+        self.api.pos = (2265.53, -1760.67, 21.03)
+        self.api.target = None
+        self.tick("drive_mine")
+        self.assertFalse(self.drive.failed)
+        self.assertEqual(self.api.target, POINTS["arzamas"][18])
+        self.api.arrive()
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, POINTS["arzamas"][19])
+
+    def test_mine_task_already_active_after_turn_does_not_wait_for_old_call(self):
+        path = POINTS["arzamas"]
+        self.api.pos = path[MINE_CALL_INDEX + 4]
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, path[MINE_CALL_INDEX + 5])
+
+    def test_mine_rejoin_requires_a_local_road_and_confirmed_driver(self):
+        self.api.pos = (2265.53, -1760.67, 21.03)
+        self.api.seat["seat_id"] = 1
+        self.tick("drive_mine")
+        self.api.seat["seat_id"] = 0
+        self.tick("drive_mine", ready=False)
+        self.tick("drive_mine", current=lambda: False)
+        self.api.pos = (2265.53, -1770.67, 21.03)
+        self.tick("drive_mine", checkpoint=POINTS["mine_road"][0])
+        self.assertFalse(self.api.moves)
+        self.assertIsNone(self.drive.key)
+        self.api.pos = POINTS["mine_road"][0]
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, POINTS["mine_road"][1])
+
     def test_fresh_checkpoint_only_off_route_and_within_40_m(self):
         self.api.pos = (0, 0, 20)
         for target in ((41, 0, 20), (1, 1, 25), None):

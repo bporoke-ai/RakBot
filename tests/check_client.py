@@ -129,8 +129,26 @@ def check_movement(Bot):
                 if key in VIDEO_SECONDS:
                     duration = VIDEO_SECONDS[key][-1] - VIDEO_SECONDS[key][0]
                     assert abs(now - started - duration) < .21, (key, now - started, duration)
+
+        # Stage 20 reported on the station road without an active movement,
+        # checkpoint or previous call state. Follow every remaining bend.
+        player.update_position(2265.53, -1760.67, 21.03)
+        drive = SlavaDrive(clock=clock)
+        for key, start in (("arzamas", 18), ("mine_road", 1)):
+            for index in range(start, len(POINTS[key])):
+                drive.tick(api, "drive_mine", True, True)
+                assert not drive.failed and drive.key == key, (key, index, drive.status)
+                target = POINTS[key][index]
+                assert api.getbottargetposition() == target, (key, index, drive.status)
+                for _ in range(6):
+                    step()
+                    if api.getbottargetposition() is None:
+                        break
+                assert math.dist(api.getbotposition(), target) <= 0.18, (key, index)
+        drive.tick(api, "drive_mine", True, True)
+        assert drive.finish == "wait" and api.getbottargetposition() is None
         print("PyRakBR movement OK", len(ROUTES), "spawns + alternate, kiosk,",
-              len(routes()), "walks,", len(POINTS), "vehicle tracks")
+              len(routes()), "walks,", len(POINTS), "vehicle tracks + stage 20 recovery")
 
 
 class StoryTrip:
