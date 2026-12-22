@@ -406,6 +406,106 @@ class DriveTests(unittest.TestCase):
         self.tick("drive_mine")
         self.assertEqual(self.api.target, path[MINE_CALL_INDEX + 5])
 
+    def test_interrupted_mine_drive_resumes_same_point_before_advancing(self):
+        road = POINTS["arzamas"]
+        self.api.pos = road[21]
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, (2326.99, -1760.68, 21.11))
+        self.api.pos = (2322.85, -1760.77, 21.08)
+        self.api.target = None
+        self.tick("drive_mine", checkpoint=POINTS["mine_road"][0])
+        self.assertFalse(self.drive.failed)
+        self.assertEqual(self.drive.index, 22)
+        self.assertEqual(self.api.target, road[22])
+        self.assertEqual(self.api.moves, [(road[22], 0.1)] * 2)
+        self.api.arrive()
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, road[23])
+
+    def test_arrival_between_position_and_target_reads_does_not_repeat_point(self):
+        road = POINTS["arzamas"]
+        self.api.pos = road[21]
+        self.tick("drive_mine")
+        self.api.pos = (2322.85, -1760.77, 21.08)
+        with patch.object(self.api, "getbottargetposition", side_effect=self.api.arrive):
+            self.tick("drive_mine")
+        self.assertFalse(self.drive.failed)
+        self.assertEqual(self.api.moves, [(road[22], 0.1), (road[23], 0.1)])
+
+    def test_progress_restores_retries_on_every_leg_to_the_mine(self):
+        road = POINTS["arzamas"] + POINTS["mine_road"][1:]
+        self.api.pos = road[0]
+        for start, end in zip(road, road[1:]):
+            self.tick("drive_mine")
+            self.assertEqual(self.api.target, end)
+            midpoint = tuple((a + b) / 2 for a, b in zip(start, end))
+            for stop in (start, start, midpoint):
+                self.api.pos, self.api.target = stop, None
+                self.tick("drive_mine")
+                self.assertEqual(self.api.target, end, self.drive.status)
+            self.api.arrive()
+        self.tick("drive_mine")
+        self.assertEqual(self.drive.finish, "wait")
+        self.assertIsNone(self.api.target)
+
+    def test_short_stops_are_bounded_per_point_on_both_mine_legs(self):
+        for key in ("arzamas", "mine_road"):
+            with self.subTest(key=key):
+                self.setUp()
+                path = POINTS[key]
+                self.api.pos = path[21]
+                self.tick("drive_mine")
+                for index in (22, 23):
+                    for _ in range(2):
+                        self.api.target = None
+                        self.tick("drive_mine")
+                        self.assertEqual(self.api.target, path[index])
+                    if index == 22:
+                        self.api.arrive()
+                        self.tick("drive_mine")
+                self.api.target = None
+                self.tick("drive_mine")
+                self.tick("drive_mine")
+                self.assertTrue(self.drive.failed)
+                self.assertIsNone(self.api.target)
+                self.assertEqual(len(self.api.moves), 6)
+                self.assertIn("24", self.drive.status)
+
+    def test_lost_target_after_position_transfer_does_not_pull_car_back(self):
+        self.api.pos = POINTS["arzamas"][21]
+        self.tick("drive_mine")
+        self.api.pos = (2322.85, -1772.77, 21.08)
+        self.api.target = None
+        self.tick("drive_mine")
+        self.assertTrue(self.drive.failed)
+        self.assertIsNone(self.api.target)
+        self.assertEqual(len(self.api.moves), 1)
+
+    def test_interrupted_leg_keeps_no_progress_deadline(self):
+        self.api.pos = POINTS["arzamas"][21]
+        self.tick("drive_mine")
+        self.now = 5
+        self.api.target = None
+        self.tick("drive_mine")
+        self.assertEqual(len(self.api.moves), 2)
+        self.now = 6.1
+        self.tick("drive_mine")
+        self.assertTrue(self.drive.failed)
+        self.assertEqual(self.api.stops, [2])
+
+    def test_interrupted_leg_rechecks_control_before_resuming(self):
+        self.api.pos = POINTS["arzamas"][21]
+        self.tick("drive_mine")
+        self.api.pos = (2322.85, -1760.77, 21.08)
+        self.api.target = None
+        self.tick("drive_mine", current=Mock(side_effect=[True, False]))
+        self.assertIsNone(self.api.target)
+        self.assertFalse(self.drive.failed)
+        self.tick("drive_mine", ready=False)
+        self.assertEqual(len(self.api.moves), 1)
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, POINTS["arzamas"][22])
+
     def test_mine_rejoin_requires_a_local_road_and_confirmed_driver(self):
         self.api.pos = (2265.53, -1760.67, 21.03)
         self.api.seat["seat_id"] = 1

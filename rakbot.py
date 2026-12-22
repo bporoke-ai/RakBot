@@ -1696,6 +1696,7 @@ def worker(profile, mode, tutorial=False):
                             return (menus.stage == video_stage and story_guard.allowed and bot.session.connected
                                     and not story_disconnected and frozen is False and not manual_control_pending()
                                     and not (tutorial_npc or npc_keys or menus.menu or menus.shop_guide_pending)
+                                    and not story_actions.pending_dialog(bot.api.GetDialog())
                                     and menus.ride_offer is ride_offer and transport.driving_assigned(bot.api))
 
                         awaiting_hud = (video_ready and video_stage == "drive_shop" and menus.awaiting_shop_hud

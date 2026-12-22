@@ -34,6 +34,9 @@ CALL_GATE_INDEX = 21
 # Screen_Recording_20261220_194257.mp4. Only the server can advance a quest.
 DEPARTURE_LIMIT = VIDEO_SECONDS["arzamas"].index(378.55) + 1
 MINE_CALL_INDEX = VIDEO_SECONDS["arzamas"].index(394.55)
+MAX_RETRIES_WITHOUT_PROGRESS = 2
+RETRY_ROAD_DISTANCE = 3.0
+STALL_SECONDS = 6
 GAPS = {"home_road": "home_park"}
 INITIAL = {"first_shop", "styling"}
 PRECISE = {"fuel", "pull_out", "mine_road", "home_park"}
@@ -141,15 +144,33 @@ class SlavaDrive:
         return True
 
     def _move(self, api, pos, target, radius, label, tolerance, **motion):
-        self.requested, self.tolerance = target, tolerance
+        self.origin, self.requested, self.tolerance = pos, target, tolerance
         self.best, self.progress = math.dist(pos, target), self.clock()
-        movement = api.MoveToCoord(*target, mode="vehicle", completion_distance=radius,
-                                   stop_on_dialog=True, **motion)
+        self.retries = 0
+        self.motion = dict(mode="vehicle", completion_distance=radius, stop_on_dialog=True, **motion)
+        return self._send_move(api, label)
+
+    def _send_move(self, api, label):
+        movement = api.MoveToCoord(*self.requested, **self.motion)
         if type(movement) is not int:
             return self.fail(api, "движок отклонил движение")
         self.move_id = movement
         self.status = label
         return True
+
+    def _resume_leg(self, api, pos, distance, current):
+        """Resume only the interrupted leg, keeping its speed and progress deadline."""
+        if self.key not in VIDEO_SECONDS:
+            return self.fail(api, "точка маршрута не достигнута")
+        number = self.index + 1
+        if join_point(pos, (self.origin, self.requested))[0] > RETRY_ROAD_DISTANCE:
+            return self.fail(api, f"машина вне участка дороги к точке {number}")
+        if self.retries >= MAX_RETRIES_WITHOUT_PROGRESS or self.clock() - self.progress > STALL_SECONDS:
+            return self.fail(api, f"точка {number} не достигнута, осталось {distance:.2f} м")
+        if not current() or api.getbotinterior() != 0 or api.getbottargetposition() is not None:
+            return True
+        self.retries += 1
+        return self._send_move(api, f"{NAMES[self.key]} · продолжаю к точке {number} · осталось {distance:.2f} м")
 
     def _checkpoint(self, api, pos, checkpoint):
         """QuestDrive fallback only before joining a later recorded road."""
@@ -274,19 +295,26 @@ class SlavaDrive:
             return True
         target = api.getbottargetposition()
         if self.move_id is not None:
+            if target is None:
+                # The sync thread can finish between the position and target reads.
+                # Check the final position before retrying or advancing the cursor.
+                pos = point(api.getbotposition())
+                if pos is None:
+                    self.status = "Машина · жду подтверждения позиции после движения"
+                    return True
             distance = math.dist(pos, self.requested)
             if distance < self.best - 0.1:
-                self.best, self.progress = distance, self.clock()
+                self.best, self.progress, self.retries = distance, self.clock(), 0
             if target is not None:
                 if not point(target) or math.dist(target, self.requested) > 0.1:
                     self.move_id = None
                     self.status = "Машина · жду завершения другого движения"
-                elif self.clock() - self.progress > 6:
+                elif self.clock() - self.progress > STALL_SECONDS:
                     return self.fail(api, "нет движения к точке " + str(self.index + 1))
                 return True
             self.move_id = None
             if distance > self.tolerance:
-                return self.fail(api, "точка маршрута не достигнута")
+                return self._resume_leg(api, pos, distance, current)
             if self.key and self.index < len(POINTS[self.key]):
                 self.index += 1
         if target is not None:

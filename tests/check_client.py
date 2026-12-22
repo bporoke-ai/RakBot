@@ -140,8 +140,18 @@ def check_movement(Bot):
                 assert not drive.failed and drive.key == key, (key, index, drive.status)
                 target = POINTS[key][index]
                 assert api.getbottargetposition() == target, (key, index, drive.status)
-                for _ in range(6):
+                for tick in range(6):
                     step()
+                    if key == "arzamas" and index == 22 and tick == 1:
+                        # Stop between sync updates at the second reported position.
+                        assert math.dist(api.getbotposition(), (2322.85, -1760.77, 21.08)) < 0.05
+                        stopped = player.coord_movement.handle_dialog("show_dialog")
+                        assert stopped and stopped["movement_id"] == drive.move_id
+                        assert api.getbottargetposition() is None
+                        drive.tick(api, "drive_mine", True, True)
+                        assert not drive.failed and drive.index == index, drive.status
+                        assert api.getbottargetposition() == target
+                        assert player.coord_movement.get_active()["coord_delay"] == stopped["coord_delay"]
                     if api.getbottargetposition() is None:
                         break
                 assert math.dist(api.getbotposition(), target) <= 0.18, (key, index)
