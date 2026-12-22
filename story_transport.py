@@ -21,6 +21,7 @@ FRONT_LEFT = (-2.092, 2.658)
 DRIVER_SIDE = (-1.913, 0.586)
 SHOP_BOARD_DELAY = 0.5  # task 328.584, driver request 329.072
 SHOP_SEAT_DELAY = 3.16  # first driver sync 332.236
+REPAIR_SEAT_DELAY = 2.29  # at the door 520.643, first driver sync 522.931
 
 
 def position_of(vehicle):
@@ -198,6 +199,13 @@ class StoryTransport:
             return
         key, model, location = match
         target, tolerance = location, 5
+        if stage == "enter_second_car":
+            # The recorded walk ends alongside the car, not at its centre.
+            if not self.parked_at or math.dist(location, self.parked_at) > 3 or abs(here[2] - location[2]) > 1.6:
+                actions.status = "24/7 · жду подтверждения машины у АЗС"
+                return
+            target = location[0] + 0.372, location[1] - 1.645, here[2]
+            tolerance = 0.4
         if shop:
             live = api.getvehicle(key)
             if (not self.parked_at or math.dist(location, self.parked_at) > 3
@@ -252,6 +260,8 @@ class StoryTransport:
                 return False
             self.boarding = phase  # The destination may precede the new driver state.
             options = {"switch_state_after": SHOP_SEAT_DELAY} if shop else {}
+            if stage == "enter_second_car":
+                options["switch_state_after"] = REPAIR_SEAT_DELAY
             if not api.setbotvehicle(key, seat_id=0, **options):
                 return False
             self.car = (key, model)

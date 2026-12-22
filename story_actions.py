@@ -7,14 +7,16 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from game_interaction import standing_at, sync_standing
+from game_interaction import CONTEXT_INTERACTION, standing_at, sync_standing
 from story_guard import skip_label, task_key
 from story_mine import MineController
 from story_medkit import INVENTORY_WAIT, MedkitPress, MedkitUse, packed_medkit, read_health
 from story_kiosk import GUIDE_MENU_WAIT, FOOD_GUIDE_ID, HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row, hint_button
 from story_interfaces import MenuControls
-from story_shop import (EXIT_RETRY_DELAY, MEDKIT_COUNTER, MENU_WAIT, SHOP_EXIT, SHOP_EXITS,
-                        cashier_marker, shop_object, shop_pickup)
+from story_routes import routes
+from story_shop import (EXIT_RETRY_DELAY, MEDKIT_COUNTER, REPAIR_BUY_DELAY, REPAIR_SELECT_DELAY,
+                        REPAIR_LIST_TIMEOUT, REPAIR_OPEN_LIMIT, COUNTER_REACH, repair_counter,
+                        SHOP_EXIT, SHOP_EXITS, at_cashier, cashier_marker, shop_object)
 from story_station import PUMP_SETTLE, STATION, canister_contact, canister_pickup, near
 
 BUY_TASKS = {"medkit_buy": ("аптечка",),
@@ -235,6 +237,10 @@ class ShopDialog:
     stage: str
     fields: dict
     pickup: tuple | None
+    shown_at: float
+
+    def matches(self, stage, dialog):
+        return self.stage == stage and all(dialog.get(k, "") == v for k, v in self.fields.items())
 
 
 class StoryActions:
@@ -251,8 +257,11 @@ class StoryActions:
         self.pump_contact = None
         self.fresh_dialog = None
         self.answered_dialog = None
+        self.repair_step_at = None
+        self.repair_requests = []
+        self.repair_retry_at = 0.0
+        self.repair_before = None
         self.parking_called = False
-        self.shop_opened_at = None
         self.exit_attempts = 0
         self.exit_next = 0.0
         self.order_file = None
@@ -282,12 +291,14 @@ class StoryActions:
 
     def enter(self, stage):
         if self.stage != stage:
+            if self.stage == "repair_buy":
+                self.repair_before = self.repair_step_at = None
             self.cancel_medkit_press()
             self.stage = stage
             self.sent = self.sent_by_stage.setdefault(stage, set())
             self.inventory_requested_at = None
-            self.shop_opened_at = None
-            if self.fresh_dialog and self.fresh_dialog.stage != stage:
+            if (self.fresh_dialog and self.fresh_dialog.stage != stage
+                    and not (stage == "enter_shop" and self.fresh_dialog.stage == "repair_buy")):
                 self.fresh_dialog = None
             self.pump_contact = None
             self.exit_attempts = 0
@@ -340,9 +351,26 @@ class StoryActions:
                            else " · запрос отправлен, жду подтверждения")
         return self.status
 
+    def shop_dialog_closed(self, *, manual_dialog=None, row=None):
+        self.repair_before = None
+        if self.fresh_dialog and self.fresh_dialog.stage == "repair_buy":
+            self.fresh_dialog = None
+        if (manual_dialog is not None and row is not None
+                and dialog_choice("repair_buy", manual_dialog) == {"r": 1, "l": row}):
+            # A manual purchase during the selection delay consumes the same
+            # one-shot action as the automatic response.
+            self.sent_by_stage.setdefault("repair_buy", set()).add("dialog")
+            self.status = "24/7 · ремонтный набор выбран вручную, жду задания от игры"
+
     def shop_dialog_shown(self, stage, dialog_id, style, title, info, button1, button2, *, api=None):
-        """An identical second-store list is new only after another live show event."""
+        """A live show event can distinguish even two identical store lists."""
+        previous = self.fresh_dialog
         self.fresh_dialog = None
+        self.repair_step_at = None
+        # A list opened at the second counter can precede the purchase task.
+        # Only tick_dialog on repair_buy may act on it.
+        if stage == "enter_shop" and clean(title) == SHOP_TITLE and api is not None and at_cashier(api):
+            stage = "repair_buy"
         if dialog_id in (None, -1, 65535) or "dialog" in self.sent_by_stage.get(stage, ()):
             return
         pickup = None
@@ -359,22 +387,47 @@ class StoryActions:
             return
         shown = dict(dialog_id=dialog_id, dialog_style=style, dialog_title=title,
                      dialog_info=info, dialog_button1=button1, dialog_button2=button2)
-        self.fresh_dialog = ShopDialog(stage, shown, pickup)
         if self.answered_dialog and all(self.answered_dialog.get(k, "") == v for k, v in shown.items()):
             self.answered_dialog = None
+        elif stage == "repair_buy" and previous and previous.stage == stage and previous.fields == shown:
+            self.fresh_dialog = previous
+            return
+        self.fresh_dialog = ShopDialog(stage, shown, pickup, time.monotonic())
 
     def pending_dialog(self, dialog):
         # GetDialog returns the last snapshot even after a successful response.
+        if (self.stage != "kiosk" and self.answered_dialog
+                and "dialog" in self.sent_by_stage.get("repair_buy", ())
+                and active_dialog(dialog) and clean(dialog.get("dialog_title")) == SHOP_TITLE):
+            # PyRakBR timestamps even an identical repeated shop snapshot.
+            return any(dialog.get(k, "") != self.answered_dialog.get(k, "")
+                       for k in dialog.keys() | self.answered_dialog.keys() if k != "updated_at")
         return active_dialog(dialog) and dialog != self.answered_dialog
 
-    def tick_dialog(self, api, stage, dialog, *, current=lambda: True, station=None):
+    def tick_dialog(self, api, stage, dialog, *, current=lambda: True, station=None, before_repair_buy=None):
         if self.disconnected or not self.pending_dialog(dialog):
             return None
         self.enter(stage)
         fresh = self.fresh_dialog
+        if stage == "enter_shop" and fresh and fresh.stage == "repair_buy":
+            self.status = "24/7 · список открыт, жду задания купить ремонтный набор"
+            return None
+        if stage == "repair_buy" and "dialog" in self.sent:
+            return None
+        # PyRakBR updates GetDialog before the show callback. The first 24/7
+        # reads this directly. Require a changed snapshot after opening the counter,
+        # since GetDialog can still hold the list used to buy the medkit.
+        before = self.repair_before
+        if (stage == "repair_buy" and before is not None and not (fresh and fresh.matches(stage, dialog))
+                and dialog != before and at_cashier(api)
+                and dialog_choice(stage, dialog) and api.GetDialog() == dialog
+                and self.repair_before is before and self.fresh_dialog is fresh):
+            self.shop_dialog_shown(stage, dialog["dialog_id"], dialog["dialog_style"],
+                                   dialog["dialog_title"], dialog["dialog_info"],
+                                   dialog["dialog_button1"], dialog.get("dialog_button2", ""))
+            fresh = self.fresh_dialog
         if stage in ("canister", "repair_buy"):
-            if (not fresh or fresh.stage != stage
-                    or any(dialog.get(k, "") != v for k, v in fresh.fields.items())):
+            if not fresh or not fresh.matches(stage, dialog):
                 self.status = "Жду новый диалог от игры у точки покупки"
                 return None
             if stage == "canister" and (station is None or not station.can_buy):
@@ -395,13 +448,30 @@ class StoryActions:
                 key = "food_hint"
             else:
                 key, label = "food_buy", "Выбор еды"
+        elif stage == "repair_buy":
+            now = time.monotonic()
+            if now < fresh.shown_at + REPAIR_BUY_DELAY:
+                self.status = ("24/7 · выбираю ремонтный набор" if now < fresh.shown_at + REPAIR_SELECT_DELAY
+                               else f"24/7 · выбран ремонтный набор, строка {choice['l'] + 1}")
+                return None
+            if not at_cashier(api) or api.getbottargetposition() is not None:
+                self.status = "24/7 · жду остановки у кассы"
+                return None
+            label = "24/7 · покупка ремонтного набора"
         elif "награду за прохождение этапа обучения" in clean(dialog.get("dialog_info")):
             key = "intermediate_reward"
         if (key in self.sent or api.GetDialog() != dialog or not current()
-                or self.fresh_dialog is not fresh):
+                or self.fresh_dialog is not fresh or (stage != "kiosk" and self.disconnected)):
+            return None
+        if stage == "repair_buy" and (api.GetDialog() != dialog or not at_cashier(api)
+                                      or api.getbottargetposition() is not None):
             return None
 
         def respond():
+            if stage == "repair_buy":
+                self.repair_before = None
+                if before_repair_buy is not None:
+                    before_repair_buy()
             result = api.SendDialogResponse(**choice)
             if result is not False:
                 self.answered_dialog = dict(dialog)
@@ -446,58 +516,129 @@ class StoryActions:
         return self._once("exit_" + str(self.exit_attempts), lambda: api.SendPickup(match[0]),
                           f"Выход из 24/7 · ID {match[0]} · попытка {self.exit_attempts}/{limit}")
 
+    def _open_repair_list(self, api, current):
+        if not current() or not standing_at(api, MEDKIT_COUNTER, 6, inside=True):
+            return None
+        counter = repair_counter(api)
+        if counter is None:
+            self.status = "24/7 · жду однозначную точку кассы"
+            return None
+        pickup, target = counter
+        pos = api.getbotposition()
+        if not valid_point(pos):
+            return None
+        if math.dist(pos, MEDKIT_COUNTER) > COUNTER_REACH or math.dist(pos, target) > COUNTER_REACH:
+            if self.repair_requests or self.pending_dialog(api.GetDialog()) or not current():
+                return None
+            return self._once("counter", lambda: api.MoveToCoord(
+                *target, mode="walk", randomization=0, stop_on_dialog=True, completion_distance=0.4),
+                "Подход к кассе второго 24/7")
+        if not sync_standing(api, target, COUNTER_REACH, inside=True):
+            self.status = "24/7 · жду остановки и синхронизации у кассы"
+            return None
+        # Sync may replace the pickup, open a menu or advance the quest.
+        if (not current() or self.disconnected or self.stage != "repair_buy" or "dialog" in self.sent
+                or api.getbotinterior() != 1 or not standing_at(api, MEDKIT_COUNTER, COUNTER_REACH, inside=True)
+                or not standing_at(api, target, COUNTER_REACH, inside=True)
+                or repair_counter(api) != counter):
+            return None
+        before = api.GetDialog()
+        if self.fresh_dialog or self.pending_dialog(before):
+            return None
+        # Try the current pickup first. On a missed reply, use the same
+        # interaction buttons as manual control, never a cached pickup ID.
+        if pickup is not None and ("pickup", pickup) not in self.repair_requests:
+            method, key = "pickup", pickup
+            label = f"пикап кассы ID {key}"
+        elif pickup is not None and ("interact", pickup) not in self.repair_requests:
+            method, key = "interact", pickup
+            label = f"взаимодействие с кассой ID {key}"
+        else:
+            method, key = "interact", CONTEXT_INTERACTION
+            label = "кнопка взаимодействия у кассы"
+        self.repair_requests.append((method, key))
+        attempt = len(self.repair_requests)
+        self.repair_retry_at = time.monotonic() + REPAIR_LIST_TIMEOUT
+        # A reply (including a close) may arrive before the send returns.
+        self.repair_before = dict(before) if isinstance(before, dict) else {}
+        try:
+            sent = api.SendPickup(key) if method == "pickup" else api.pickup_interact(key)
+        except Exception as exc:
+            self.repair_before = None
+            result = "ошибка " + type(exc).__name__
+        else:
+            result = "запрос отклонён" if sent is False else "жду список товаров"
+            if sent is False:
+                self.repair_before = None
+            elif attempt == 1 and not self.fresh_dialog:
+                self.repair_step_at = time.monotonic() + 1.14
+        self.status = f"24/7 · {label} · попытка {attempt}/{REPAIR_OPEN_LIMIT} · {result}"
+        return self.status
+
     def tick_shop(self, api, stage, labels, position, ready, *, icons=None, current=lambda: True):
         if self.disconnected or stage not in BUY_TASKS or not ready or not valid_point(position):
             return None
         self.enter(stage)
-        if ("dialog" in self.sent or "buy_command" in self.sent or api.getbottargetposition() is not None
+        if ("dialog" in self.sent or api.getbottargetposition() is not None
                 or api.getbotinterior() != 1 or api.getbotsyncstate() != "onfoot"
                 or self.pending_dialog(api.GetDialog())):
             return None
-        counter = cashier_marker(icons)
-        local = math.dist(position, MEDKIT_COUNTER) <= 6
-        if stage == "medkit_buy" and local and math.dist(position, counter) > 2:
-            return self._once("counter", lambda: api.MoveToCoord(
-                *counter, mode="walk", randomization=0, stop_on_dialog=True, completion_distance=1.0),
-                "Подход к списку товаров 24/7")
-
-        # Only the second visit uses a counter pickup. The first quest
-        # opens the list with /buy, even when model 1314 is streamed in.
-        if "shop" in self.sent:
-            if self.shop_opened_at is None or time.monotonic() - self.shop_opened_at < MENU_WAIT:
+        fresh = self.fresh_dialog
+        if stage == "repair_buy" and fresh:
+            # The callback arrived but the menu disappeared before selection.
+            # Give the live snapshot time to catch up before reopening.
+            if (time.monotonic() < fresh.shown_at + REPAIR_LIST_TIMEOUT
+                    or self.pending_dialog(api.GetDialog()) or self.fresh_dialog is not fresh):
                 return None
-        elif stage == "repair_buy" and math.dist(position, MEDKIT_COUNTER) <= 1.5:
-            pickup = shop_pickup(api, position)
-            if not self._shop_position(api, MEDKIT_COUNTER, 1.5):
+            self.shop_dialog_closed()
+        if stage == "repair_buy" and self.repair_requests:
+            now = time.monotonic()
+            # A small step at 496.764, only if the list has not opened yet.
+            if self.repair_step_at is not None and now >= self.repair_step_at:
+                self.repair_step_at = None
+                here = routes()["repair_buy.walk"]["points"][-1]
+                target = routes()["exit_second_shop.walk"]["points"][0]
+                if (standing_at(api, here, 0.18, inside=True) and current()
+                        and not self.fresh_dialog and not self.pending_dialog(api.GetDialog())):
+                    return self._once("cashier_step", lambda: api.MoveToCoord(
+                        *target, mode="walk", stop_on_dialog=True, randomization=0, coord_delay=0.2,
+                        accel_time=0, brake_time=0, completion_distance=0.05), "Шаг к кассе 24/7")
+            if now < self.repair_retry_at:
                 return None
-            if pickup is not None:
-                if (shop_pickup(api, api.getbotposition()) != pickup
-                        or not standing_at(api, MEDKIT_COUNTER, 1.5, inside=True)
-                        or self.pending_dialog(api.GetDialog()) or not current()):
-                    return None
-                self.shop_opened_at = time.monotonic()
-                return self._once("shop", lambda: api.SendPickup(pickup),
-                                  f"Открытие 24/7 у прилавка · ID {pickup}")
-
-        counters = [l["position"] for l in labels if isinstance(l, dict)
-                    and clean(l.get("text")) in ("список товаров введите /buy", "список товаров введите: /buy")
-                    and valid_point(l.get("position")) and math.dist(position, l["position"]) <= 15
-                    and (not local or math.dist(l["position"], MEDKIT_COUNTER) <= 2.5)]
-        if stage == "medkit_buy" and local:
-            target, radius = counter, 2.0
-        elif len(counters) == 1:
+            if len(self.repair_requests) >= REPAIR_OPEN_LIMIT:
+                status = f"24/7 · список не открылся после {len(self.repair_requests)} попыток · проверьте «Интерфейсы»"
+                if self.status != status:
+                    self.status = status
+                    return status
+                return None
+            if not at_cashier(api):
+                return None
+        if stage == "repair_buy":
+            return self._open_repair_list(api, current)
+        if "buy_command" in self.sent or (self.fresh_dialog and self.fresh_dialog.stage == stage):
+            return None
+        # Only the medkit visit uses /buy.
+        if math.dist(position, MEDKIT_COUNTER) <= 6:
+            target, radius, completion = cashier_marker(icons), 2.0, 1.0
+        else:
+            counters = [l["position"] for l in labels if isinstance(l, dict)
+                        and clean(l.get("text")) in ("список товаров введите /buy", "список товаров введите: /buy")
+                        and valid_point(l.get("position")) and math.dist(position, l["position"]) <= 15]
+            if len(counters) != 1:
+                self.status = "24/7 · ищу надпись «Список товаров» с /buy"
+                return None
             x, y, z = counters[0]
             if abs(position[2] - z) > 3:
                 return None
-            target, radius = (x, y, position[2]), 1.5
-        else:
-            self.status = "24/7 · ищу надпись «Список товаров» с /buy"
-            return None
+            target, radius, completion = (x, y, position[2]), 1.5, 0.6
         if math.dist(position, target) > radius:
+            if not current():
+                return None
             return self._once("counter", lambda: api.MoveToCoord(*target, mode="walk",
-                              randomization=0, stop_on_dialog=True, completion_distance=0.6),
+                              randomization=0, stop_on_dialog=True, completion_distance=completion),
                               "Подход к прилавку 24/7")
         if (self._shop_position(api, target, radius) and not self.pending_dialog(api.GetDialog())
+                and not (self.fresh_dialog and self.fresh_dialog.stage == stage)
                 and api.getbotinterior() == 1 and not self.disconnected and current()):
             return self._once("buy_command", lambda: api.sendchat("/buy"), "Открытие магазина 24/7")
 

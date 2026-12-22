@@ -7,6 +7,7 @@ from story_drive import POINTS, SlavaDrive
 from story_gps import GPSFeed
 from story_guard import MILESTONES, StoryGuard
 from story_interfaces import StoryMenus
+from story_routes import routes
 from story_shop import (FIRST_DOOR, MEDKIT_COUNTER, SHOP_EXIT, ShopVisit, at_cashier,
                         cashier_marker, shop_marker, shop_object, shop_parking)
 from story_transport import StoryTransport
@@ -151,10 +152,11 @@ class Visit(unittest.TestCase):
         self.api.getbotinterior.return_value = 0
         self.assertFalse(at_cashier(self.api))
 
-    def test_no_pickup_or_sign_uses_buy_only_at_first_counter(self):
-        for stage in ("medkit_buy", "medkit_buy", "repair_buy"):
+    def test_only_the_first_counter_uses_buy_without_pickup_or_sign(self):
+        for stage in ("medkit_buy", "medkit_buy", "repair_buy", "repair_buy"):
             self.actions.tick_shop(self.api, stage, [], MEDKIT_COUNTER, True)
         self.api.sendchat.assert_called_once_with("/buy")
+        self.api.pickup_interact.assert_called_once_with(18)
         self.api.SendPickup.assert_not_called()
 
     def test_first_counter_immediately_uses_buy_even_with_live_pickup(self):
@@ -164,17 +166,14 @@ class Visit(unittest.TestCase):
             self.api.sendchat.assert_called_once_with("/buy")
         self.api.SendPickup.assert_not_called()
 
-    def test_second_counter_can_fall_back_to_buy_with_a_sign(self):
+    def test_second_counter_uses_live_pickup_even_with_buy_sign(self):
         self.api.getallpickups.return_value = {14: pickup(MEDKIT_COUNTER, 1314)}
         labels = [dict(position=MEDKIT_COUNTER, text="Список товаров Введите /buy")]
-        with patch("time.monotonic") as now:
-            for now.return_value in (0, 1.9):
-                self.actions.tick_shop(self.api, "repair_buy", labels, MEDKIT_COUNTER, True)
+        for _ in range(3):
+            self.actions.tick_shop(self.api, "repair_buy", labels, MEDKIT_COUNTER, True)
+            self.api.SendPickup.assert_called_once_with(14)
             self.api.sendchat.assert_not_called()
-            for now.return_value in (2.0, 5.1):
-                self.actions.tick_shop(self.api, "repair_buy", labels, MEDKIT_COUNTER, True)
-        self.api.SendPickup.assert_called_once_with(14)
-        self.api.sendchat.assert_called_once_with("/buy")
+            self.api.pickup_interact.assert_not_called()
 
     def test_name_only_price_and_duplicate_rows(self):
         msg = dialog("1. Телефон\n2. {FF0000}Аптечка")
@@ -186,6 +185,34 @@ class Visit(unittest.TestCase):
             self.assertIsNone(dialog_choice("medkit_buy", dialog(body)), body)
         self.assertEqual(dialog_choice("repair_buy", dialog("Товары\nАптечка\nРемонтный набор", 5)),
                          dict(r=1, l=1))
+
+    def test_short_step_only_while_the_second_list_is_late(self):
+        here = routes()["repair_buy.walk"]["points"][-1]
+        self.api.getbotposition.return_value = here
+        with patch("time.monotonic", return_value=0) as now:
+            for now.return_value in (0, 1.13):
+                self.actions.tick_shop(self.api, "repair_buy", [], here, True)
+            self.api.MoveToCoord.assert_not_called()
+            for now.return_value in (1.14, 2, 4):
+                self.actions.tick_shop(self.api, "repair_buy", [], here, True)
+            self.api.pickup_interact.assert_called_once_with(18)
+            self.api.sendchat.assert_not_called()
+            self.api.MoveToCoord.assert_called_once()
+            self.assertEqual(list(self.api.MoveToCoord.call_args.args), routes()["exit_second_shop.walk"]["points"][0])
+            self.assertTrue(self.api.MoveToCoord.call_args.kwargs["stop_on_dialog"])
+
+    def test_repeated_timestamped_snapshot_cannot_block_exit_or_hide_a_new_menu(self):
+        menu = dict(dialog("Ремонтный набор\t790 руб"), updated_at=10)
+        with patch("time.monotonic", return_value=0) as now:
+            self.show_shop(menu)
+            now.return_value = 6
+            self.actions.tick_dialog(self.api, "repair_buy", menu)
+            self.api.SendDialogResponse.assert_called_once()
+            repeat = dict(menu, updated_at=20)
+            self.show_shop(repeat)
+            self.actions.enter("exit_second_shop")
+            self.assertFalse(self.actions.pending_dialog(repeat))
+            self.assertTrue(self.actions.pending_dialog(dict(repeat, dialog_info="Другой товар")))
 
     def test_medkit_hint_survives_task_change_and_repeated_opens(self):
         self.ui.enter("medkit_buy")
@@ -343,6 +370,11 @@ class Visit(unittest.TestCase):
             self.assertIsNone(self.ui.walk_to_car_at)
             self.assertFalse(self.ui.return_call)
 
+    def show_shop(self, menu, stage="repair_buy"):
+        self.api.GetDialog.return_value = menu
+        self.actions.shop_dialog_shown(stage, menu["dialog_id"], menu["dialog_style"], menu["dialog_title"],
+                                       menu["dialog_info"], menu["dialog_button1"], "", api=self.api)
+
     def test_reopened_second_shop_menu_can_be_identical(self):
         menu = dialog("1. Аптечка\t300 руб\n2. Ремонтный набор\t790 руб", 4)
         self.api.GetDialog.return_value = menu
@@ -351,21 +383,115 @@ class Visit(unittest.TestCase):
         self.assertFalse(self.actions.pending_dialog(menu))
         self.actions.tick_shop(self.api, "repair_buy", [
             {"text": "Список товаров Введите /buy", "position": MEDKIT_COUNTER}], MEDKIT_COUNTER, True)
-        self.api.sendchat.assert_called_once_with("/buy")
+        self.api.pickup_interact.assert_called_once_with(18)
+        self.api.sendchat.assert_not_called()
         self.assertFalse(self.actions.pending_dialog(menu))
-        for _ in range(2):
-            self.actions.shop_dialog_shown("repair_buy", 5, 4, "Магазин 24/7", menu["dialog_info"], "Купить", "")
-            self.actions.tick_dialog(self.api, "repair_buy", menu)
+        with patch("time.monotonic", return_value=0) as now:
+            self.show_shop(menu)
+            for now.return_value in (0, 4.99, 5, 5.62):
+                self.show_shop(menu)
+                self.actions.tick_dialog(self.api, "repair_buy", menu)
+                self.api.SendDialogResponse.assert_called_once_with(r=1, l=0)
+            self.assertIn("строка 2", self.actions.status)
+            for now.return_value in (5.63, 10, 20):
+                self.show_shop(menu)
+                self.actions.tick_dialog(self.api, "repair_buy", menu)
         self.assertEqual(self.api.SendDialogResponse.call_args_list, [call(r=1, l=0), call(r=1, l=1)])
 
-    def test_second_hint_waits_for_matching_close(self):
+    def test_early_list_waits_for_repair_task_and_uses_original_opening_time(self):
+        menu = dialog("Ремонтный набор\t790 руб")
+        with patch("time.monotonic", return_value=0) as now:
+            self.show_shop(menu, "enter_shop")
+            now.return_value = 5
+            self.actions.tick_dialog(self.api, "enter_shop", menu)
+            self.api.SendDialogResponse.assert_not_called()
+            self.actions.tick_shop(self.api, "repair_buy", [], MEDKIT_COUNTER, True)
+            self.api.sendchat.assert_not_called()
+            now.return_value = 5.63
+            self.actions.tick_dialog(self.api, "repair_buy", menu)
+        self.api.SendDialogResponse.assert_called_once_with(r=1, l=0)
+
+    def test_early_list_outside_or_away_from_cashier_is_not_a_purchase(self):
+        menu = dialog("Ремонтный набор")
+        with patch("time.monotonic", return_value=0) as now:
+            for interior, position in [(0, MEDKIT_COUNTER), (1, SHOP_EXIT)]:
+                self.api.getbotinterior.return_value = interior
+                self.api.getbotposition.return_value = position
+                self.show_shop(menu, "enter_shop")
+                now.return_value += 6
+                self.api.getbotinterior.return_value = 1
+                self.api.getbotposition.return_value = MEDKIT_COUNTER
+                self.actions.tick_dialog(self.api, "repair_buy", menu)
+        self.api.SendDialogResponse.assert_not_called()
+
+    def test_new_list_after_close_or_replacement_gets_its_own_delay(self):
+        menu = dialog("Ремонтный набор\t790 руб")
+        with patch("time.monotonic", return_value=0) as now:
+            self.show_shop(menu)
+            now.return_value = 5
+            self.actions.shop_dialog_closed()
+            now.return_value = 6
+            self.actions.tick_dialog(self.api, "repair_buy", menu)
+            self.show_shop(menu)
+            self.actions.tick_dialog(self.api, "repair_buy", menu)
+            now.return_value = 10
+            replacement = dialog("Аптечка\t300 руб\nРемонтный набор\t790 руб")
+            self.show_shop(replacement)
+            now.return_value = 15.62
+            self.actions.tick_dialog(self.api, "repair_buy", replacement)
+            self.api.SendDialogResponse.assert_not_called()
+            now.return_value = 15.63
+            self.actions.tick_dialog(self.api, "repair_buy", replacement)
+        self.api.SendDialogResponse.assert_called_once_with(r=1, l=1)
+
+    def test_repair_rechecks_shop_menu_task_and_manual_control(self):
+        menu = dialog("Ремонтный набор\t790 руб")
+        with patch("time.monotonic", return_value=0) as now:
+            self.show_shop(menu)
+            now.return_value = 6
+            self.api.getbotposition.return_value = SHOP_EXIT
+            self.actions.tick_dialog(self.api, "repair_buy", menu)
+            self.api.getbotposition.return_value = MEDKIT_COUNTER
+            self.api.getbotinterior.return_value = 0
+            self.actions.tick_dialog(self.api, "repair_buy", menu)
+            self.api.getbotinterior.return_value = 1
+            self.api.GetDialog.return_value = dict(menu, dialog_id=3)
+            self.actions.tick_dialog(self.api, "repair_buy", menu)
+            self.api.GetDialog.return_value = menu
+            self.actions.tick_dialog(self.api, "repair_buy", menu, current=lambda: False)
+            self.actions.answered_dialog = dict(menu)
+            self.actions.tick_dialog(self.api, "repair_buy", menu)
+        self.api.SendDialogResponse.assert_not_called()
+
+    def test_repair_close_during_last_check_cancels_purchase(self):
+        menu = dialog("Ремонтный набор\t790 руб")
+        with patch("time.monotonic", return_value=0) as now:
+            self.show_shop(menu)
+            now.return_value = 6
+            def close():
+                self.actions.shop_dialog_closed()
+                return True
+            self.actions.tick_dialog(self.api, "repair_buy", menu, current=close)
+        self.api.SendDialogResponse.assert_not_called()
+
+    def test_rejected_repair_purchase_never_retries(self):
+        menu = dialog("Ремонтный набор\t790 руб")
+        self.api.SendDialogResponse.return_value = False
+        with patch("time.monotonic", return_value=0) as now:
+            self.show_shop(menu)
+            for now.return_value in (6, 12, 24):
+                self.actions.tick_dialog(self.api, "repair_buy", menu)
+                self.show_shop(menu)
+        self.api.SendDialogResponse.assert_called_once_with(r=1, l=0)
+
+    def test_second_hint_waits_after_sending_even_with_an_early_close(self):
         self.ui.enter("repair_buy")
         with patch("time.monotonic", return_value=0) as now:
             self.event(87, o=1, id=24)
             self.ui.enter("exit_second_shop")
-            now.return_value = 2.9
+            now.return_value = 2.63
             self.assertIsNone(self.ui.next_prompt(1))
-            now.return_value = 3
+            now.return_value = 2.64
             guide = self.ui.next_prompt(1)
             self.ui.start_prompt(guide)
             guide.send(self.api)
@@ -375,6 +501,58 @@ class Visit(unittest.TestCase):
             self.assertIsNone(self.ui.next_prompt(1))
             self.event(87, c=1)
             self.assertFalse(self.ui.shop_guide_pending)
+            self.assertIsNotNone(self.ui.trip_wait())
+            now.return_value = 3.24
+            self.assertIsNone(self.ui.trip_wait())
+
+    def test_repair_hint_without_echo_releases_the_counter_after_one_successful_close(self):
+        self.ui.enter("repair_buy")
+        with patch("time.monotonic", return_value=0) as now:
+            self.event(87, o=1, id=24)
+            now.return_value = 2.64
+            guide = self.ui.next_prompt(1)
+            self.ui.start_prompt(guide)
+            self.assertTrue(guide.send(self.api))
+            self.ui.sent_prompt(guide)
+            self.event(87, o=1, id=24)
+            now.return_value = 3.22
+            self.assertTrue(self.ui.shop_guide_pending)
+            now.return_value = 3.24
+            self.assertFalse(self.ui.shop_guide_pending)
+            self.assertEqual(self.ui.stage, "repair_buy")
+            self.assertIsNone(self.ui.next_prompt(1))
+            self.ui.enter("exit_second_shop")
+            self.assertFalse(self.ui.shop_guide_pending)
+            self.assertIsNone(self.ui.trip_wait())
+            self.api.session.send_json.assert_called_once_with(87, {"c": 1}, packet_name="interface_tutorial_hint_close")
+
+    def test_failed_repair_hint_keeps_exit_blocked_after_task_change(self):
+        self.ui.enter("repair_buy")
+        with patch("time.monotonic", return_value=0) as now:
+            self.event(87, o=1, id=24)
+            now.return_value = 3
+            guide = self.ui.next_prompt(1)
+            self.ui.start_prompt(guide)
+            self.ui.failed_prompt(guide, "Ошибка")
+            self.ui.enter("exit_second_shop")
+            now.return_value = 10
+            self.assertIn("Ошибка", self.ui.trip_wait())
+            self.assertIsNone(self.ui.next_prompt(1))
+
+    def test_replacing_repair_hint_cancels_the_scheduled_close(self):
+        self.ui.enter("repair_buy")
+        with patch("time.monotonic", return_value=0) as now:
+            self.event(87, o=1, id=24)
+            self.event(87, o=1, id=2)
+            current = self.ui.next_prompt(1)
+            self.assertEqual(current.values, ("2", 0))
+            self.ui.start_prompt(current)
+            self.assertTrue(current.send(self.api))
+            self.ui.sent_prompt(current)
+            now.return_value = 5
+            self.assertIsNone(self.ui.next_prompt(1))
+            self.assertFalse(self.ui.shop_guide_pending)
+            self.api.session.send_json.assert_called_once_with(87, {"c": 1}, packet_name="interface_tutorial_guide_close")
 
     def test_second_entry_only_once_for_a_unique_authorized_pickup(self):
         visit = ShopVisit("enter_shop")

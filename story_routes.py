@@ -44,6 +44,21 @@ def routes():
     return legs
 
 
+def recorded_motion(distance, times, index, keys, max_step):
+    """Translate sampled times to MoveToCoord's metres per 200 ms sync.
+
+    Round cumulative times to avoid losing a fraction of a tick at every
+    waypoint. The samples already describe acceleration and braking.
+    """
+    end = round((times[index] - times[0]) / 0.2)
+    start = round((times[index - 1] - times[0]) / 0.2)
+    # Allow for the pinned engine's ±0.001 m fluctuation on the last tick.
+    step = min(max_step, distance / max(1, end - start) + 0.002)
+    return dict(coord_delay=step, accel_time=0, brake_time=0,
+                movement_keys_mode=f"always:{keys}",
+                movement_direction_control=(keys != 32, True, 0))
+
+
 def join_index(pos, points, door=False):
     """Join a local segment facing forward. Reject other floors and distant paths."""
     limit, height = 4, 1.6
@@ -83,6 +98,7 @@ class RecordedRoute:
         self.retries = 0
         self.goal = None
         self.awaiting_task = None
+        self.start_at = None
 
     def _stop_owned(self, api, movement):
         if movement is not None:
@@ -165,6 +181,7 @@ class RecordedRoute:
             self.transferred = False
             self.finish = self.status = self.goal = None
             self.retries = 0
+            self.start_at = None
         leg = routes().get(key)
         if not leg:
             return False
@@ -214,6 +231,12 @@ class RecordedRoute:
                     return True
                 return False
         self.goal = points[-1]
+        if self.index == 0 and leg.get("start_delay") and math.dist(pos, points[0]) <= 1:
+            if self.start_at is None:
+                self.start_at = self.clock() + leg["start_delay"]
+            if self.clock() < self.start_at:
+                self.status = "24/7 · пауза после смены интерьера"
+                return True
         if self.move_id is not None:
             distance = math.dist(pos, self.requested)
             if distance < self.best - 0.1:
@@ -244,7 +267,7 @@ class RecordedRoute:
             tolerance = 0.45
             if final:
                 tolerance = 0.18
-            if approach:
+            if approach and not (key == "exit_second_shop.walk" and self.index == 0):
                 tolerance = DOOR_TOLERANCE
             if distance > tolerance:
                 break
@@ -262,29 +285,27 @@ class RecordedRoute:
         self.requested = target
         self.tolerance = tolerance
         self.best, self.progress = distance, self.clock()
-        options = {}
-        if approach and key == "drive_shop.walk":
+        options = dict(coord_delay=0.5, accel_time=0.25, brake_time=0.12)
+        if "keys" in leg and self.index > 0:
+            options = recorded_motion(distance, leg["pcap_seconds"], self.index,
+                                      leg["keys"][self.index - 1], 2.25)
+        elif approach and key == "drive_shop.walk":
             # 200 ms per movement step. Slow down on the curb and at the door.
             options["movement_direction_control"] = (True, True, 0)
-            delay = 0.32 if self.index >= len(points) - 2 else 0.6
-        else:
+            options["coord_delay"] = 0.32 if self.index >= len(points) - 2 else 0.6
+        elif self.index > 0 and not last_step:
             # MoveToCoord measures metres per 200 ms sync tick. Derive a local
             # pace from adjacent samples and cap it at the client's normal pace.
-            delay = 0.5
-            if self.index > 0 and not last_step:
-                times = leg["pcap_seconds"]
-                dt = times[self.index] - times[self.index - 1]
-                if dt > 0:
-                    step = 0.2 * math.dist(points[self.index - 1], target) / dt
-                    delay = max(0.28, min(step, 0.82))
+            times = leg["pcap_seconds"]
+            dt = times[self.index] - times[self.index - 1]
+            if dt > 0:
+                step = 0.2 * math.dist(points[self.index - 1], target) / dt
+                options["coord_delay"] = max(0.28, min(step, 0.82))
         completion = 0.18
         if approach or final:
             completion = 0.05 if approach else 0.1
         self.move_id = api.MoveToCoord(*target, mode="walk", randomization=0,
-                                       coord_delay=delay,
-                                       accel_time=0.25, brake_time=0.12,
-                                       completion_distance=completion,
-                                       stop_on_dialog=True, **options)
+                                       completion_distance=completion, stop_on_dialog=True, **options)
         if type(self.move_id) is not int:
             self.move_id = None
             return self.fail(api, "движок отклонил движение")

@@ -17,7 +17,15 @@ SHOP_EXIT = (1544.0500488, 416.29599, 1001.039978)
 SHOP_EXITS = {"exit_shop", "exit_second_shop"}
 ENTRY_WAIT = 10
 EXIT_RETRY_DELAY = 1.2
-MENU_WAIT = 2.0
+# The row is highlighted locally. Only the Buy button sends a response.
+REPAIR_SELECT_DELAY = 5.0
+REPAIR_BUY_DELAY = 5.63
+# The recorded list arrived after 1.37 s. Reopen only on a missing list.
+REPAIR_LIST_TIMEOUT = 5.0
+REPAIR_OPEN_LIMIT = 3
+COUNTER_MODEL = 1314
+COUNTER_RADIUS = 0.8
+COUNTER_REACH = 1.5
 
 
 def parking_marker(goal):
@@ -60,12 +68,15 @@ def cashier_marker(icons):
 
 def shop_object(api, *, leaving):
     """Resolve both ID and position from one unambiguous current pickup."""
-    anchor, model, radius = (SHOP_EXIT, 19132, 2.0) if leaving else (MEDKIT_COUNTER, 1314, 0.8)
+    anchor, model, radius = (SHOP_EXIT, 19132, 2.0) if leaving else (MEDKIT_COUNTER, COUNTER_MODEL, COUNTER_RADIUS)
     return pickup_near(api, anchor, model, radius)
 
 
 def pickup_near(api, anchor, model, radius):
-    pickups = api.getallpickups()
+    return _unique_pickup(api.getallpickups(), anchor, model, radius)
+
+
+def _unique_pickup(pickups, anchor, model, radius):
     if not isinstance(pickups, dict):
         return None
     matches = []
@@ -78,6 +89,24 @@ def pickup_near(api, anchor, model, radius):
         if xyz and math.dist(xyz, anchor) <= radius:
             matches.append((key, xyz))
     return matches[0] if len(matches) == 1 else None
+
+
+def repair_counter(api):
+    """Return the live counter, or the context button only at an empty counter."""
+    pickups = api.getallpickups()
+    if not isinstance(pickups, dict):
+        return None
+    match = _unique_pickup(pickups, MEDKIT_COUNTER, COUNTER_MODEL, COUNTER_RADIUS)
+    if match is not None:
+        return match
+    # An empty stream is different from ambiguous or invalid nearby objects.
+    # Never use the context button to resolve competing points.
+    for row in pickups.values():
+        if isinstance(row, dict):
+            pos = point([row.get(axis) for axis in "xyz"])
+            if pos and math.dist(pos, MEDKIT_COUNTER) <= COUNTER_REACH:
+                return None
+    return None, MEDKIT_COUNTER
 
 
 def shop_pickup(api, pos, *, leaving=False):

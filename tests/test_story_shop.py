@@ -80,7 +80,7 @@ class ShopTests(unittest.TestCase):
         marker = (2310.50, -1911.68, 22.01)
         self.assertEqual(ShopVisit("drive_shop", position=drive[-1], goal=marker).door, marker)
 
-    def test_counter_needs_one_live_pickup_and_never_repeats(self):
+    def test_second_counter_uses_only_the_live_shop_pickup(self):
         position = (1547.72, 414.56, 1001.04)
         self.api.getbotsyncstate.return_value = "onfoot"
         self.api.getbotinterior.return_value = 1
@@ -511,7 +511,7 @@ class ShopTests(unittest.TestCase):
         self.assertIsNotNone(self.visit.arrived)
         self.api.setbotposition.assert_not_called()
 
-    def test_counter_and_exit_report_position_before_the_live_pickup(self):
+    def test_both_counters_and_exits_report_position_before_interaction(self):
         self.api.getbotsyncstate.return_value = "onfoot"
         self.api.getbotinterior.return_value = 1
         counter = (1547.13, 414.24, 1001.04)
@@ -537,23 +537,26 @@ class ShopTests(unittest.TestCase):
         self.api.pickup_interact.assert_not_called()
         self.api.sendchat.assert_called_once_with("/buy")
 
-    def test_pickup_disappears_during_sync_or_player_leaves(self):
+    def test_second_shop_rechecks_position_and_task_after_sync(self):
         pos = (1547.13, 414.24, 1001.04)
         self.api.getbotsyncstate.return_value = "onfoot"
         self.api.getbotinterior.return_value = 1
         self.api.getbotposition.return_value = pos
-        row = dict(model_id=1314, spawn_type=23, x=pos[0], y=pos[1], z=pos[2])
-        self.api.getallpickups.return_value = {5: row}
-        self.api.session.sync.send_player_sync.side_effect = self.api.getallpickups.return_value.clear
+        self.api.getallpickups.return_value = {87: dict(model_id=1314, spawn_type=23,
+                                                       x=pos[0], y=pos[1], z=pos[2])}
+        self.api.session.sync.send_player_sync.side_effect = lambda: setattr(
+            self.api.getbotposition, "return_value", self.door)
         actions = StoryActions()
         actions.tick_shop(self.api, "repair_buy", [], pos, True)
-        self.api.SendPickup.assert_not_called()
-        self.api.getallpickups.return_value = {87: row}
-        self.api.getbotposition.return_value = self.door
+        self.api.sendchat.assert_not_called()
+        self.api.session.sync.send_player_sync.side_effect = None
         actions.tick_shop(self.api, "repair_buy", [], pos, True)
-        self.api.SendPickup.assert_not_called()
         self.api.getbotposition.return_value = pos
+        actions.tick_shop(self.api, "repair_buy", [], pos, True, current=lambda: False)
+        self.api.sendchat.assert_not_called()
+        self.api.SendPickup.assert_not_called()
         actions.tick_shop(self.api, "repair_buy", [], pos, True)
+        self.api.sendchat.assert_not_called()
         self.api.SendPickup.assert_called_once_with(87)
 
     def test_exiting_on_marker_without_pickup_never_sends_an_arbitrary_id(self):

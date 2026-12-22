@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from story_actions import StoryActions, dialog_choice
-from story_drive import CALL_GATE_INDEX, GAPS, POINTS, SlavaDrive, ride_offer
+from story_drive import CALL_GATE_INDEX, DEPARTURE, GAPS, POINTS, SlavaDrive, ride_offer
 from story_gps import DRIVE_PATHS
 from story_guard import MILESTONES, OPTIONAL_TASKS, StoryGuard
 from story_interfaces import StoryMenus
@@ -104,6 +104,8 @@ class DriveTests(unittest.TestCase):
                         self.assertEqual(self.drive.snapshot(self.api.pos)["total"], len(path))
                         if key in ("first_shop", "styling"):
                             radius = 0.5 if key == "styling" and i == len(path)-1 else 1.5
+                        elif key == "arzamas" and i < len(DEPARTURE):
+                            radius = 0.1
                         else:
                             radius = (0.25 if i == len(path)-1 and key in
                                       ("fuel", "pull_out", "mine_park", "home_park") else 1.2)
@@ -241,6 +243,51 @@ class DriveTests(unittest.TestCase):
         self.api.pos = tuple(0.7*x + 0.3*y for x, y in zip(a, b))
         self.tick("drive_arzamas", checkpoint=POINTS["arzamas"][-1])
         self.assertEqual(self.api.target, b)
+
+    def test_departure_requires_call_and_driver_then_waits_for_the_road_task(self):
+        path = POINTS["arzamas"]
+        self.api.pos = path[0]
+        self.tick("enter_second_car")
+        self.api.seat["seat_id"] = 1
+        self.tick("enter_second_car", departing=True)
+        self.api.seat["seat_id"] = 0
+        self.tick("enter_second_car", departing=True, current=lambda: False)
+        self.assertFalse(self.api.moves)
+        for expected in path[1:len(DEPARTURE)]:
+            self.tick("enter_second_car", departing=True)
+            self.assertEqual(self.api.target, expected)
+            self.api.arrive()
+        self.tick("enter_second_car", departing=True)
+        self.assertIsNone(self.api.target)
+        self.tick("drive_arzamas")
+        self.assertEqual(self.api.target, path[len(DEPARTURE)])
+
+    def test_second_shop_call_has_one_answer_and_a_half_second_before_motion(self):
+        menus = StoryMenus()
+        menus.enter("enter_second_car")
+        call = dict(o=1, t=8, h="Дядя Слава", b="Ответить", s="Нажмите 'Ответить' для ответа на звонок дяди Славы.")
+        with patch("time.monotonic", return_value=0) as now:
+            menus.receive(65, call, Interfaces)
+            now.return_value = 2.56
+            menus.receive(65, call, Interfaces)
+            self.assertIsNone(menus.next_prompt(0))
+            now.return_value = 2.57
+            answer = menus.next_prompt(0)
+            menus.start_prompt(answer)
+            menus.sent_prompt(answer)
+            menus.receive(65, call, Interfaces)
+            self.assertIsNone(menus.next_prompt(0))
+            menus.receive(114, dict(o=1, t="Дядя Слава: Алло! Слушай, а как у тебя с деньгами?", d=7), Interfaces)
+            now.return_value = 3.06
+            self.assertFalse(menus.departing)
+            self.assertIsNotNone(menus.trip_wait())
+            now.return_value = 3.07
+            self.assertTrue(menus.departing)
+            self.assertIsNone(menus.trip_wait())
+            now.return_value = 9.58
+            self.assertEqual(menus.next_prompt(0).kind, "line")
+            menus.enter("drive_arzamas")
+            self.assertFalse(menus.departing)
 
     def test_early_hud_change_finishes_the_ramp_before_mine_road(self):
         self.api.pos = POINTS["arzamas"][-3]
@@ -520,6 +567,23 @@ class TransportTests(unittest.TestCase):
             self.enter()
         self.api.setbotvehicle.assert_called_once_with(23, seat_id=0, switch_state_after=3.16)
         self.assertEqual(self.transport.car, (23, 1))
+
+    def test_second_shop_boards_once_at_the_assigned_car_only(self):
+        self.actions.enter("enter_second_car")
+        self.api.pos = (2199.864, -1788.021, 21.797)
+        self.transport.parked_at = POINTS["arzamas"][0]
+        car = self.api.vehicles[17]
+        car.update(x=2204, y=-1786.375, z=20.982)
+        self.enter()
+        car.update(x=2199.491, model_id=99)
+        self.enter()
+        car.update(model_id=1)
+        self.enter(current=lambda: False)
+        self.api.setbotvehicle.assert_not_called()
+        self.assertIsNone(self.api.target)
+        self.enter()
+        self.enter()
+        self.api.setbotvehicle.assert_called_once_with(17, seat_id=0, switch_state_after=2.29)
 
     def test_freeze_interrupts_only_our_approach_then_resumes(self):
         self.enter()

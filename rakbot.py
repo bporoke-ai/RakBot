@@ -17,7 +17,7 @@ from zipfile import ZipFile
 from game_interaction import CONTEXT_INTERACTION, InteractionReply, nearby_interaction_points, sync_standing
 from transport_diagnostics import TutorialTransportDiagnostics
 from story_guard import StoryGuard, skip_label
-from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
+from story_actions import StoryActions, dialog_choice, foreman_answer, ITEM_TASKS, BUY_TASKS
 from story_interfaces import StoryMenus
 from story_transport import BOARDING, ENTER_CAR, StoryTransport
 from story_drive import SlavaDrive
@@ -225,7 +225,7 @@ def worker(profile, mode, tutorial=False):
     story_guard = StoryGuard(allow_kiosk_start=mode == "existing") if story_mode else None
     story_actions = StoryActions.load(levelup_story=story_mode) if tutorial else None
     transport = StoryTransport() if story_mode else None
-    recording = RecordedRoute() if story_mode else None
+    recording = RecordedRoute(clock=time.monotonic) if story_mode else None
     drive = SlavaDrive(clock=time.monotonic) if story_mode else None
     shop_visit = None
     if tutorial:
@@ -813,6 +813,7 @@ def worker(profile, mode, tutorial=False):
                 elif kiosk_run.closed:
                     tutorial_trace.append("Киоск · меню закрыто")
             if tutorial and interface_id == InterfaceID.DIALOG_MENU and data.get("c") == 1 and data.get("o") != 1:
+                story_actions.shop_dialog_closed()
                 last_dialog = api.GetDialog()
                 if isinstance(last_dialog, dict):
                     story_actions.answered_dialog = dict(last_dialog)
@@ -1249,12 +1250,19 @@ def worker(profile, mode, tutorial=False):
                 if value == -1:
                     sent = api.SendDialogResponse(r=0, i="")
                 elif style in (2, 4, 5) and type(value) is int and value >= 0:
+                    if (story_mode and menus.stage == "repair_buy"
+                            and dialog_choice("repair_buy", dialog) == {"r": 1, "l": value}):
+                        menus.before_repair_purchase()
                     sent = api.SendDialogResponse(r=1, l=value)
                 elif style == 0 and value == 0:
                     sent = api.SendDialogResponse(r=1, i="")
                 else:
                     raise ValueError("Этот тип ответа не поддержан")
                 if tutorial and sent:
+                    if story_mode and menus.stage == "repair_buy":
+                        story_actions.shop_dialog_closed(manual_dialog=dialog, row=value)
+                    else:
+                        story_actions.shop_dialog_closed()
                     story_actions.answered_dialog = dict(dialog)
                 result = "Ответ диалогу передан движку" if sent else "Ответ не отправлен"
             else:
@@ -1547,6 +1555,9 @@ def worker(profile, mode, tutorial=False):
                         and tutorial_walk_state != "manual_stage" and auth_state in ("authenticated", "submitted")):
                     with lock:
                         prompt = menus.next_prompt(bot.api.getbotinterior(), frozen=frozen)
+                        if (prompt and prompt.kind == "call" and menus.stage == "enter_second_car"
+                                and not transport.driving_assigned(bot.api)):
+                            prompt = None
                         if prompt:
                             menus.start_prompt(prompt)
                     if prompt and menus.prompts.get(prompt.kind) is prompt:
@@ -1691,6 +1702,7 @@ def worker(profile, mode, tutorial=False):
                                         and not menus.shop_error and not menus.shop_call_wait)
                         drive_busy = drive.tick(
                             bot.api, video_stage, can_move or awaiting_hud, driver, answered=menus.slava_answered,
+                            departing=menus.departing,
                             awaiting_hud=awaiting_hud,
                             parking=parking_goal, icons=drive_icons, checkpoint=road_checkpoint,
                             offer=ride_offer, current=current_drive)
@@ -1891,6 +1903,8 @@ def worker(profile, mode, tutorial=False):
                         def current_action():
                             return (action_stage == menus.stage and story_guard.allowed and bot.session.connected
                                     and not story_disconnected and not manual_control_pending()
+                                    and (action_stage != "repair_buy" or
+                                         (menus.menu is None and not menus.inventory_open and not menus.next_prompt()))
                                     and not (tutorial_npc or npc_keys or menus.shop_guide_pending or menus.shop_error))
 
                         if action_stage != menus.stage or not story_guard.allowed:
@@ -1904,7 +1918,7 @@ def worker(profile, mode, tutorial=False):
                                 else:
                                     action_note = story_actions.tick_dialog(
                                         action_api, action_stage, action_dialog, current=current_action,
-                                        station=menus.station)
+                                        station=menus.station, before_repair_buy=menus.before_repair_purchase)
                         elif action_npc:
                             if tutorial_walk_state == "npc_answered":
                                 story_actions.status = "Ответ отправлен, жду новое задание"
@@ -1947,8 +1961,13 @@ def worker(profile, mode, tutorial=False):
                                         and not manual_control_pending() and not menus.shop_guide_pending
                                         and not story_actions.pending_dialog(action_api.GetDialog()))
                                 elif recording.finish == "door" and action_stage in SHOP_EXITS and can_walk:
-                                    action_note = story_actions.tick_shop_exit(
-                                        action_api, action_stage, current=lambda: frozen is False and current_action())
+                                    if (action_stage == "exit_second_shop"
+                                            and recording.clock() - recording.arrived_at < 2.10):
+                                        # Stand on the marker first. A transfer cancels this door leg.
+                                        story_actions.status = "24/7 · у двери, жду выхода на улицу"
+                                    else:
+                                        action_note = story_actions.tick_shop_exit(
+                                            action_api, action_stage, current=lambda: frozen is False and current_action())
                                 elif recording.finish == "interact" and action_stage == "canister" and can_walk:
                                     action_note = story_actions.tick_pump(
                                         action_api, menus.station,
@@ -2011,6 +2030,10 @@ def worker(profile, mode, tutorial=False):
                                         and menus.inventory is action_inventory and menus.inventory_open == inventory_open
                                         and current_action() and not menus.next_prompt())
                                     medkit_ticked = action_stage == "medkit_use"
+                            elif (action_stage == "repair_buy" and recording.key == "repair_buy.walk"
+                                  and recording.finish == "handoff" and time.monotonic() - recording.arrived_at < 3.15):
+                                # Keep the recorded delay before interacting with the live counter.
+                                story_actions.status = "24/7 · у кассы, готовлюсь открыть список товаров"
                             elif action_stage in BUY_TASKS:
                                 action_note = story_actions.tick_shop(action_api, action_stage, action_labels,
                                     action_api.getbotposition(), action_frozen is False and action_api.getbotsyncstate() == "onfoot",

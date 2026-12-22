@@ -91,13 +91,18 @@ class TestRecordedRoute(unittest.TestCase):
         self.assertEqual(routes()["exit_shop.walk"]["points"], [list(MEDKIT_COUNTER), list(SHOP_EXIT)])
 
     def test_all_legs_in_order(self):
-        runner = RecordedRoute()
+        now = 0
+        runner = RecordedRoute(clock=lambda: now)
         for key, leg in routes().items():
             with self.subTest(key=key):
                 api = Client(key)
                 name, mode = key.split(".")
                 stage = "uniform" if name == "dig" else name
                 self.assertIn(stage, {m["id"] for m in MILESTONES})
+                if "start_delay" in leg:
+                    self.assertTrue(runner.tick(api, stage, True))
+                    self.assertIsNone(api.target)
+                    now += leg["start_delay"]
                 for _ in range(len(leg["points"]) + 1):
                     busy = runner.tick(api, stage, True, hired=name == "dig")
                     if runner.finish:
@@ -197,7 +202,8 @@ class TestRecordedRoute(unittest.TestCase):
             for interior_first in (True, False):
                 with self.subTest(stage=stage, boarding=boarding, interior_first=interior_first):
                     api = Client(stage + ".walk")
-                    runner = RecordedRoute()
+                    now = 0
+                    runner = RecordedRoute(clock=lambda: now)
                     runner.tick(api, stage, True)
                     self.assertIsNotNone(api.target)
                     outside = routes()[walk]["points"][0]
@@ -212,6 +218,13 @@ class TestRecordedRoute(unittest.TestCase):
                         if api.interior or api.pos != outside:
                             self.assertIsNone(api.target, "must wait for both position and world")
                     self.assertEqual(runner.key, walk)
+                    if stage == "exit_second_shop":
+                        self.assertIsNone(api.target)
+                        now = 2.781
+                        self.assertTrue(runner.tick(api, stage, True))
+                        self.assertIsNone(api.target)
+                        now = 2.782
+                        self.assertTrue(runner.tick(api, stage, True))
                     self.assertIsNotNone(api.target)
                     for _ in routes()[walk]["points"]:
                         api.arrive()
