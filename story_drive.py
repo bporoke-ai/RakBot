@@ -9,6 +9,7 @@ import math
 import time
 from pathlib import Path
 
+from slava_routes import segment_distance
 from story_gps import DRIVE_PATHS, point, route_snapshot
 from story_guard import task_key
 from story_routes import recorded_motion
@@ -36,7 +37,9 @@ DEPARTURE_LIMIT = VIDEO_SECONDS["arzamas"].index(378.55) + 1
 MINE_CALL_INDEX = VIDEO_SECONDS["arzamas"].index(394.55)
 MAX_RETRIES_WITHOUT_PROGRESS = 2
 RETRY_ROAD_DISTANCE = 3.0
+JOIN_DISTANCE = 8.0
 STALL_SECONDS = 6
+RETRY_INTERVAL = STALL_SECONDS / (MAX_RETRIES_WITHOUT_PROGRESS + 1)
 GAPS = {"home_road": "home_park"}
 INITIAL = {"first_shop", "styling"}
 PRECISE = {"fuel", "pull_out", "mine_road", "home_park"}
@@ -80,6 +83,10 @@ def nearby_goal(icons, key):
         return (*matches[0][:2], anchor[2])
 
 
+def reachable(pos, target):
+    return math.dist(pos, target) <= 36 and abs(pos[2] - target[2]) <= 4
+
+
 class SlavaDrive:
     def __init__(self, clock=time.monotonic):
         self.clock = clock
@@ -96,6 +103,7 @@ class SlavaDrive:
         self.requested_at = self.used_offer = None
         self.stopping = False
         self.parking_target = None
+        self.last_rejoin = None
 
     def stop(self, api):
         """Cancel only our own active command. Preserve the point across pauses."""
@@ -114,7 +122,10 @@ class SlavaDrive:
 
     def snapshot(self, position):
         if self.key:
-            return route_snapshot(self.key, POINTS[self.key], self.index, self.goal, position)
+            route = route_snapshot(self.key, POINTS[self.key], self.index, self.goal, position)
+            if self.last_rejoin:
+                route["rejoin"] = self.last_rejoin
+            return route
 
     def _select(self, pos):
         options = DRIVE_PATHS[self.stage]
@@ -132,7 +143,7 @@ class SlavaDrive:
             allowed = []
             for key in options:
                 distance, index = join_point(pos, POINTS[key])
-                if distance <= 8:
+                if distance <= JOIN_DISTANCE:
                     allowed.append((distance, key, index))
                 elif key == "fuel" and join_point(pos, (GARAGE, POINTS[key][0]))[0] <= 3:
                     # Some garages place the car back at the entrance.
@@ -142,6 +153,22 @@ class SlavaDrive:
             _, self.key, self.index = min(allowed, key=lambda match: match[0])
         self.goal = POINTS[self.key][-1]
         return True
+
+    def _displaced(self, pos, target):
+        """A position update can leave the old PyRakBR movement running."""
+        if self.key not in VIDEO_SECONDS:
+            return False
+        if self.move_id is not None:
+            # A local interruption with no active target has its own retry limit.
+            if target is None:
+                return not reachable(pos, self.requested)
+            return segment_distance(pos, self.origin, self.requested) > RETRY_ROAD_DISTANCE
+        if target is not None:
+            return False
+        # A pause can also hide a position change while we have no command.
+        path = POINTS[self.key]
+        i = min(self.index, len(path) - 1)
+        return segment_distance(pos, path[max(0, i - 1)], path[i]) > JOIN_DISTANCE
 
     def _move(self, api, pos, target, radius, label, tolerance, **motion):
         self.origin, self.requested, self.tolerance = pos, target, tolerance
@@ -163,7 +190,7 @@ class SlavaDrive:
         if self.key not in VIDEO_SECONDS:
             return self.fail(api, "точка маршрута не достигнута")
         number = self.index + 1
-        if join_point(pos, (self.origin, self.requested))[0] > RETRY_ROAD_DISTANCE:
+        if segment_distance(pos, self.origin, self.requested) > RETRY_ROAD_DISTANCE:
             return self.fail(api, f"машина вне участка дороги к точке {number}")
         if self.retries >= MAX_RETRIES_WITHOUT_PROGRESS or self.clock() - self.progress > STALL_SECONDS:
             return self.fail(api, f"точка {number} не достигнута, осталось {distance:.2f} м")
@@ -172,12 +199,26 @@ class SlavaDrive:
         self.retries += 1
         return self._send_move(api, f"{NAMES[self.key]} · продолжаю к точке {number} · осталось {distance:.2f} м")
 
+    def _watch_active(self, api, pos, distance, current):
+        stalled = self.clock() - self.progress
+        if stalled > STALL_SECONDS:
+            return self.fail(api, "нет движения к точке " + str(self.index + 1))
+        if (self.key in VIDEO_SECONDS and distance > self.tolerance
+                and self.retries < MAX_RETRIES_WITHOUT_PROGRESS
+                and stalled >= (self.retries + 1) * RETRY_INTERVAL):
+            # A command can remain active without producing a sync step. Share
+            # the retry budget with interruptions and keep the original deadline.
+            if self.stop(api) and point(api.getbotposition()) == pos:
+                return self._resume_leg(api, pos, distance, current)
+        return True
+
     def _checkpoint(self, api, pos, checkpoint):
         """QuestDrive fallback only before joining a later recorded road."""
         checkpoint = point(checkpoint)
         if (not checkpoint or math.dist(pos, checkpoint) > 40
                 or abs(pos[2] - checkpoint[2]) > 4 or checkpoint in self.sent_checkpoints):
-            self.status = "Машина · жду ближайший участок маршрута или контрольную точку"
+            self.status = ("Машина · после смены позиции жду координаты на дороге или контрольную точку"
+                           if self.last_rejoin else "Машина · жду ближайший участок маршрута или контрольную точку")
             return True
         self.sent_checkpoints.add(checkpoint)
         if math.dist(pos, checkpoint) <= 1.5:
@@ -302,16 +343,31 @@ class SlavaDrive:
                 if pos is None:
                     self.status = "Машина · жду подтверждения позиции после движения"
                     return True
+            elif not point(target) or math.dist(target, self.requested) > 0.1:
+                self.move_id = None
+                self.status = "Машина · жду завершения другого движения"
+                return True
+        if self._displaced(pos, target):
+            # Do this before the stall timer. Driving to the old target from
+            # a corrected position would cut across the bends and road heights.
+            previous = f"{NAMES[self.key]} · точка {min(self.index + 1, len(POINTS[self.key]))}"
+            stopped = self.stop(api)
+            self.key = self.goal = self.finish = None
+            self.index = 0
+            self.status = "Машина · позиция изменилась, проверяю маршрут"
+            if stopped is False or not current() or api.getbotinterior() != 0:
+                return True
+            target = api.getbottargetposition()
+            pos = point(api.getbotposition())
+            if target is not None or not pos:
+                return True
+            self.last_rejoin = f"Смена позиции · прежняя цель «{previous}» · XYZ {pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}"
+        if self.move_id is not None:
             distance = math.dist(pos, self.requested)
             if distance < self.best - 0.1:
                 self.best, self.progress, self.retries = distance, self.clock(), 0
             if target is not None:
-                if not point(target) or math.dist(target, self.requested) > 0.1:
-                    self.move_id = None
-                    self.status = "Машина · жду завершения другого движения"
-                elif self.clock() - self.progress > STALL_SECONDS:
-                    return self.fail(api, "нет движения к точке " + str(self.index + 1))
-                return True
+                return self._watch_active(api, pos, distance, current)
             self.move_id = None
             if distance > self.tolerance:
                 return self._resume_leg(api, pos, distance, current)
@@ -370,7 +426,7 @@ class SlavaDrive:
             origin = path[max(0, self.index - 1)]
             if join_point(pos, (origin, target))[0] > 18:
                 return self.fail(api, "машина покинула текущий участок дороги")
-        elif math.dist(pos, target) > 36 or abs(pos[2] - target[2]) > 4:
+        elif not reachable(pos, target):
             self.status = "Машина · жду возвращения на записанную дорогу"
             return True
         label = f"{NAMES[self.key]} · за рулём · точка {self.index + 1}/{len(path)}"

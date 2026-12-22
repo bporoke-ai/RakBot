@@ -9,6 +9,7 @@ from story_drive import (CALL_GATE_INDEX, DEPARTURE_LIMIT, DRIVE_KEYS, GAPS, MIN
 from story_gps import DRIVE_PATHS
 from story_guard import MILESTONES, OPTIONAL_TASKS, StoryGuard
 from story_interfaces import StoryMenus
+from story_log import format_story_log
 from story_styling import GARAGE
 from story_transport import StoryTransport
 
@@ -505,6 +506,107 @@ class DriveTests(unittest.TestCase):
         self.assertEqual(len(self.api.moves), 1)
         self.tick("drive_mine")
         self.assertEqual(self.api.target, POINTS["arzamas"][22])
+
+    def test_position_reset_during_point_55_rejoins_before_timeout(self):
+        road = POINTS["arzamas"]
+        self.api.pos = road[53]
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, road[54])
+        self.api.pos = (2310.70, -1761.04, 21.03)
+        self.now = 0.1
+        self.tick("drive_mine", checkpoint=road[54])
+        self.assertEqual(self.api.stops, [1])
+        self.assertEqual(self.api.target, road[21])
+        route = self.drive.snapshot(self.api.pos)
+        self.assertEqual(route["index"], 22)
+        log = format_story_log(1, {"online": True}, {"story_route": route}, True)
+        self.assertIn("точка 55", log)
+        self.assertIn("2310.70, -1761.04, 21.03", log)
+        self.assertIn("точка 22/86", log)
+        self.api.arrive()
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, road[22])
+
+    def test_correction_after_one_old_sync_or_pause_rejoins_both_mine_legs(self):
+        for state in ("active", "cleared", "paused"):
+            with self.subTest(state=state):
+                self.setUp()
+                self.api.pos = POINTS["mine_road"][53]
+                self.tick("drive_mine")
+                if state == "paused":
+                    self.tick("drive_mine", ready=False)
+                elif state == "cleared":
+                    self.api.target = None
+                self.api.pos = (2316.705, -1761.169, 21.094)
+                self.now = 6.1
+                self.tick("drive_mine")
+                self.assertFalse(self.drive.failed)
+                self.assertEqual(self.api.stops, [] if state == "cleared" else [1])
+                self.assertEqual(self.api.target, POINTS["arzamas"][22])
+                self.api.pos = POINTS["mine_road"][19]
+                self.tick("drive_mine")
+                self.assertEqual(self.api.target, POINTS["mine_road"][20])
+
+    def test_displaced_below_road_waits_for_a_valid_position_without_using_old_goal(self):
+        road = POINTS["arzamas"]
+        self.api.pos = road[53]
+        self.tick("drive_mine")
+        self.api.pos = (2490.86, -1764.92, 22.96)
+        self.now = 6.1
+        self.tick("drive_mine")
+        self.assertEqual(self.api.stops, [1])
+        self.assertIsNone(self.api.target)
+        self.assertFalse(self.drive.failed)
+        self.assertIsNone(self.drive.snapshot(self.api.pos))
+        self.api.pos = road[32]
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, road[33])
+
+    def test_rejoin_respects_other_movement_and_control_changes(self):
+        road = POINTS["arzamas"]
+        self.api.pos = road[53]
+        self.tick("drive_mine")
+        self.api.pos = road[21]
+        self.api.target = road[20]
+        self.tick("drive_mine")
+        self.assertFalse(self.api.stops)
+        self.assertEqual(self.api.target, road[20])
+        self.api.target = None
+        self.tick("drive_mine", ready=False)
+        self.assertIsNone(self.api.target)
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, road[22])
+        self.api.pos = road[53]
+        self.tick("drive_mine", current=Mock(side_effect=[True, False]))
+        self.assertIsNone(self.api.target)
+        self.assertEqual(self.api.stops, [2])
+
+    def test_stationary_active_mine_command_retries_before_the_original_deadline(self):
+        road = POINTS["arzamas"]
+        self.api.pos = road[53]
+        self.tick("drive_mine")
+        for when, attempts in ((1.9, 1), (2.1, 2), (3.9, 2), (4.1, 3), (5.9, 3)):
+            self.now = when
+            self.tick("drive_mine")
+            self.assertEqual(self.api.moves, [(road[54], 0.1)] * attempts)
+            self.assertFalse(self.drive.failed)
+        self.now = 6.1
+        self.tick("drive_mine")
+        self.assertTrue(self.drive.failed)
+        self.assertEqual(self.api.stops, [1, 2, 3])
+        self.assertIsNone(self.api.target)
+
+    def test_stationary_target_resumes_after_one_retry(self):
+        road = POINTS["mine_road"]
+        self.api.pos = road[53]
+        self.tick("drive_mine")
+        self.now = 2.1
+        self.tick("drive_mine")
+        self.assertEqual(self.api.stops, [1])
+        self.assertEqual(self.api.target, road[54])
+        self.api.arrive()
+        self.tick("drive_mine")
+        self.assertEqual(self.api.target, road[55])
 
     def test_mine_rejoin_requires_a_local_road_and_confirmed_driver(self):
         self.api.pos = (2265.53, -1760.67, 21.03)

@@ -30,9 +30,11 @@ SHOP_CALL_POINT = POINTS["first_shop"][CALL_GATE_INDEX]
 
 def check_movement(Bot):
     """Run actual movement steps, injecting only spawn, vehicle and world transfers."""
+    from core import logger
     from logic import movement
     from samp.sync import PlayerSyncScheduler
 
+    rakbot.configure_client_logging(logger)
     now = 100.0
     def clock():
         return now
@@ -130,33 +132,53 @@ def check_movement(Bot):
                     duration = VIDEO_SECONDS[key][-1] - VIDEO_SECONDS[key][0]
                     assert abs(now - started - duration) < .21, (key, now - started, duration)
 
+        def drive_to_mine(drive, start, *, interrupt=False):
+            for key, first in (("arzamas", start), ("mine_road", 1)):
+                for index in range(first, len(POINTS[key])):
+                    drive.tick(api, "drive_mine", True, True)
+                    assert not drive.failed and drive.key == key, (key, index, drive.status)
+                    target = POINTS[key][index]
+                    assert api.getbottargetposition() == target, (key, index, drive.status)
+                    for tick in range(6):
+                        step()
+                        if interrupt and key == "arzamas" and index == 22 and tick == 1:
+                            # Stop between sync updates at the second reported position.
+                            assert math.dist(api.getbotposition(), (2322.85, -1760.77, 21.08)) < 0.05
+                            stopped = player.coord_movement.handle_dialog("show_dialog")
+                            assert stopped and stopped["movement_id"] == drive.move_id
+                            assert api.getbottargetposition() is None
+                            drive.tick(api, "drive_mine", True, True)
+                            assert not drive.failed and drive.index == index, drive.status
+                            assert api.getbottargetposition() == target
+                            assert player.coord_movement.get_active()["coord_delay"] == stopped["coord_delay"]
+                        if api.getbottargetposition() is None:
+                            break
+                    assert math.dist(api.getbotposition(), target) <= 0.18, (key, index)
+            drive.tick(api, "drive_mine", True, True)
+            assert drive.finish == "wait" and api.getbottargetposition() is None
+
         # Stage 20 reported on the station road without an active movement,
         # checkpoint or previous call state. Follow every remaining bend.
         player.update_position(2265.53, -1760.67, 21.03)
         drive = SlavaDrive(clock=clock)
-        for key, start in (("arzamas", 18), ("mine_road", 1)):
-            for index in range(start, len(POINTS[key])):
-                drive.tick(api, "drive_mine", True, True)
-                assert not drive.failed and drive.key == key, (key, index, drive.status)
-                target = POINTS[key][index]
-                assert api.getbottargetposition() == target, (key, index, drive.status)
-                for tick in range(6):
-                    step()
-                    if key == "arzamas" and index == 22 and tick == 1:
-                        # Stop between sync updates at the second reported position.
-                        assert math.dist(api.getbotposition(), (2322.85, -1760.77, 21.08)) < 0.05
-                        stopped = player.coord_movement.handle_dialog("show_dialog")
-                        assert stopped and stopped["movement_id"] == drive.move_id
-                        assert api.getbottargetposition() is None
-                        drive.tick(api, "drive_mine", True, True)
-                        assert not drive.failed and drive.index == index, drive.status
-                        assert api.getbottargetposition() == target
-                        assert player.coord_movement.get_active()["coord_delay"] == stopped["coord_delay"]
-                    if api.getbottargetposition() is None:
-                        break
-                assert math.dist(api.getbotposition(), target) <= 0.18, (key, index)
+        drive_to_mine(drive, 18, interrupt=True)
+
+        # A vehicle correction does not clear PyRakBR's active movement. With
+        # the old goal, 30 syncs from here led to (2490.86, -1764.92, 22.96).
+        road = POINTS["arzamas"]
+        player.update_position(*road[53])
+        drive = SlavaDrive(clock=clock)
         drive.tick(api, "drive_mine", True, True)
-        assert drive.finish == "wait" and api.getbottargetposition() is None
+        old = drive.move_id
+        bot.session.players.process_packet({
+            "type": "rpc", "parsed_payload": dict(state="set_vehicle_pos", vehicle_id=17,
+                                                   x=2310.70, y=-1761.04, z=21.03)})
+        assert api.getbottargetposition() == road[54]
+        drive.tick(api, "drive_mine", True, True)
+        assert player.coord_movement.get_result(old)["status"] == "cancelled"
+        assert api.getbotposition() == (2310.70, -1761.04, 21.03)
+        assert api.getbottargetposition() == road[21]
+        drive_to_mine(drive, 21)
         print("PyRakBR movement OK", len(ROUTES), "spawns + alternate, kiosk,",
               len(routes()), "walks,", len(POINTS), "vehicle tracks + stage 20 recovery")
 

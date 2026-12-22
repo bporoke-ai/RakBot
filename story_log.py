@@ -24,6 +24,8 @@ def location_lines(details, stage):
     if pos:
         lines.append(f"Позиция · {coordinates(pos)} · интерьер {character.get('interior', '?')}")
     route = details.get("story_route") or {}
+    if route.get("rejoin"):
+        lines.append(clean(route["rejoin"]))
     goal = point(route.get("goal"))
     if goal:
         left = route.get("remaining")
