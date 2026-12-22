@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from story_actions import StoryActions, dialog_choice
-from story_drive import (CALL_GATE_INDEX, DEPARTURE_LIMIT, DRIVE_KEYS, GAPS, MINE_CALL_INDEX,
+from story_drive import (CALL_GATE_INDEX, DEPARTURE_LIMIT, DRIVE_KEYS, LANDINGS, RIDE_STOPS, MINE_CALL_INDEX,
                          POINTS, VIDEO_SECONDS, SlavaDrive, ride_offer)
 from story_gps import DRIVE_PATHS
 from story_guard import MILESTONES, OPTIONAL_TASKS, StoryGuard
@@ -14,7 +14,7 @@ from story_styling import GARAGE
 from story_transport import StoryTransport
 
 
-OFFER = dict(o=1, t=7, s=12, b=0, d=10, i="Хочешь пропустить поездку?", k="Да")
+OFFER = dict(o=1, t=5, s=71, b=0, d=10, i="Хочешь пропустить поездку?", k="Да")
 
 
 class Interfaces:
@@ -35,6 +35,8 @@ class Car:
         self.send_notification_response = Mock()
         self.setbotvehicle = Mock(return_value=True)
         self.vehicles = {}
+        self.session = Mock()
+        self.session.players.bot.get_velocity.return_value = (0, 0, 0)
 
     def is_connected(self):
         return self.connected
@@ -92,7 +94,7 @@ class DriveTests(unittest.TestCase):
 
     def test_exact_recorded_points_and_completion_radii(self):
         sizes = {"first_shop": 26, "styling": 32, "fuel": 77, "pull_out": 3, "arzamas": 86,
-                 "mine_road": 340, "home_road": 43, "home_park": 26}
+                 "mine_road": 351, "home_road": 85, "home_park": 26}
         self.assertEqual({k: len(v) for k, v in POINTS.items()}, sizes)
         self.assertEqual([k for names in DRIVE_PATHS.values() for k in names], list(POINTS))
         for stage, keys in DRIVE_PATHS.items():
@@ -102,6 +104,10 @@ class DriveTests(unittest.TestCase):
                     self.api = Car(path[0])
                     for i, expected in enumerate(path[1:], 1):
                         self.assertTrue(self.tick(stage, answered=True))
+                        if key == "mine_road" and i == RIDE_STOPS[key] + 1:
+                            self.assertIsNone(self.api.target)
+                            self.now += 2
+                            self.tick(stage)
                         self.assertEqual(self.api.target, expected, (self.drive.status, i))
                         self.assertEqual(self.drive.snapshot(self.api.pos)["index"], i + 1)
                         self.assertEqual(self.drive.snapshot(self.api.pos)["total"], len(path))
@@ -438,6 +444,9 @@ class DriveTests(unittest.TestCase):
         self.api.pos = road[0]
         for start, end in zip(road, road[1:]):
             self.tick("drive_mine")
+            if start == POINTS["mine_road"][RIDE_STOPS["mine_road"]]:
+                self.now += 2
+                self.tick("drive_mine")
             self.assertEqual(self.api.target, end)
             midpoint = tuple((a + b) / 2 for a, b in zip(start, end))
             for stop in (start, start, midpoint):
@@ -647,45 +656,47 @@ class DriveTests(unittest.TestCase):
 
 
 class TransferTests(unittest.TestCase):
-    def begin(self, key="home_road", pos=None):
+    def begin(self, key="home_road", offset=0):
         self.now = 1
-        self.api = Car(pos or POINTS[key][-3])
+        self.api = Car(POINTS[key][RIDE_STOPS[key] + offset])
         self.drive = SlavaDrive(clock=lambda: self.now)
-        self.stage = "return_final"
-        self.tick()
+        self.stage = "drive_mine" if key == "mine_road" else "return_final"
         self.offer = ride_offer(OFFER, self.now)
 
     def tick(self, offer=None, ready=True, driver=True, current=lambda: True):
         return self.drive.tick(self.api, self.stage, ready, driver, offer=offer, current=current)
 
     def test_exact_offer_with_no_pricing_or_quest_skip(self):
-        for change in ({"k": "Нет"}, {"o": 0}, {"s": False}, {"price": 0}, {"price": 1}, {"b": -1},
+        for change in ({"t": 7}, {"s": 72}, {"b": 1}, {"k": "Нет"}, {"o": 0}, {"s": False}, {"price": 0}, {"price": 1}, {"b": -1},
                        {"i": "Пропустить задание?"}, {"d": 0}, {"d": 61}, {"t": 256}, {"cost": 1},
                        {"b": 256}, {"s": 2**31}, {"k": "Купить"}, {"c": 1}, {"o": True}):
             self.assertIsNone(ride_offer({**OFFER, **change}, 1), change)
-        self.assertEqual(ride_offer(OFFER, 1), (11, 7, 12, 0))
+        self.assertEqual(ride_offer(OFFER, 1), (11, 71, 0))
 
-    def test_offer_already_visible_when_rejoining_end_of_road(self):
-        for key in GAPS:
+    def test_both_offers_finish_braking_then_require_one_second_at_rest(self):
+        for key, (after, landing) in LANDINGS.items():
             with self.subTest(key=key):
-                self.now = 1
-                self.stage = "return_final"
-                self.api = Car(POINTS[key][-3])
-                self.drive = SlavaDrive(clock=lambda: self.now)
-                self.tick(ride_offer(OFFER, self.now))
-                self.api.send_notification_response.assert_called_once()
-                self.assertFalse(self.api.moves)
-
-    def test_duplicate_offer_requires_driver_back_on_the_far_side(self):
-        for key, after in GAPS.items():
-            with self.subTest(key=key):
-                self.begin(key)
+                self.begin(key, -3)
+                for i in range(RIDE_STOPS[key] - 2, RIDE_STOPS[key] + 1):
+                    self.tick(self.offer)
+                    self.assertEqual(self.api.target, POINTS[key][i])
+                    self.assertEqual(self.drive.motion["movement_keys_mode"], "always:32")
+                    self.now += 0.5
+                    self.tick(self.offer)
+                    self.api.session.send_json.assert_not_called()
+                    self.api.arrive()
                 self.tick(self.offer)
-                self.assertEqual(self.api.stops, [1])
+                self.now += 0.99
+                self.tick(self.offer)
+                self.api.session.send_json.assert_not_called()
                 self.assertIsNone(self.api.target)
-                self.now = 4
+                self.now += 0.02
+                self.tick(self.offer)
+                self.api.session.send_json.assert_called_once_with(
+                    13, {"b": 0, "s": 71, "t": 0}, packet_name="interface_notification_response")
+                self.api.send_notification_response.assert_not_called()
                 self.tick(ride_offer(OFFER, self.now))
-                self.api.pos = POINTS[after][0]
+                self.api.pos = POINTS[after][landing]
                 self.assertTrue(self.tick(driver=False))
                 self.tick(ready=False)
                 self.api.interior = 1
@@ -694,48 +705,74 @@ class TransferTests(unittest.TestCase):
                 self.api.interior = 0
                 self.tick()
                 self.assertEqual(self.drive.key, after)
-                self.assertEqual(self.api.target, POINTS[after][1])
-                self.api.send_notification_response.assert_called_once_with(
-                    notification_type=7, notification_s=12, button=0)
+                self.assertEqual(self.api.target, POINTS[after][landing+1])
+                self.api.session.send_json.assert_called_once()
 
-    def test_no_offer_means_no_skip_or_move_across_gap(self):
-        for key, after in GAPS.items():
-            with self.subTest(key=key):
-                self.begin(key, POINTS[key][-1])
-                for _ in range(3):
-                    self.drive.tick(self.api, self.stage, True, True, checkpoint=POINTS[after][0])
+    def test_velocity_position_and_pause_restart_the_stop_timer(self):
+        for key in LANDINGS:
+            self.begin(key)
+            velocity = self.api.session.players.bot.get_velocity
+            velocity.return_value = (0, 0.01, 0)
+            self.tick(self.offer)
+            self.now = 3
+            self.tick(self.offer)
+            velocity.return_value = (0, 0, 0)
+            self.tick(self.offer)
+            self.now = 3.9
+            x, y, z = self.api.pos
+            self.api.pos = x + 0.04, y, z
+            self.tick(self.offer)
+            self.now = 4.1
+            self.tick(self.offer)
+            self.tick(self.offer, ready=False)
+            self.now = 5
+            self.tick(self.offer)
+            self.api.session.send_json.assert_not_called()
+            self.now = 6
+            self.tick(self.offer)
+            self.api.session.send_json.assert_called_once()
+
+    def test_no_offer_wait_at_home_and_keep_full_road_to_mine(self):
+        for key in LANDINGS:
+            self.begin(key)
+            self.tick()
+            self.now += 1.99
+            self.tick()
+            self.assertFalse(self.api.moves)
+            self.now += 0.1
+            self.tick()
+            if key == "mine_road":
+                self.assertEqual(self.api.target, POINTS[key][RIDE_STOPS[key]+1])
+            else:
                 self.assertFalse(self.api.moves)
-                self.api.send_notification_response.assert_not_called()
                 self.assertIn("предложение", self.drive.status)
-                self.api.pos = POINTS[after][0]
+                self.api.pos = POINTS["home_park"][0]
                 self.tick()
-                self.assertEqual(self.api.target, POINTS[after][1])
+                self.assertEqual(self.api.target, POINTS["home_park"][1])
+            self.api.session.send_json.assert_not_called()
 
     def test_ordinary_notification_close_expiry_and_task_change(self):
         menus = StoryMenus()
-        for stage in ("drive_shop", "drive_arzamas", "drive_mine", "enter_mine", "gift"):
+        for stage in ("drive_shop", "drive_arzamas", "enter_mine", "gift"):
             menus.enter(stage)
             menus.receive(13, OFFER, Interfaces)
             self.assertIsNone(menus.ride_offer)
-        menus.enter("return_final")
-        menus.receive(13, OFFER, Interfaces)
-        self.assertIsNotNone(menus.ride_offer)
-        menus.receive(13, {"c": 1}, Interfaces)
-        self.assertIsNone(menus.ride_offer)
-        menus.receive(13, OFFER, Interfaces)
-        menus.enter("enter_mine")
-        self.assertIsNone(menus.ride_offer)
-        self.begin()
-        self.api.pos = tuple((x+y)/2 for x, y in zip(self.api.pos, self.api.target))
-        self.now = 11
-        self.tick(self.offer)
-        self.api.send_notification_response.assert_not_called()
-        self.assertFalse(self.api.stops)
+        for stage in ("drive_mine", "return_final"):
+            menus.enter(stage)
+            menus.receive(13, OFFER, Interfaces)
+            self.assertIsNotNone(menus.ride_offer)
+            menus.receive(13, {"c": 1}, Interfaces)
+            self.assertIsNone(menus.ride_offer)
+            menus.receive(13, OFFER, Interfaces)
+            menus.enter("enter_mine")
+            self.assertIsNone(menus.ride_offer)
 
     def test_no_response_on_stale_far_or_replaced_motion(self):
-        for case in ("far", "elsewhere", "unrelated", "disconnected", "changed"):
+        for case in ("far", "elsewhere", "unrelated", "disconnected", "changed", "expired", "closed", "moving"):
             with self.subTest(case=case):
                 self.begin()
+                self.tick(self.offer)
+                self.now = 2
                 if case == "far":
                     self.api.pos = POINTS["home_road"][0]
                 elif case == "elsewhere":
@@ -745,57 +782,38 @@ class TransferTests(unittest.TestCase):
                     self.api.target = (0, 0, 0)
                 elif case == "disconnected":
                     self.api.connected = False
-                self.tick(self.offer, current=lambda: case != "changed")
-                self.api.send_notification_response.assert_not_called()
-                if case != "changed":
-                    self.assertFalse(self.api.stops)
-                self.assertEqual(len(self.api.moves), 1)
+                elif case == "expired":
+                    self.now = 11
+                elif case == "moving":
+                    self.api.session.players.bot.get_velocity.side_effect = [(0, 0, 0), (0.01, 0, 0)]
+                self.tick(None if case == "closed" else self.offer, current=lambda: case != "changed")
+                self.api.session.send_json.assert_not_called()
+                self.assertFalse(self.api.stops)
 
-    def test_mine_road_ignores_offer_even_at_old_transfer_and_parking(self):
-        self.stage = "drive_mine"
-        for pos in ((2752.92, -1251.14, 32.78), POINTS["mine_road"][-2]):
-            self.api = Car(pos)
-            self.drive = SlavaDrive(clock=lambda: 1)
-            self.tick(ride_offer(OFFER, 1))
-            self.assertIsNotNone(self.api.target)
-            self.api.arrive()
-            self.tick(ride_offer(OFFER, 1))
-            self.assertFalse(self.api.stops)
-            self.api.send_notification_response.assert_not_called()
+    def test_rejoin_past_the_bridge_stop_cannot_use_an_old_banner(self):
+        self.begin("mine_road")
+        x, y, z = self.api.pos
+        self.api.pos = (x, y + 5, z)
+        self.tick(self.offer)
+        self.assertEqual(self.api.target, POINTS["mine_road"][RIDE_STOPS["mine_road"]+1])
+        self.api.session.send_json.assert_not_called()
 
-    def test_async_stop_at_recorded_offer_on_way_home(self):
-        self.begin(pos=(2715.13, 1899.55, 15.18))
-        self.api.StopMoveToCoord = Mock(return_value=True)
-        self.tick(self.offer)
-        self.tick(self.offer)
-        self.api.StopMoveToCoord.assert_called_once_with(movement_id=1)
-        self.api.send_notification_response.assert_not_called()
-        self.api.target = None
-        self.tick(self.offer)
-        self.api.send_notification_response.assert_called_once()
-
-    def test_stop_rejected_or_offer_closed_while_stopping(self):
-        for reject in (False, True):
-            with self.subTest(reject=reject):
-                self.begin()
-                self.api.StopMoveToCoord = Mock(return_value=not reject)
+    def test_rejection_and_timeout_do_not_repeat_or_advance(self):
+        for key in LANDINGS:
+            for reject in (False, True):
+                self.begin(key)
+                self.api.session.send_json.return_value = not reject
                 self.tick(self.offer)
-                self.api.target = None
-                self.tick()
+                self.now += 1
+                self.tick(self.offer)
                 self.assertEqual(self.drive.failed, reject)
+                self.now += 15
+                self.tick(self.offer)
+                self.tick(self.offer)
+                self.assertTrue(self.drive.failed)
+                self.assertIn("отклонён" if reject else "15 с", self.drive.status)
                 self.assertIsNone(self.api.target)
-                self.api.send_notification_response.assert_not_called()
-
-    def test_timeout_does_not_repeat_or_advance(self):
-        self.begin()
-        self.tick(self.offer)
-        self.now = 16
-        self.tick(self.offer)
-        self.tick(self.offer)
-        self.assertTrue(self.drive.failed)
-        self.assertIn("15 с", self.drive.status)
-        self.assertIsNone(self.api.target)
-        self.api.send_notification_response.assert_called_once()
+                self.api.session.send_json.assert_called_once()
 
 
 class TransportTests(unittest.TestCase):

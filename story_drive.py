@@ -21,7 +21,7 @@ def _load_tracks():
     points, seconds, keys = {}, {}, {}
     with Path(__file__).with_suffix(".json").open(encoding="utf-8") as source:
         for key, path in json.load(source).items():
-            if key in ("arzamas", "mine_road"):
+            if key in ("arzamas", "mine_road", "home_road"):
                 points[key] = tuple((x, y, z) for x, y, z, _, _ in path)
                 seconds[key] = tuple(row[3] for row in path)
                 keys[key] = tuple(row[4] for row in path)
@@ -40,7 +40,17 @@ RETRY_ROAD_DISTANCE = 3.0
 JOIN_DISTANCE = 8.0
 STALL_SECONDS = 6
 RETRY_INTERVAL = STALL_SECONDS / (MAX_RETRIES_WITHOUT_PROGRESS + 1)
-GAPS = {"home_road": "home_park"}
+# Car sync from 22 December. The bridge has a continuous fallback road.
+RIDE_STOPS = {
+    "mine_road": POINTS["mine_road"].index((2754.10, -1204.45, 32.79)),
+    "home_road": len(POINTS["home_road"]) - 1,
+}
+LANDINGS = {
+    "mine_road": ("mine_road", POINTS["mine_road"].index((2433.94, 1704.53, 13.10))),
+    "home_road": ("home_park", 0),
+}
+STOP_SECONDS = 1.0
+BRIDGE_WAIT = 2.0
 INITIAL = {"first_shop", "styling"}
 PRECISE = {"fuel", "pull_out", "mine_road", "home_park"}
 NAMES = {
@@ -57,10 +67,10 @@ def ride_offer(data, now):
             or task_key(data["i"]) != "хочешь пропустить поездку?"
             or task_key(data["k"]) != "да"
             or not all(type(data[k]) is int for k in ("o", "t", "s", "b", "d"))
-            or data["o"] != 1 or not 1 <= data["d"] <= 60 or not 0 <= data["t"] <= 255
-            or not 0 <= data["s"] <= 2147483647 or not 0 <= data["b"] <= 255):
+            or data["o"] != 1 or not 1 <= data["d"] <= 60
+            or (data["t"], data["s"], data["b"]) != (5, 71, 0)):
         return None
-    return now + min(10, data["d"]), data["t"], data["s"], data["b"]
+    return now + min(10, data["d"]), data["s"], data["b"]
 
 
 def join_point(pos, path):
@@ -100,8 +110,9 @@ class SlavaDrive:
         self.goal = self.finish = self.status = None
         self.failed = False
         self.sent_checkpoints = set()
-        self.requested_at = self.used_offer = None
-        self.stopping = False
+        self.requested_at = None
+        self.still_since = self.still_pos = None
+        self.ride_done = False
         self.parking_target = None
         self.last_rejoin = None
 
@@ -226,54 +237,53 @@ class SlavaDrive:
             return True
         return self._move(api, pos, checkpoint, 1.5, "Машина · к контрольной точке", 3)
 
-    def _transfer(self, api, pos, offer, current):
-        """Only a confirmed server position change bridges the gap on the way home."""
-        next_key = GAPS[self.key]
-        if math.dist(pos, POINTS[next_key][0]) <= 8:
-            self.stop(api)
-            self.requested_at = None
-            self.key, self.index, self.goal = next_key, 0, POINTS[next_key][-1]
-            return False
+    def _wait_for_ride(self, api, pos, offer, current):
+        """The recorded braking legs run to completion even if the banner is already visible."""
         now = self.clock()
-        if self.requested_at is not None:
-            self.status = "Машина · жду подтверждения переноса от сервера"
+        stop = POINTS[self.key][RIDE_STOPS[self.key]]
+        if math.dist(pos, stop) > 0.3:
+            # Projection just past the bridge stop must not strand the driver.
+            self.still_since = None
+            if self.key == "mine_road":
+                self.ride_done = True
+                return False
+            self.index = RIDE_STOPS[self.key]
+            return False
+        if (api.getbottargetposition() is not None
+                or point(api.session.players.bot.get_velocity()) != (0, 0, 0)):
+            self.still_since = None
+            self.status = "Машина · жду полной остановки перед пропуском поездки"
             return True
-        path = POINTS[self.key]
-        if (not offer or offer == self.used_offer or now >= offer[0] or math.dist(pos, path[-1]) > 75
-                or join_point(pos, path)[0] > 8 or not api.is_connected()):
-            self.used_offer = offer
-            if self.stopping:
-                self.status = "Машина · жду новое предложение пропустить поездку"
-            return self.stopping
-        target = api.getbottargetposition()
-        if target is not None:
-            if not self.stopping:
-                if self.move_id is None or not point(target) or math.dist(target, self.requested) > 0.1:
-                    self.used_offer = offer
-                    return False
-                self.stopping = True
-                if self.stop(api) is False:
-                    return self.fail(api, "не удалось остановиться перед пропуском поездки")
-            if api.getbottargetposition() is not None:
-                self.status = "Машина · жду остановки перед пропуском поездки"
-                return True
-        if not current() or not api.is_connected() or api.getbotinterior() != 0:
+        if self.still_since is None or math.dist(pos, self.still_pos) > 0.01:
+            self.still_since, self.still_pos = now, pos
+        elapsed = now - self.still_since
+        if not offer or now >= offer[0]:
+            if self.key == "mine_road" and elapsed >= BRIDGE_WAIT:
+                self.ride_done = True
+                self.still_since = None
+                return False
+            self.status = "Машина · жду предложение пропустить поездку"
             return True
-        self.stopping = False
-        self.used_offer = offer
-        _, kind, notification, button = offer
-        self.move_id = None
+        self.status = "Машина · проверяю полную остановку перед ответом «Да»"
+        if elapsed < STOP_SECONDS or not current() or not api.is_connected() or api.getbotinterior() != 0:
+            return True
+        if (self.clock() >= offer[0] or api.getbottargetposition() is not None
+                or point(api.getbotposition()) != pos
+                or point(api.session.players.bot.get_velocity()) != (0, 0, 0)):
+            self.still_since = None
+            return True
+        _, notification, button = offer
         self.requested_at = now
-        sent = api.send_notification_response(notification_type=kind, notification_s=notification, button=button)
+        # Both captured answers use t=0 and omit c, unlike the generic
+        # send_notification_response helper which would echo t=5 and add c.
+        sent = api.session.send_json(13, {"b": button, "s": notification, "t": 0},
+                                     packet_name="interface_notification_response")
         if sent is False:
             return self.fail(api, "ответ на предложение поездки отклонён")
-        self.status = "Машина · выбран пропуск поездки, жду перенос"
+        self.status = "Машина · нажал «Да» после остановки, жду перенос"
         return True
 
     def _arrive(self, api, pos, parking):
-        if self.key in GAPS:
-            self.status = "Машина · жду предложение пропустить поездку или перенос от сервера"
-            return True
         if self.key == "first_shop":
             # The live pin can replace the parking bay only after point 26.
             if (point(parking) and parking != self.parking_target and math.dist(pos, parking) <= 15
@@ -314,6 +324,7 @@ class SlavaDrive:
             return self.fail(api, "за 15 с сервер не подтвердил перенос после пропуска поездки")
         pos = point(api.getbotposition())
         if not ready or not driver or api.getbotinterior() != 0 or not pos:
+            self.still_since = None
             self.stop(api)
             if self.requested_at is not None:
                 self.status = "Машина · жду переноса и подтверждения водительского места"
@@ -321,6 +332,7 @@ class SlavaDrive:
             self.status = "Машина · жду управления и подтверждения позиции водителя"
             return False
         if not current():
+            self.still_since = None
             self.stop(api)
             return True
         # RakSAMP lets an already confirmed drive finish the current leg while
@@ -328,13 +340,20 @@ class SlavaDrive:
         if self.key == "first_shop" and awaiting_hud and answered:
             self.status = "24/7 · жду возвращения задания после звонка Славы"
             return True
-        # A fresh offer may be delivered together with the task/driver update.
-        if (offer and self.key is None and self.move_id is None
-                and DRIVE_PATHS[stage][0] in GAPS):
-            self._select(pos)
-        if self.key in GAPS and self._transfer(api, pos, offer, current):
-            return True
         target = api.getbottargetposition()
+        if self.requested_at is not None:
+            # Never drive across the gap, even if a checkpoint or a position
+            # correction arrives while the server is processing the response.
+            key, landing = LANDINGS[self.key]
+            if target is not None or math.dist(pos, POINTS[key][landing]) > JOIN_DISTANCE:
+                self.status = "Машина · жду подтверждения переноса от сервера"
+                return True
+            self.requested_at = self.still_since = None
+            self.key, self.index, self.goal = key, landing, POINTS[key][-1]
+            self.ride_done = True
+            self.last_rejoin = "Сервер подтвердил перенос · " + NAMES[key]
+        if target is not None:
+            self.still_since = None
         if self.move_id is not None:
             if target is None:
                 # The sync thread can finish between the position and target reads.
@@ -352,6 +371,7 @@ class SlavaDrive:
             # a corrected position would cut across the bends and road heights.
             previous = f"{NAMES[self.key]} · точка {min(self.index + 1, len(POINTS[self.key]))}"
             stopped = self.stop(api)
+            self.still_since = None
             self.key = self.goal = self.finish = None
             self.index = 0
             self.status = "Машина · позиция изменилась, проверяю маршрут"
@@ -387,6 +407,9 @@ class SlavaDrive:
                 and math.dist(parking, GARAGE) <= 12):
             self.goal = parking
         while True:
+            if (self.key in RIDE_STOPS and self.index == RIDE_STOPS[self.key] + 1
+                    and not self.ride_done and self._wait_for_ride(api, pos, offer, current)):
+                return True
             if self.index >= len(path):
                 if self.key != "arzamas" or stage != "drive_mine":
                     return self._arrive(api, pos, parking)
@@ -434,9 +457,10 @@ class SlavaDrive:
             times = VIDEO_SECONDS[self.key]
             keys = DRIVE_KEYS[self.key][self.index]
             motion = recorded_motion(math.dist(pos, target), times, self.index, keys, 10.0)
-            if self.key == "arzamas" and times[self.index] <= 366.15:
+            if ((self.key == "arzamas" and times[self.index] <= 366.15)
+                    or (self.key == "home_road" and times[self.index] <= 258.5)):
                 # The car is still rolling backwards when the throttle comes on.
                 motion["movement_direction_control"] = (False, True, 0)
-                label = "Выезд с АЗС · задний ход"
+                label = ("Выезд с АЗС" if self.key == "arzamas" else "Выезд от шахты") + " · задний ход"
             return self._move(api, pos, target, radius, label, completion, randomization=0, **motion)
         return self._move(api, pos, target, radius, label, completion)

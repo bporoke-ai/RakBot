@@ -422,7 +422,7 @@ class StoryMenus:
                 elif not duration and stage not in ("drive_shop", "exit_shop"):
                     self.prompts.pop("line", None)
         elif interface == getattr(ids, "NOTIFICATION", None):
-            if self.stage == "return_final":
+            if self.stage in ("drive_mine", "return_final"):
                 self.ride_offer = ride_offer(data, time.monotonic())
             self._notice(data, closed)
 
