@@ -218,7 +218,8 @@ class StoryMenus:
         if self.stage in LATE_CALLS and self.call_deadline is not None:
             if time.monotonic() >= self.call_deadline:
                 return "Истекло время звонка Дяди Славы · жду задание игры"
-            if self.departing:
+            # Both calls after the repair kit continue while the car is moving.
+            if self.departing or (self.stage == "drive_arzamas" and self.slava_answered):
                 return None
             if self.line_counts.get(self.stage, 0) < len(LINES[self.stage]):
                 return "Разговор с Дядей Славой · жду следующую реплику"
@@ -421,7 +422,7 @@ class StoryMenus:
                 elif not duration and stage not in ("drive_shop", "exit_shop"):
                     self.prompts.pop("line", None)
         elif interface == getattr(ids, "NOTIFICATION", None):
-            if self.stage in ("drive_mine", "return_final"):
+            if self.stage == "return_final":
                 self.ride_offer = ride_offer(data, time.monotonic())
             self._notice(data, closed)
 

@@ -7,7 +7,7 @@ DRIVE_PATHS = {
     "drive_fuel": ("fuel",),
     "leave_fuel": ("pull_out",),
     "drive_arzamas": ("arzamas",),
-    "drive_mine": ("mine_road", "mine_park"),
+    "drive_mine": ("mine_road",),
     "return_final": ("home_road", "home_park"),
 }
 DRIVE_TASKS = frozenset(DRIVE_PATHS)

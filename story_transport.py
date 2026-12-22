@@ -12,7 +12,7 @@ BOARDING = ENTER_CAR | {"drive_style"}
 SHOP_RETURN = {"exit_shop", "enter_style_car", "drive_style"}
 PARKING_STOPS = {"drive_shop": "first_shop", "medkit_buy": "first_shop",
                  "leave_fuel": "pull_out", "canister": "pull_out",
-                 "enter_mine": "mine_park", "return_final": "home_park"}
+                 "enter_mine": "mine_road", "return_final": "home_park"}
 # Standing position at the parking prompt in the first recording.
 PARKING = (2747.40, -2424.43, 21.83)
 # First 24/7, PCAP 310.147 and 310.764. Offsets in the car's local

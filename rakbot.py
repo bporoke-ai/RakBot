@@ -1555,7 +1555,7 @@ def worker(profile, mode, tutorial=False):
                         and tutorial_walk_state != "manual_stage" and auth_state in ("authenticated", "submitted")):
                     with lock:
                         prompt = menus.next_prompt(bot.api.getbotinterior(), frozen=frozen)
-                        if (prompt and prompt.kind == "call" and menus.stage == "enter_second_car"
+                        if (prompt and prompt.kind == "call" and menus.stage in ("enter_second_car", "drive_arzamas")
                                 and not transport.driving_assigned(bot.api)):
                             prompt = None
                         if prompt:

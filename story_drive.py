@@ -1,4 +1,4 @@
-"""Vehicle tracks from blackhubadmin-pixel/raksamp f549209, adapted to RakBot.
+"""Vehicle tracks from raksamp and the recorded drive from the station to the mine.
 
 FirstShopDrive and StylingDrive start at their own parking bay. PathFollower
 joins later roads by projection. A gap between tracks is a server transfer,
@@ -11,23 +11,36 @@ from pathlib import Path
 
 from story_gps import DRIVE_PATHS, point, route_snapshot
 from story_guard import task_key
+from story_routes import recorded_motion
 from story_styling import GARAGE
 
 
-with Path(__file__).with_suffix(".json").open(encoding="utf-8") as source:
-    POINTS = {key: tuple(map(tuple, path)) for key, path in json.load(source).items()}
+def _load_tracks():
+    """Keep XYZ separate from the video time and keys for each incoming leg."""
+    points, seconds, keys = {}, {}, {}
+    with Path(__file__).with_suffix(".json").open(encoding="utf-8") as source:
+        for key, path in json.load(source).items():
+            if key in ("arzamas", "mine_road"):
+                points[key] = tuple((x, y, z) for x, y, z, _, _ in path)
+                seconds[key] = tuple(row[3] for row in path)
+                keys[key] = tuple(row[4] for row in path)
+            else:
+                points[key] = tuple(map(tuple, path))
+    return points, seconds, keys
 
+
+POINTS, VIDEO_SECONDS, DRIVE_KEYS = _load_tracks()
 CALL_GATE_INDEX = 21
-# RakBot can leave the station during Slava's call. Beyond point 13
-# the server must have assigned the Arzamas quest.
-DEPARTURE_LIMIT = 13
-GAPS = {"mine_road": "mine_park", "home_road": "home_park"}
+# Screen_Recording_20261220_194257.mp4. Only the server can advance a quest.
+DEPARTURE_LIMIT = VIDEO_SECONDS["arzamas"].index(378.55) + 1
+MINE_CALL_INDEX = VIDEO_SECONDS["arzamas"].index(394.55)
+GAPS = {"home_road": "home_park"}
 INITIAL = {"first_shop", "styling"}
-PRECISE = {"fuel", "pull_out", "mine_park", "home_park"}
+PRECISE = {"fuel", "pull_out", "mine_road", "home_park"}
 NAMES = {
     "first_shop": "24/7", "styling": "Стайлинг", "fuel": "АЗС",
-    "pull_out": "Отъезд от АЗС", "arzamas": "До звонка Славы",
-    "mine_road": "К шахте", "mine_park": "Парковка шахты",
+    "pull_out": "Отъезд от АЗС", "arzamas": "К развязке Арзамаса",
+    "mine_road": "К шахте",
     "home_road": "К Славе", "home_park": "Парковка у Славы",
 }
 
@@ -123,11 +136,11 @@ class SlavaDrive:
         self.goal = POINTS[self.key][-1]
         return True
 
-    def _move(self, api, pos, target, radius, label, tolerance):
+    def _move(self, api, pos, target, radius, label, tolerance, **motion):
         self.requested, self.tolerance = target, tolerance
         self.best, self.progress = math.dist(pos, target), self.clock()
         movement = api.MoveToCoord(*target, mode="vehicle", completion_distance=radius,
-                                   stop_on_dialog=True)
+                                   stop_on_dialog=True, **motion)
         if type(movement) is not int:
             return self.fail(api, "движок отклонил движение")
         self.move_id = movement
@@ -148,7 +161,7 @@ class SlavaDrive:
         return self._move(api, pos, checkpoint, 1.5, "Машина · к контрольной точке", 3)
 
     def _transfer(self, api, pos, offer, current):
-        """The only way over either gap is an observed server position change."""
+        """Only a confirmed server position change bridges the gap on the way home."""
         next_key = GAPS[self.key]
         if math.dist(pos, POINTS[next_key][0]) <= 8:
             self.stop(api)
@@ -205,7 +218,7 @@ class SlavaDrive:
         self.finish = "exit" if self.key in ("first_shop", "pull_out", "home_park") else "wait"
         self.status = NAMES[self.key] + " · " + {
             "styling": "жду перехода в гараж", "fuel": "жду меню заправки",
-            "arzamas": "жду звонка Славы", "mine_park": "жду задания войти в шахту",
+            "arzamas": "жду задания ехать к шахте", "mine_road": "жду задания войти в шахту",
         }.get(self.key, "остановка на парковке")
         return True
 
@@ -215,10 +228,14 @@ class SlavaDrive:
         early = stage == "enter_second_car" and departing
         if early:
             stage = "drive_arzamas"
-        if (stage == "drive_mine" and self.key == "arzamas" and not self.finish
-                and not self.failed):
-            # Keep the last turn if the server updates the caption on the ramp.
+        on_ramp = stage == "drive_mine" and self.key == "arzamas" and not self.finish and not self.failed
+        if on_ramp:
+            # The next caption clears the old call state while the car is turning.
             stage = "drive_arzamas"
+        if (stage == "enter_mine" and driver and self.key == "mine_road"
+                and self.index >= len(POINTS["mine_road"]) - 2 and not self.finish and not self.failed):
+            # The entrance task can appear as we cross the pin, before braking ends.
+            stage = "drive_mine"
         if stage != self.stage:
             self.stop(api)
             self._reset(stage)
@@ -287,11 +304,17 @@ class SlavaDrive:
             if self.key == "first_shop" and self.index > CALL_GATE_INDEX and not answered:
                 self.status = "24/7 · жду звонка Дяди Славы по пути к магазину"
                 return True
+            if self.key == "arzamas" and self.index > MINE_CALL_INDEX and not (answered or on_ramp):
+                self.status = "Развязка Арзамаса · жду звонка Дяди Славы о шахте"
+                return True
             last = self.index == len(path) - 1
             if last and self.key in PRECISE:
                 self.goal = nearby_goal(icons or {}, self.key) or path[-1]
             target = self.goal if last else path[self.index]
-            if self.key in INITIAL:
+            timed = self.key in VIDEO_SECONDS and self.index > 0
+            if timed:
+                tolerance, radius, completion = 0.18, 0.1, 0.18
+            elif self.key in INITIAL:
                 garage = last and self.key == "styling"
                 tolerance, radius, completion = (0.8, 0.5, 3) if garage else (2, 1.5, 3)
             else:
@@ -313,4 +336,13 @@ class SlavaDrive:
             self.status = "Машина · жду возвращения на записанную дорогу"
             return True
         label = f"{NAMES[self.key]} · за рулём · точка {self.index + 1}/{len(path)}"
+        if timed:
+            times = VIDEO_SECONDS[self.key]
+            keys = DRIVE_KEYS[self.key][self.index]
+            motion = recorded_motion(math.dist(pos, target), times, self.index, keys, 10.0)
+            if self.key == "arzamas" and times[self.index] <= 366.15:
+                # The car is still rolling backwards when the throttle comes on.
+                motion["movement_direction_control"] = (False, True, 0)
+                label = "Выезд с АЗС · задний ход"
+            return self._move(api, pos, target, radius, label, completion, randomization=0, **motion)
         return self._move(api, pos, target, radius, label, completion)

@@ -18,7 +18,8 @@ from slava_routes import ALTERNATE_SPAWN, ROUTES, SpawnApproach
 from story_kiosk import KioskRun, PATH
 from story_routes import INDOOR_LEGS, RecordedRoute, routes
 from story_guard import MILESTONES
-from story_drive import CALL_GATE_INDEX, GAPS, POINTS, SlavaDrive
+from story_drive import (CALL_GATE_INDEX, DRIVE_KEYS, GAPS, MINE_CALL_INDEX,
+                         POINTS, VIDEO_SECONDS, SlavaDrive)
 from story_gps import DRIVE_PATHS
 from story_shop import MEDKIT_COUNTER, SECOND_DOOR, SHOP_EXIT
 from story_station import PUMP
@@ -105,23 +106,29 @@ def check_movement(Bot):
             answered = False
             for key in legs:
                 path = POINTS[key]
+                started = now
+                gate = {"first_shop": CALL_GATE_INDEX, "arzamas": MINE_CALL_INDEX}.get(key)
                 if key in GAPS.values():
                     player.update_position(*path[0])
                 for _ in range(300 * len(path)):
                     drive.tick(api, stage, True, True, answered=answered)
                     assert not drive.failed, (key, drive.index, drive.status, api.getbotposition())
-                    if key == "first_shop" and drive.index > CALL_GATE_INDEX and not answered:
+                    if gate is not None and drive.index > gate and not answered:
                         assert api.getbottargetposition() is None
+                        assert math.dist(api.getbotposition(), path[gate]) < 0.18
                         answered = True
                         continue
                     if drive.finish or (key in GAPS and drive.index == len(path)):
                         break
                     assert api.getbottargetposition() == path[drive.index], (key, drive.status, api.getbotposition())
                     step()
-                    if key == "arzamas":
-                        assert not player.keys & 32, (drive.index, player.keys)
+                    if key in VIDEO_SECONDS and api.getbottargetposition() is not None:
+                        assert player.keys == DRIVE_KEYS[key][drive.index], (key, drive.index, player.keys)
                 assert drive.key == key and drive.index == len(path), (key, drive.status, drive.index)
                 assert math.dist(api.getbotposition(), path[-1]) <= 1.8, (key, api.getbotposition())
+                if key in VIDEO_SECONDS:
+                    duration = VIDEO_SECONDS[key][-1] - VIDEO_SECONDS[key][0]
+                    assert abs(now - started - duration) < .21, (key, now - started, duration)
         print("PyRakBR movement OK", len(ROUTES), "spawns + alternate, kiosk,",
               len(routes()), "walks,", len(POINTS), "vehicle tracks")
 
@@ -157,6 +164,7 @@ class StoryTrip:
         self.engine_commands = [] if early_boarding else ["/e"]
         self.guide_count = int(not early_boarding)
         self.rides = []
+        self.mine_offer = False
         self.moves = {key: [] for key in POINTS}
         self.calls = set()
         self.inv_opened = None
@@ -194,10 +202,17 @@ class StoryTrip:
             assert xyz in POINTS[key] or (key == "first_shop" and xyz == self.parking) or (
                 key == "styling" and xyz == self.garage), (key, xyz)
             assert kwargs["stop_on_dialog"]
-            assert "coord_delay" not in kwargs and "movement_keys_mode" not in kwargs
+            if key in VIDEO_SECONDS:
+                index = len(self.moves[key]) + 1
+                assert kwargs["movement_keys_mode"] == f"always:{DRIVE_KEYS[key][index]}"
+                assert kwargs["randomization"] == 0 and 0 < kwargs["coord_delay"] <= 10
+                if key == "arzamas" and index > MINE_CALL_INDEX:
+                    assert {"t": 9, "b": 1} in self.sent(65)
+            else:
+                assert "coord_delay" not in kwargs and "movement_keys_mode" not in kwargs
             if key == "arzamas" and not self.moves[key]:
                 assert self.stage == "enter_second_car" and {"t": 8, "b": 1} in self.sent(65)
-                assert xyz == (2195.64, -1783.43, 20.98)
+                assert xyz == (2200.78, -1786.24, 20.98)
             assert math.dist(xyz, self.state["position"]) <= (96 if key in ("first_shop", "styling") else 36)
             self.moves[key].append(xyz)
         elif self.stage == "enter_first":
@@ -535,14 +550,16 @@ class StoryTrip:
                 self.ui(39, c=1)
                 self.task("enter_shop")
 
-    def late_call(self, kind, start, lines):
+    def late_call(self, kind, start, lines, durations=None):
         if kind not in self.calls:
             self.calls.add(kind)
+            if kind in (8, 9):
+                self.ui(39, c=1)
             self.ui(65, o=1, h="Дядя Слава", t=kind, b="Ответить",
                     s="Нажмите 'Ответить' для ответа на звонок дяди Славы.")
         elif {"t": kind, "b": 1} in self.sent(65):
             assert self.sent(65).count({"t": kind, "b": 1}) == 1
-            return self.conversation(start, lines)
+            return self.conversation(start, lines, durations)
         return False
 
     def ride(self, key):
@@ -741,16 +758,24 @@ class StoryTrip:
                 (self.auto_canister and not self.interior and self.state["position"][0] < 2239)):
             self.task("enter_second_car")
         elif self.stage == "enter_second_car" and self.seat:
-            if self.late_call(8, 13, ("Алло! Слушай, а как у тебя с деньгами?", "Вот что, если хочешь заработать")):
+            if self.late_call(8, 13, ("Алло! Слушай, а как у тебя с деньгами?",
+                                     "Вот что, если хочешь заработать"), (8, 7)):
                 self.task("drive_arzamas")
-        elif self.stage == "drive_arzamas" and self.at("arzamas"):
-            if self.late_call(9, 15, ("Алло! Там на шахте мой приятель работает", "Если что, он тебя всегда пристроит",
-                                     "Хороший бригадир")):
+        elif self.stage == "drive_arzamas" and (9 in self.calls or math.dist(
+                self.state["position"], POINTS["arzamas"][MINE_CALL_INDEX]) < 0.18):
+            done = self.late_call(9, 15, ("Алло! Там на шахте мой приятель работает",
+                                         "Если что, он тебя всегда пристроит", "Хороший бригадир"), (4, 4, 5))
+            if done and self.at("arzamas"):
                 self.task("drive_mine")
-        elif self.stage == "drive_mine" and self.at("mine_road"):
-            self.ride("mine_road")
-        elif self.stage == "drive_mine" and self.at("mine_park"):
-            self.task("enter_mine")
+        elif self.stage == "drive_mine":
+            if not self.mine_offer and self.state["position"][1] > -1255:
+                self.ui(13, o=1, t=7, s=12, b=0, d=10, i="Хочешь пропустить поездку?", k="Да")
+                self.mine_offer = True
+            if self.at("mine_road"):
+                assert self.mine_offer
+                assert not any(c.kwargs["notification_type"] == 7
+                               for c in api.send_notification_response.call_args_list)
+                self.task("enter_mine")
         elif self.stage == "enter_mine" and self.at("enter_mine.walk") and mine_interactions == 1:
             self.transfer(3, "uniform.walk")
             self.task("uniform")
@@ -781,7 +806,7 @@ class StoryTrip:
             self.ride("home_road")
         elif self.stage == "return_final" and mine_interactions == 6:
             assert self.seat == 0 and self.at("return_final.walk")
-            assert self.rides == ["mine_road", "home_road"]
+            assert self.rides == ["home_road"]
             assert len(self.sent(65)) == 8 and len(self.sent(114)) == 23
             for key, path in POINTS.items():
                 expected = list(path[1:])

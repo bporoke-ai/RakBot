@@ -115,36 +115,36 @@
     "id": "exit_second_shop",
     "task": "Выйти из магазина '24/7'",
     "part": 2,
-    "seconds": 15,
-    "clip": "1000164970.mp4"
+    "seconds": 344,
+    "clip": "Screen_Recording_20261220_194257.mp4"
   },
   {
     "id": "enter_second_car",
     "task": "Сесть в автомобиль",
     "part": 2,
-    "seconds": 22,
-    "clip": "1000164970.mp4"
+    "seconds": 354,
+    "clip": "Screen_Recording_20261220_194257.mp4"
   },
   {
     "id": "drive_arzamas",
     "task": "Отправиться в Арзамас",
     "part": 2,
-    "seconds": 52,
-    "clip": "1000164970.mp4"
+    "seconds": 379,
+    "clip": "Screen_Recording_20261220_194257.mp4"
   },
   {
     "id": "drive_mine",
     "task": "Отправиться к шахте",
     "part": 2,
-    "seconds": 86,
-    "clip": "1000164970.mp4"
+    "seconds": 409,
+    "clip": "Screen_Recording_20261220_194257.mp4"
   },
   {
     "id": "enter_mine",
     "task": "Войти в шахту",
     "part": 2,
-    "seconds": 238,
-    "clip": "1000164970.mp4"
+    "seconds": 565,
+    "clip": "Screen_Recording_20261220_194257.mp4"
   },
   {
     "id": "uniform",
