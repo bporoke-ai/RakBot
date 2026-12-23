@@ -7,15 +7,18 @@ import time
 import os
 import re
 import secrets
-from ipaddress import IPv4Address, AddressValueError
+from ipaddress import IPv4Address
 from subprocess import TimeoutExpired
 from urllib.parse import urlsplit
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, MenuButtonWebApp
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import rakbot
+from miniapp_cards import bot_card, world_evidence
+from miniapp_http import PanelError, panel_url, serve
+from miniapp_launch import parse_launch, server_address, valid_nick
 from story_log import format_story_log
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import local_test, configured_test
@@ -42,11 +45,16 @@ def bots(context):
     return context.bot_data.setdefault("bots", {})
 
 
-def running(context):
-    task = context.bot_data.get("launch_task")
+def batch_running(shared):
+    task = shared.get("launch_task")
     return (task is not None and not task.done()) or any(
-        item["process"].poll() is None for item in bots(context).values()
+        item["process"].poll() is None for item in shared.get("bots", {}).values()
     )
+
+
+def batch_lock(shared):
+    # Telegram and the web handlers share this loop, including while awaiting I/O.
+    return shared.setdefault("batch_lock", asyncio.Lock())
 
 
 def process_rss_kib(pid):
@@ -451,13 +459,18 @@ async def show_settings(update, context, toggle=False, tutorial_toggle=False):
 
 
 def menu():
-    return keyboard([
+    markup = keyboard([
         [("Дядя Слава", "mode:slava")],
         [("👤 Существующий аккаунт", "mode:existing")],
         [("🤖 Авто", "mode:auto")],
         [("📊 Статус", "status"), ("⏹ Остановить всех", "stop")],
         [("📈 Ресурсы хостинга", "resources"), ("⚙️ Настройки", "settings")],
     ])
+    url = panel_url()
+    if url:
+        button = InlineKeyboardButton("Открыть RakBot", web_app=WebAppInfo(url))
+        return InlineKeyboardMarkup([[button], *markup.inline_keyboard])
+    return markup
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -468,7 +481,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def begin_mode(update, context, mode):
-    if running(context):
+    if batch_running(context.bot_data):
         await show_screen(update, "Сначала остановите запущенные RakBot.", reply_markup=menu())
         return
     context.user_data.clear()
@@ -536,10 +549,8 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     elif data.get("step") == "ip":
         ip_part, separator, port_part = value.partition(":") if data["mode"] == "slava" else (value, "", "")
         try:
-            ip = IPv4Address(ip_part.strip())
-            if not ip.is_global or ip.is_multicast or ip.is_reserved:
-                raise AddressValueError()
-        except AddressValueError:
+            ip = server_address(ip_part.strip())
+        except PanelError:
             await show_screen(update, "Введите корректный публичный IPv4-адрес:")
             return
         data["ip"] = str(ip)
@@ -551,7 +562,7 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     elif data.get("step") == "port":
         await receive_port(update, context, value)
     elif data.get("step") == "nick":
-        if len(value) > 20 or not re.fullmatch(r"[A-Za-z]+_[A-Za-z]+", value):
+        if not valid_nick(value):
             await show_screen(update, "Введите ник в формате Name_Surname, до 20 символов:")
             return
         if value.casefold() in {nick.casefold() for nick, _ in data["accounts"]}:
@@ -619,32 +630,41 @@ async def accept_password(update, context, password):
 
 async def launch_accounts(update, context):
     data = context.user_data
-    if running(context) or not 1 <= data["count"] <= mode_limit(data["mode"]) or data["count"] != len(data["accounts"]):
-        data.clear()
-        await show_screen(update, "Запуск недоступен. Проверьте лимит и остановите текущие процессы.", reply_markup=menu())
-        return
+    accounts = data.pop("accounts")
+    count, ip, port, mode = data["count"], data["ip"], data["port"], data["mode"]
+    data.clear()
+
+    async def announce():
+        note = ("Дядя Слава · запускаю ботов по очереди\nСтатус → персонаж → ЛОГ покажет текущий этап."
+                if mode == "slava" else "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.")
+        await show_screen(update, note, reply_markup=menu())
+        return await update.effective_chat.send_message(
+            "📡 Статус подключений\n\nПодготовка запуска\n\n" + batch_summary(context.bot_data)
+        )
+
+    try:
+        async with batch_lock(context.bot_data):
+            if count != len(accounts):
+                raise PanelError("Проверьте количество персонажей.")
+            await start_batch(context.bot_data, accounts, ip, port, mode, announce)
+    except PanelError as exc:
+        await show_screen(update, str(exc), reply_markup=menu())
+
+
+async def start_batch(shared, accounts, ip, port, mode, announce=None):
+    """Call under batch_lock, for both chat and Mini App launches."""
+    if batch_running(shared) or not 1 <= len(accounts) <= mode_limit(mode):
+        raise PanelError("Проверьте лимит и остановите текущие процессы.", 409)
     use_proxy = proxy_enabled()
     proxy = proxy_address() if use_proxy else None
     if use_proxy and not proxy:
-        data.clear()
-        await show_screen(update, "Прокси включён, но адрес не задан корректно. Проверьте настройки.", reply_markup=menu())
-        return
-    entries = bots(context)
-    stop_messages(context.bot_data)
-    entries.clear()
-    context.bot_data["batch"] = secrets.token_hex(4)
-    accounts = data.pop("accounts")
-    count, ip, port, mode = data["count"], data["ip"], data["port"], data["mode"]
+        raise PanelError("Проверьте адрес прокси в настройках Telegram-бота.")
     tutorial = mode == "slava" or (mode == "auto" and load_settings().get("tutorial") is True)
-    data.clear()
-    shared = context.bot_data
-    shared.update(batch_total=count, batch_attempted=0, stop_launch=False)
-    note = ("Дядя Слава · запускаю ботов по очереди\nСтатус → персонаж → ЛОГ покажет текущий этап."
-            if mode == "slava" else "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.")
-    await show_screen(update, note, reply_markup=menu())
-    progress = await update.effective_chat.send_message(
-        "📡 Статус подключений\n\nПодготовка запуска\n\n" + batch_summary(shared)
-    )
+    stop_messages(shared)
+    shared.setdefault("bots", {}).clear()
+    shared.update(batch=secrets.token_hex(8), batch_total=len(accounts), batch_attempted=0,
+                  batch_note="Подготовка запуска", stop_launch=False, endpoint=f"{ip}:{port}")
+    progress = await announce() if announce else None
     shared["launch_task"] = asyncio.create_task(
         run_batch(shared, accounts, ip, port, mode, progress, proxy, tutorial)
     )
@@ -657,10 +677,13 @@ async def launch_accounts(update, context):
 
 async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tutorial=False):
     entries = shared["bots"]
-    previous = progress.text
+    previous = progress.text if progress else None
 
     async def publish(header="Поочерёдный запуск"):
         nonlocal previous
+        shared["batch_note"] = header
+        if progress is None:
+            return
         text = "📡 Статус подключений\n\n" + header + "\n\n" + batch_summary(shared)
         if text != previous:
             try:
@@ -815,18 +838,6 @@ def format_private_status(number, entry):
     else:
         password_line = 'Пароль: "<tg-spoiler>' + escape(password) + '</tg-spoiler>"'
     return text.replace("\n<b>🌐 Подключение</b>", "\n" + password_line + "\n\n<b>🌐 Подключение</b>", 1)
-
-
-def world_evidence(details):
-    if details.get("state") not in ("authenticated", "submitted"):
-        return False
-    if "in_world" in details:
-        return details["in_world"] is True
-    # Compatibility with snapshots from workers started before this update.
-    return details.get("position") is not None and (
-        bool(details.get("tutorial_task")) or
-        any(isinstance(line, str) and line.startswith("Задание: ") for line in (details.get("screen_text") or []))
-    )
 
 
 def tutorial_summary(details, enabled):
@@ -1033,25 +1044,40 @@ async def stop_process(data):
             await asyncio.to_thread(process.wait)
 
 
+async def stop_one(shared, number):
+    if shared.get("message_bot") == number:
+        stop_messages(shared)
+    await stop_process(shared["bots"][number])
+
+
+async def stop_all(shared):
+    stop_messages(shared)
+    await cancel_launch(shared)
+    await asyncio.gather(*(stop_process(entry) for entry in shared.get("bots", {}).values()))
+    if shared.get("batch"):
+        shared["batch_note"] = "Группа остановлена"
+
+
 async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return
     entries = bots(context)
-    if context.args:
-        entry = selected_bot(context, context.args)
-        if entry is None:
-            await show_screen(update, "Укажите номер бота из /status.")
+    async with batch_lock(context.bot_data):
+        if context.args:
+            query = update.callback_query
+            if query and query.data.split(":")[1:2] != [context.bot_data.get("batch")]:
+                await show_screen(update, "Группа изменилась. Откройте статус заново.", reply_markup=menu())
+                return
+            entry = selected_bot(context, context.args)
+            if entry is None:
+                await show_screen(update, "Укажите номер бота из /status.")
+                return
+            number = next(number for number, item in entries.items() if item is entry)
+            await stop_one(context.bot_data, number)
+            await show_screen(update, f"⏹ Бот #{number} — {entry['nick']} остановлен.", reply_markup=bot_keyboard(context, number, entry))
             return
-        if context.bot_data.get("message_bot") in entries and entries[context.bot_data["message_bot"]] is entry:
-            stop_messages(context.bot_data)
-        await stop_process(entry)
-        number = next(number for number, item in entries.items() if item is entry)
-        await show_screen(update, f"⏹ Бот #{number} — {entry['nick']} остановлен.", reply_markup=bot_keyboard(context, number, entry))
-        return
-    stop_messages(context.bot_data)
-    await cancel_launch(context.bot_data)
-    await asyncio.gather(*(stop_process(entry) for entry in entries.values()))
-    context.user_data.pop("step", None)
+        await stop_all(context.bot_data)
+        context.user_data.pop("step", None)
     await show_screen(update, "Все RakBot остановлены.", reply_markup=menu())
 
 
@@ -1350,10 +1376,97 @@ async def error_handler(update, context):
             pass
 
 
+def panel_state(shared):
+    """Expose a bounded set of status fields. Never return worker or account files."""
+    cards = []
+    for number, entry in shared.get("bots", {}).items():
+        proc = entry["process"]
+        rss = process_rss_kib(proc.pid) if proc.poll() is None else None
+        cards.append(bot_card(number, entry, read_status(entry), rss))
+    task = shared.get("launch_task")
+    starting = task is not None and not task.done()
+    total = shared.get("batch_total", len(cards))
+    attempted = shared.get("batch_attempted", len(cards))
+    budget = memory_budget()
+    memory = None
+    if budget:
+        used, limit = budget
+        rss_samples = [int(card["ram"] * 1024) for card in cards if card["ram"] is not None]
+        reserve, _, slots = launch_headroom(budget, rss_samples)
+        memory = dict(used=round(used / MIB, 1), limit=round(limit / MIB, 1),
+                      reserve=round(reserve / MIB, 1), slots=slots)
+    settings = load_settings()
+    return {
+        "batch": shared.get("batch"), "total": total, "starting": starting,
+        "endpoint": shared.get("endpoint", ""), "note": shared.get("batch_note", ""),
+        "queued": max(0, total - attempted) if starting else 0,
+        "failed": max(0, attempted - len(cards)) if not starting else 0,
+        "bots": cards, "memory": memory, "limits": panel_limits(),
+        "settings": {"proxy": settings.get("proxy") is True, "proxyReady": proxy_configured(),
+                     "tutorial": settings.get("tutorial") is True},
+    }
+
+
+def panel_limits():
+    return {"slava": mode_limit("slava"), "existing": 1, "auto": mode_limit("auto")}
+
+
+async def panel_action(shared, data):
+    action = data.get("action")
+    async with batch_lock(shared):
+        if "batch" not in data or data["batch"] != shared.get("batch"):
+            raise PanelError("Группа изменилась. Обновите список ботов.", 409)
+        if action == "start":
+            if batch_running(shared):
+                raise PanelError("Сначала остановите текущую группу.", 409)
+            await start_batch(shared, *parse_launch(data, panel_limits()))
+        elif action == "stop_all":
+            await stop_all(shared)
+        elif action == "stop":
+            number = data.get("id")
+            if type(number) is not int or number not in shared.get("bots", {}):
+                raise PanelError("Бот не найден.", 404)
+            await stop_one(shared, number)
+        elif action == "settings":
+            name, enabled = data.get("name"), data.get("enabled")
+            if name not in ("proxy", "tutorial") or type(enabled) is not bool:
+                raise PanelError("Проверьте настройку.")
+            if name == "proxy" and enabled and not proxy_configured():
+                raise PanelError("Сначала укажите адрес прокси в настройках Telegram-бота.")
+            try:
+                save_settings(**{name: enabled})
+            except OSError:
+                raise PanelError("Не удалось сохранить настройку.") from None
+        else:
+            raise PanelError("Неизвестное действие.")
+        return panel_state(shared)
+
+
+async def init_panel(app):
+    url = panel_url()
+    if not url:
+        return
+    owner = int(os.environ["BOT_OWNER_ID"])
+    shared = app.bot_data
+    shared["web_runner"] = await serve(
+        url, os.environ["BOT_TOKEN"], owner,
+        lambda: panel_state(shared), lambda data: panel_action(shared, data),
+    )
+    try:
+        await app.bot.set_chat_menu_button(
+            chat_id=owner, menu_button=MenuButtonWebApp(text="RakBot", web_app=WebAppInfo(url))
+        )
+    except TelegramError:
+        # The owner may not have opened the chat yet. /start also has an inline button.
+        logging.getLogger(__name__).warning("Не удалось обновить меню чата. Кнопка панели доступна в /start.")
+
+
 async def shutdown(app):
-    stop_messages(app.bot_data)
-    await cancel_launch(app.bot_data)
-    await asyncio.gather(*(stop_process(entry) for entry in app.bot_data.get("bots", {}).values()))
+    runner = app.bot_data.pop("web_runner", None)
+    if runner is not None:
+        await runner.cleanup()
+    async with batch_lock(app.bot_data):
+        await stop_all(app.bot_data)
 
 
 def main() -> None:
@@ -1361,7 +1474,8 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     int(os.environ["BOT_OWNER_ID"])
     max_bots()
-    app = Application.builder().token(os.environ["BOT_TOKEN"]).post_stop(shutdown).build()
+    app = (Application.builder().token(os.environ["BOT_TOKEN"])
+           .post_init(init_panel).post_stop(shutdown).build())
     app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("status", status_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("stop", stop_command, filters=filters.ChatType.PRIVATE))
