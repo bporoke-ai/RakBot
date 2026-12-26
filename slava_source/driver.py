@@ -23,11 +23,23 @@ SCREENS = {2, 3, 10, 13, 28, 31, 33, 39, 63, 65, 73, 76, 87, 114, 127, 128}
 
 
 class StorySync(PlayerSyncScheduler):
-    """One native sync per tick. The route supplies motion, the client owns the vehicle."""
+    """One native sync per tick. The route supplies motion, the client owns the vehicle.
+
+    Vehicle sync stays at the recorded-route rate while moving; when the
+    fingerprint stops changing (waiting, cutscene, parked, story done) the
+    engine scheduler backs the interval off instead of flooding packets.
+    Motion or a fingerprint change resets the backoff immediately.
+    """
     driver = None
 
     def __init__(self):
-        super().__init__(rate_vehicle_min=0.025, rate_vehicle_max=0.025)
+        super().__init__(rate_vehicle_min=0.025, rate_vehicle_max=0.025,
+                         sync_idle_after_min=3.0, sync_idle_after_max=6.0,
+                         sync_idle_backoff_factor_min=1.5, sync_idle_backoff_factor_max=2.0,
+                         player_idle_interval_multiplier_min=4.0,
+                         player_idle_interval_multiplier_max=8.0,
+                         vehicle_idle_interval_multiplier_min=4.0,
+                         vehicle_idle_interval_multiplier_max=8.0)
 
     def send_vehicle_sync(self):
         if self.driver:
