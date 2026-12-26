@@ -794,9 +794,10 @@ async def start_quick_slava(shared, announce=None):
 async def start_quick_slava_random(shared, announce=None):
     """Five new characters on a random pool of up to ten servers.
 
-    Each bot gets a distinct primary server from the pool, a nickname that is
-    free locally (and not reused for the same server in this batch) and its
-    own password of six digits. The remaining pool servers are passed as
+    Each bot gets its own primary server from the pool (servers repeat only
+    when the pool itself has fewer than five), a nickname that is free
+    locally (and not reused for the same server in this batch) and its own
+    password of six digits. The remaining pool servers are passed as
     alternatives: a bot moves to one only when the game reports a queue or
     no free slots before registration starts.
     """
@@ -846,7 +847,7 @@ async def send_account_on_exit(entry, send_document):
             return
         payload = json.dumps(account, ensure_ascii=False, indent=2).encode("utf-8")
         await send_document(
-            document=InputFile(payload, filename="account.json"),
+            document=InputFile(payload, filename=entry.get("account_file") or "account.json"),
             caption=f"Дядя Слава · {entry['nick']} · {entry['endpoint']}\nВ файле есть пароль. Храните его в тайне.",
         )
         entry["account_delivery"] = "sent"
@@ -1003,6 +1004,9 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
                          "endpoint": endpoint, "proxy": bool(proxy), "tutorial_enabled": tutorial,
                          "story": paired or mode == "slava", "registering": login_mode == "auto",
                          "new_account": new_account}
+                if len(targets) > 1:
+                    # У группы из пяти ботов одинаковое имя файла путало бы вложения.
+                    entry["account_file"] = f"account_{nick}_{ip}_{port}.json"
                 if quick and entries.get(number, {}).get("cancelled"):
                     await stop_process(entry)
                     break
@@ -1014,7 +1018,7 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
                     if state in ("authenticated", "submitted"):
                         break
                     if state == "registration_pending":
-                        header = f"Регистрация отправлена · жду подтверждения игры · {nick} · {endpoint}"
+                        header = f"{reason}{prefix}Регистрация отправлена · жду подтверждения игры · {nick} · {endpoint}"
                     if state in ("timeout", "closed", "error", "registration_required", "nickname_taken",
                                  "registration_conflict", "server_queue", "connection_failed", "disconnected",
                                  "stopped", "handshake_timeout", "connection_rejected", "transport_error", "server_timeout"):

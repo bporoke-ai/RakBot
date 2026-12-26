@@ -84,6 +84,9 @@ class RandomFiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.shared["bots"]), RANDOM_BOT_COUNT)
         self.assertTrue(all(entry["new_account"] and entry["story"] and entry["registering"]
                             for entry in self.shared["bots"].values()))
+        for entry in self.shared["bots"].values():
+            expected = f"account_{entry['nick']}_{entry['endpoint'].replace(':', '_')}.json"
+            self.assertEqual(entry["account_file"], expected)
         state = main.panel_state(self.shared)
         self.assertEqual(state["total"], RANDOM_BOT_COUNT)
         self.assertFalse(state["paired"])
@@ -175,6 +178,27 @@ class RandomFiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.launch.call_count, RANDOM_BOT_COUNT)
         self.assertEqual(ctx.user_data, {})
         await main.stop_all(self.shared)
+
+    async def test_account_receipt_uses_per_bot_filename(self):
+        ip, port = SERVERS[0]
+        path = rakbot.get_profile(ip, port, "Alex_Test", "042731")
+        status = path.with_name("status.json")
+        status.write_text('{"state":"authenticated","account_confirmed":true}')
+        proc = Mock(pid=0)
+        proc.poll.return_value = 1
+        entry = dict(process=proc, status=status, nick="Alex_Test", endpoint=f"{ip}:{port}",
+                     new_account=True, registering=True,
+                     account_file=f"account_Alex_Test_{ip}_{port}.json")
+        sent = {}
+
+        async def send(**kwargs):
+            sent.update(kwargs)
+
+        await main.send_account_on_exit(entry, send)
+        self.assertEqual(sent["document"].filename, f"account_Alex_Test_{ip}_{port}.json")
+        self.assertEqual(json.loads(sent["document"].input_file_content)["password"], "042731")
+        self.assertNotIn("042731", sent["caption"])
+        self.assertEqual(entry["account_delivery"], "sent")
 
     def test_quick_launch_keeps_explicit_six_digit_password(self):
         used = set()
