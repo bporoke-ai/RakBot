@@ -127,12 +127,17 @@ class RegistrationGate:
         return self.started
 
     def observe_game(self, event):
-        if self.started and self.submitted and not self.rejection:
+        # Record fresh world data from the moment registration opened. The
+        # submitted flag is only polled/set asynchronously, so spawn and
+        # position packets can legitimately arrive just before it flips;
+        # discarding them left the gate waiting for a quest that the
+        # still-closed intro cinematic was blocking.
+        if self.started and not self.rejection:
             self.world_events.add(event)
 
     @property
     def confirmed(self):
-        return not self.rejection and (
+        return self.submitted and not self.rejection and (
             "spawn" in self.world_events or "spawn_menu" in self.world_events
             or {"quest", "position"} <= self.world_events
         )

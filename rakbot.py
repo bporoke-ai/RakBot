@@ -1630,6 +1630,14 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
                     # The engine's 'submitted' only means that it sent the registration form.
                     # Keep story actions and manual controls idle until fresh game data arrives.
                     auth_state = bot.session.registration.status()["state"]
+                    if auth_state == "submitted":
+                        # Do not rely on the onRegistrationState event alone: its
+                        # payload/timing made the gate miss the submitted flag.
+                        gate.submitted = True
+                    if archive:
+                        # Let the script skip the intro cinematic while waiting;
+                        # the first quest (and gate confirmation) depends on it.
+                        archive.poll_events()
                     report(auth_state)
                     if auth_state in ("logging_in", "authenticated") or gate.rejection:
                         return 1

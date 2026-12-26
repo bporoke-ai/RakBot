@@ -195,6 +195,17 @@ class SourceStory:
                 self.log(f"Сюжет · некорректное событие {name} · {type(error).__name__}")
         self.callbacks["OnPacketBRReceive"]({})
 
+    def poll_events(self):
+        """Process queued screens without moving.
+
+        The quick-registration gate keeps the story idle until the game
+        confirms the new account, but the script must still be able to
+        skip the intro cinematic (gui 76) — otherwise the first quest
+        never arrives and the gate never confirms.
+        """
+        with self.guard:
+            self._events()
+
     def _interaction(self, stage):
         if stage in self.handled:
             return

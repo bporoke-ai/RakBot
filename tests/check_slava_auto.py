@@ -78,14 +78,21 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gate.rejection, "registration_conflict")
 
     def test_confirmation_requires_fresh_events(self):
+        # События до начала регистрации не засчитываются.
+        gate = RegistrationGate()
+        gate.observe_game("spawn")
+        gate.allow_auth({"o": 1, "r": 0})
+        gate.submitted = True
+        self.assertFalse(gate.confirmed)
+        # Спавн/позиция могут прийти сразу после открытия регистрации, до
+        # флага submitted: они записываются, но подтверждают только вместе с ним.
         for events in (["spawn"], ["spawn_menu"], ["quest", "position"]):
             gate = RegistrationGate()
             gate.allow_auth({"o": 1, "r": 0})
-            gate.observe_game("spawn")
-            gate.submitted = True
             for event in events:
-                self.assertFalse(gate.confirmed)
                 gate.observe_game(event)
+            self.assertFalse(gate.confirmed)
+            gate.submitted = True
             self.assertTrue(gate.confirmed)
 
 
