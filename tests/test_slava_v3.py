@@ -1,10 +1,11 @@
-"""«Дядя Слава 3»: пять ботов на случайных серверах, без Telegram и игры."""
+"""«Дядя Слава 3»: по пять ботов на каждом случайном сервере, без Telegram и игры."""
 import json
 import os
 import random
 import re
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -12,7 +13,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import main
 import rakbot
 from miniapp_http import PanelError
-from slava_auto import RANDOM_BOT_COUNT, RANDOM_SERVER_COUNT, random_password, random_servers
+from slava_auto import (RANDOM_BOTS_PER_SERVER, RANDOM_SERVER_COUNT, RANDOM_TOTAL,
+                        random_password, random_servers)
 
 
 SERVERS = [(f"1.1.1.{i}", 7777) for i in range(1, 13)]
@@ -36,7 +38,7 @@ class RandomPoolTests(unittest.TestCase):
             self.assertTrue(re.fullmatch(r"[0-9]{6}", random_password()))
 
 
-class RandomFiveTests(unittest.IsolatedAsyncioTestCase):
+class SlavaV3Tests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(rakbot, "DATA", Path(directory)))
@@ -59,95 +61,93 @@ class RandomFiveTests(unittest.IsolatedAsyncioTestCase):
         proc.poll.return_value = None if state in ("submitted", "authenticated") else 1
         return proc, path
 
-    async def launch_random(self):
-        await main.panel_action(self.shared, dict(action="start_slava_random", batch=None))
+    async def launch_v3(self):
+        await main.panel_action(self.shared, dict(action="start_slava_v3", batch=None))
         await self.shared["launch_task"]
 
-    async def test_five_bots_distinct_servers_nicks_and_passwords(self):
-        await self.launch_random()
+    async def test_fifty_bots_five_per_server_nicks_and_passwords(self):
+        self.assertEqual(main.mode_limit("slava_v3"), RANDOM_TOTAL)
+        await self.launch_v3()
         calls = self.launch.call_args_list
-        self.assertEqual(len(calls), RANDOM_BOT_COUNT)
+        self.assertEqual(len(calls), RANDOM_TOTAL)
         self.fetch.assert_awaited_once()
         endpoints = [(c.args[0], c.args[1]) for c in calls]
-        self.assertEqual(len(set(endpoints)), RANDOM_BOT_COUNT)
+        counts = Counter(endpoints)
+        self.assertEqual(len(counts), RANDOM_SERVER_COUNT)
+        self.assertEqual(set(counts.values()), {RANDOM_BOTS_PER_SERVER})
         self.assertTrue(set(endpoints) <= set(SERVERS))
-        nicks = [c.args[2] for c in calls]
-        self.assertTrue(all(main.valid_nick(nick) for nick in nicks))
-        self.assertEqual(len({nick.casefold() for nick in nicks}), RANDOM_BOT_COUNT)
+        by_endpoint = {}
+        for endpoint, call in zip(endpoints, calls):
+            self.assertTrue(main.valid_nick(call.args[2]))
+            by_endpoint.setdefault(endpoint, set()).add(call.args[2].casefold())
+        self.assertTrue(all(len(nicks) == RANDOM_BOTS_PER_SERVER for nicks in by_endpoint.values()))
         passwords = [c.args[4] for c in calls]
         self.assertTrue(all(re.fullmatch(r"[0-9]{6}", password) for password in passwords))
-        self.assertEqual(len(set(passwords)), RANDOM_BOT_COUNT)
+        self.assertEqual(len(set(passwords)), RANDOM_TOTAL)
         for call in calls:
             self.assertEqual((call.args[3], call.args[5], call.args[6]), ("auto", None, True))
             self.assertTrue(call.kwargs["quick"])
-        self.assertEqual(self.shared["batch_total"], RANDOM_BOT_COUNT)
-        self.assertEqual(len(self.shared["bots"]), RANDOM_BOT_COUNT)
+        self.assertEqual(self.shared["batch_total"], RANDOM_TOTAL)
+        self.assertEqual(len(self.shared["bots"]), RANDOM_TOTAL)
         self.assertTrue(all(entry["new_account"] and entry["story"] and entry["registering"]
                             for entry in self.shared["bots"].values()))
         for entry in self.shared["bots"].values():
             expected = f"account_{entry['nick']}_{entry['endpoint'].replace(':', '_')}.json"
             self.assertEqual(entry["account_file"], expected)
         state = main.panel_state(self.shared)
-        self.assertEqual(state["total"], RANDOM_BOT_COUNT)
+        self.assertEqual(state["total"], RANDOM_TOTAL)
         self.assertFalse(state["paired"])
         self.assertTrue(state["randomServers"] and state["multiServer"])
         for password in passwords:
             self.assertNotIn(password, json.dumps(state))
-        self.assertIn("на случайных серверах из пула до 10", main.batch_summary(self.shared))
+        self.assertIn("по 5 бота на 10 случайных серверах", main.batch_summary(self.shared))
         await main.stop_all(self.shared)
 
-    async def test_taken_nick_retries_same_server_and_queue_takes_spare(self):
-        self.states = ["nickname_taken", "submitted", "server_queue", "submitted",
-                       "submitted", "submitted", "submitted"]
-        await self.launch_random()
+    async def test_taken_nick_retries_same_server_and_queue_switches_in_pool(self):
+        # Бот №1: занят ник → ретрай на том же сервере. Бот №6 (первый на
+        # втором сервере): очередь → ретрай на другом сервере пула.
+        self.states = ["nickname_taken", "submitted"] + ["submitted"] * 4 + ["server_queue", "submitted"]
+        await self.launch_v3()
         calls = self.launch.call_args_list
-        self.assertEqual(len(calls), 7)
-        # Занятый ник: тот же сервер и пароль, новый ник.
+        self.assertEqual(len(calls), RANDOM_TOTAL + 2)
         self.assertEqual(calls[0].args[:2], calls[1].args[:2])
         self.assertNotEqual(calls[0].args[2].casefold(), calls[1].args[2].casefold())
         self.assertEqual(calls[0].args[4], calls[1].args[4])
-        # Очередь: запасной сервер из пула, новый ник, тот же пароль.
-        self.assertNotEqual(calls[2].args[:2], calls[3].args[:2])
-        self.assertNotEqual(calls[2].args[2].casefold(), calls[3].args[2].casefold())
-        self.assertEqual(calls[2].args[4], calls[3].args[4])
-        primaries = {calls[i].args[:2] for i in (0, 2, 4, 5, 6)}
-        self.assertEqual(len(primaries), RANDOM_BOT_COUNT)
-        self.assertNotIn(calls[3].args[:2], primaries)
-        self.assertIn(calls[3].args[:2], SERVERS)
+        self.assertNotEqual(calls[6].args[:2], calls[7].args[:2])
+        self.assertNotEqual(calls[6].args[2].casefold(), calls[7].args[2].casefold())
+        self.assertEqual(calls[6].args[4], calls[7].args[4])
+        self.assertIn(calls[7].args[:2], SERVERS)
         self.assertEqual(self.shared["bots"][1]["nick"], calls[1].args[2])
-        self.assertEqual(self.shared["bots"][2]["endpoint"], f"{calls[3].args[0]}:{calls[3].args[1]}")
-        self.assertEqual(len(self.shared["bots"]), RANDOM_BOT_COUNT)
+        self.assertEqual(self.shared["bots"][6]["endpoint"], f"{calls[7].args[0]}:{calls[7].args[1]}")
+        self.assertEqual(len(self.shared["bots"]), RANDOM_TOTAL)
         await main.stop_all(self.shared)
 
-    async def test_short_pool_reuses_servers_but_not_nicks_or_passwords(self):
+    async def test_short_pool_five_bots_per_available_server(self):
         self.fetch.return_value = SERVERS[:3]
-        await self.launch_random()
+        await self.launch_v3()
         calls = self.launch.call_args_list
-        self.assertEqual(len(calls), RANDOM_BOT_COUNT)
+        self.assertEqual(len(calls), RANDOM_BOTS_PER_SERVER * 3)
         endpoints = [(c.args[0], c.args[1]) for c in calls]
-        self.assertTrue(set(endpoints) <= set(SERVERS[:3]))
-        by_endpoint = {}
-        for endpoint, nick in zip(endpoints, (c.args[2] for c in calls)):
-            by_endpoint.setdefault(endpoint, set()).add(nick.casefold())
-        self.assertTrue(all(len(nicks) == len([e for e in endpoints if e == endpoint])
-                            for endpoint, nicks in by_endpoint.items()))
+        self.assertEqual(Counter(endpoints), {server: RANDOM_BOTS_PER_SERVER for server in SERVERS[:3]})
         passwords = [c.args[4] for c in calls]
-        self.assertEqual(len(set(passwords)), RANDOM_BOT_COUNT)
+        self.assertEqual(len(set(passwords)), RANDOM_BOTS_PER_SERVER * 3)
         self.assertTrue(all(re.fullmatch(r"[0-9]{6}", p) for p in passwords))
+        self.assertEqual(main.panel_state(self.shared)["total"], RANDOM_BOTS_PER_SERVER * 3)
         await main.stop_all(self.shared)
 
-    async def test_bot_max_below_five_rejects_before_fetch(self):
-        os.environ["BOT_MAX"] = "4"
-        with self.assertRaisesRegex(PanelError, "BOT_MAX=5"):
-            await main.panel_action(self.shared, dict(action="start_slava_random", batch=None))
-        self.fetch.assert_not_awaited()
+    async def test_bot_max_below_total_rejects(self):
+        os.environ["BOT_MAX"] = "20"
+        self.assertEqual(main.mode_limit("slava_v3"), 20)
+        with self.assertRaisesRegex(PanelError, "BOT_MAX=50"):
+            await main.panel_action(self.shared, dict(action="start_slava_v3", batch=None))
+        self.fetch.assert_awaited_once()
         self.launch.assert_not_called()
         self.assertNotIn("launch_task", self.shared)
 
     async def test_empty_server_list_rejects(self):
         self.fetch.return_value = []
         with self.assertRaisesRegex(PanelError, "Нет доступных серверов"):
-            await main.panel_action(self.shared, dict(action="start_slava_random", batch=None))
+            await main.panel_action(self.shared, dict(action="start_slava_v3", batch=None))
         self.launch.assert_not_called()
         self.assertNotIn("launch_task", self.shared)
 
@@ -155,11 +155,11 @@ class RandomFiveTests(unittest.IsolatedAsyncioTestCase):
         for field in ("nick", "password", "accounts", "endpoint", "count", "pairs"):
             with self.subTest(field=field), self.assertRaises(PanelError):
                 await main.panel_action(self.shared,
-                                        dict(action="start_slava_random", batch=None, **{field: "x"}))
+                                        dict(action="start_slava_v3", batch=None, **{field: "x"}))
         self.fetch.assert_not_awaited()
         self.launch.assert_not_called()
 
-    async def test_chat_button_launches_five(self):
+    async def test_chat_button_launches_fifty(self):
         ctx = SimpleNamespace(user_data={}, bot_data=self.shared)
         chat = SimpleNamespace(type="private", send_message=AsyncMock(return_value=AsyncMock(text="start")))
         update = SimpleNamespace(effective_chat=chat, effective_user=SimpleNamespace(id=42))
@@ -172,11 +172,12 @@ class RandomFiveTests(unittest.IsolatedAsyncioTestCase):
         # «Дядя Слава 3» — отдельная кнопка главного меню, а не пункт «Дяди Славы 2».
         await click(next(b for row in main.menu().inline_keyboard for b in row if b.text == "Дядя Слава 2"))
         buttons = screen.call_args.kwargs["reply_markup"].inline_keyboard
-        self.assertFalse(any("5 ботов" in b.text for row in buttons for b in row))
+        callbacks = [b.callback_data for row in buttons for b in row]
+        self.assertEqual(callbacks, ["mode:slava_new", "mode:slava_pairs", "menu"])
         await click(next(b for row in main.menu().inline_keyboard for b in row if b.text == "Дядя Слава 3"))
         self.assertEqual(update.callback_query.data, "mode:slava_v3")
         await self.shared["launch_task"]
-        self.assertEqual(self.launch.call_count, RANDOM_BOT_COUNT)
+        self.assertEqual(self.launch.call_count, RANDOM_TOTAL)
         self.assertEqual(ctx.user_data, {})
         await main.stop_all(self.shared)
 
