@@ -7,9 +7,10 @@ const initData = app?.initData || '';
 const demo = !initData && !location.hash.includes('tgWebAppData=');
 const panel = $('#main');
 const sheet = $('#sheet');
-const modes = {slava: 'Дядя Слава', existing: 'Свой аккаунт', auto: 'Авто'};
+const modes = {slava: 'Дядя Слава', slava3: 'Дядя Слава 3', existing: 'Свой аккаунт', auto: 'Авто'};
 const modesInfo = {
   slava: 'Подобрать сервер, ник и пароль. После выхода нового персонажа бот пришлёт account.json с паролем в личный чат владельца.',
+  slava3: 'Бот случайно выберет до 10 серверов, запустит 5 ботов на разных серверах и каждому сгенерирует свободный ник и пароль из 6 цифр. При занятом нике ник заменится, при очереди на сервере бот перейдёт на запасной сервер из пула. Пауза между запусками — 10 секунд.',
   existing: 'Войти за готового персонажа на сервере.',
   auto: 'Создать персонажей со случайными никами.',
 };
@@ -27,6 +28,7 @@ const icons = {
   play: 'M7 4v16l13-8Z', stop: 'M6 6h12v12H6z',
   route: 'M5 8a3 3 0 1 1 0-6 3 3 0 0 1 0 6ZM19 22a3 3 0 1 1 0-6 3 3 0 0 1 0 6ZM8 5h9a3.5 3.5 0 0 1 0 7H7a3.5 3.5 0 0 0 0 7h9',
   slava: 'M5 21V4m0 1c5-5 9 4 15-1v10c-6 5-10-4-15 1',
+  slava3: 'M4 6h16M4 12h10M4 18h16M18 9v6',
   existing: 'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2',
   auto: 'm14 2-11 12h8l-1 8 11-13h-8Z',
   heart: 'M12 21 3 12C-2 4 8 1 12 7c4-6 14-3 9 5z',
@@ -205,7 +207,7 @@ function settingsPage() {
     </div>
     <p class="muted">Изменения вступят в силу при следующем запуске.</p>
     <h3>Лимиты запуска</h3><div class="box info">
-      ${Object.entries(modes).map(([k, title]) => row(title, limits[k])).join('')}
+      ${Object.entries(modes).filter(([k]) => limits[k] != null).map(([k, title]) => row(title, limits[k])).join('')}
     </div></div><div>${resources()}</div></div>`;
 }
 
@@ -321,7 +323,6 @@ function launch(mode) {
       <label id="slava-options">Способ запуска<select id="slava-method">
         <option value="quick">Автоматически · 1 персонаж</option>
         <option value="new_only">Дядя Слава 2 · Новый аккаунт</option>
-        <option value="random5">Дядя Слава 2 · 5 ботов на 10 случайных серверов</option>
         <option value="pairs">Дядя Слава 2 · 10×2 сохранённых</option>
         <option value="manual">Вручную · свой сервер и аккаунты</option>
       </select></label>
@@ -356,11 +357,10 @@ async function configureLaunch() {
   const method = mode === 'slava' ? $('#slava-method').value : 'manual';
   const paired = method === 'pairs';
   const newOnly = method === 'new_only';
-  const random5 = method === 'random5';
-  const fixed = method !== 'manual';
+  const slava3 = mode === 'slava3';
+  const fixed = method !== 'manual' || slava3;
   $('#sheet-error').hidden = true;
   $('#mode-info').textContent = paired ? 'По два сохранённых персонажа на 10 серверах. Проверьте адреса и ники. Пауза между запусками — 10 секунд.' :
-    random5 ? 'Бот случайно выберет до 10 серверов, запустит 5 ботов на разных серверах и каждому сгенерирует свободный ник и пароль из 6 цифр. При занятом нике ник заменится, при очереди на сервере бот перейдёт на запасной сервер из пула. Пауза между запусками — 10 секунд.' :
     newOnly ? 'Бот сам выберет сервер, ник и пароль. Если ник занят, он выберет другой. Сюжет начнётся после подтверждения регистрации. После выхода владелец получит account.json с паролем.' :
     mode === 'slava' && !fixed ? 'Укажите сервер и данные персонажей.' : modesInfo[mode];
   $('#endpoint').disabled = fixed;
@@ -373,10 +373,10 @@ async function configureLaunch() {
   changeCount();
   const box = $('#pairs');
   const submit = form.querySelector('[type=submit]');
-  $('#launch-hint').hidden = (paired || newOnly || random5) && !demo;
+  $('#launch-hint').hidden = (paired || newOnly || slava3) && !demo;
   submit.disabled = paired;
   submit.innerHTML = icon('play',18) + (demo ? 'Попробовать запуск' : paired ? 'Запустить 20 ботов' :
-    random5 ? 'Запустить 5 ботов' :
+    slava3 ? 'Запустить 5 ботов' :
     newOnly ? 'Создать аккаунт и начать сюжет' : 'Запустить ботов');
   box.hidden = !paired;
   box.replaceChildren();
@@ -412,11 +412,11 @@ function changeCount(delta = 0) {
 
 function submitLaunch(event) {
   event.preventDefault();
+  if ($('#launch').dataset.mode === 'slava3') {
+    return mutate({action: 'start_slava_random'}, demo ? 'Демо запущено' : 'Выбираем 10 случайных серверов для 5 ботов');
+  }
   if ($('#slava-method').value === 'new_only') {
     return mutate({action: 'start_slava_new'}, demo ? 'Демо запущено' : 'Подбираем сервер для нового персонажа');
-  }
-  if ($('#slava-method').value === 'random5') {
-    return mutate({action: 'start_slava_random'}, demo ? 'Демо запущено' : 'Выбираем 10 случайных серверов для 5 ботов');
   }
   if ($('#slava-method').value === 'pairs') {
     const pairs = $('#launch').pairPlan;
@@ -433,12 +433,12 @@ function submitLaunch(event) {
 
 
 function previewAction(data) {
-  let random5 = false;
+  let slava3 = false;
   if (data.action === 'start_slava_new') {
     data = {action: 'start', mode: 'slava', count: 1, quick: true, accounts: [{nick: 'Roman_Lesov'}]};
   }
   if (data.action === 'start_slava_random') {
-    random5 = true;
+    slava3 = true;
     const demoNames = ['Volkov', 'Petrov', 'Sokolov', 'Lebedev', 'Morozov'];
     data = {action: 'start', mode: 'slava', count: 5, quick: true,
       accounts: demoNames.map((name, i) => ({endpoint: `192.0.2.${i + 7}:7777`, nick: 'Alex_' + name}))};
@@ -460,8 +460,8 @@ function previewAction(data) {
     state.settings[data.name] = data.enabled;
   } else if (data.action === 'start' || data.action === 'start_pairs') {
     state.paired = data.action === 'start_pairs';
-    state.randomServers = random5;
-    state.multiServer = state.paired || random5;
+    state.randomServers = slava3;
+    state.multiServer = state.paired || slava3;
     const accounts = state.paired ? data.pairs.flatMap(({endpoint, nicks}) => nicks.map(nick => ({endpoint, nick}))) : data.accounts;
     const count = state.paired ? accounts.length : data.count;
     const mode = state.paired ? 'slava' : data.mode;

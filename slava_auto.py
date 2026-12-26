@@ -9,7 +9,7 @@ from miniapp_http import PanelError
 
 SERVERS_URL = "https://api.blackrussia.online/client/servers.json"
 MAX_ATTEMPTS = 3
-# «Дядя Слава 2» из пяти ботов: случайный пул серверов, из которого
+# «Дядя Слава 3» из пяти ботов: случайный пул серверов, из которого
 # каждый бот получает свой адрес, а оставшиеся адреса — запасные
 # на случай очереди на основном сервере.
 RANDOM_BOT_COUNT = 5

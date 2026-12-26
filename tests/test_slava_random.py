@@ -1,4 +1,4 @@
-"""«Дядя Слава 2»: пять ботов на случайных серверах, без Telegram и игры."""
+"""«Дядя Слава 3»: пять ботов на случайных серверах, без Telegram и игры."""
 import json
 import os
 import random
@@ -169,11 +169,12 @@ class RandomFiveTests(unittest.IsolatedAsyncioTestCase):
             update.callback_query = SimpleNamespace(data=button.callback_data, answer=AsyncMock())
             await main.button_callback(update, ctx)
 
+        # «Дядя Слава 3» — отдельная кнопка главного меню, а не пункт «Дяди Славы 2».
         await click(next(b for row in main.menu().inline_keyboard for b in row if b.text == "Дядя Слава 2"))
         buttons = screen.call_args.kwargs["reply_markup"].inline_keyboard
-        button = next(b for row in buttons for b in row if "5 ботов" in b.text)
-        self.assertEqual(button.callback_data, "mode:slava_random")
-        await click(button)
+        self.assertFalse(any("5 ботов" in b.text for row in buttons for b in row))
+        await click(next(b for row in main.menu().inline_keyboard for b in row if b.text == "Дядя Слава 3"))
+        self.assertEqual(update.callback_query.data, "mode:slava_v3")
         await self.shared["launch_task"]
         self.assertEqual(self.launch.call_count, RANDOM_BOT_COUNT)
         self.assertEqual(ctx.user_data, {})

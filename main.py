@@ -480,6 +480,7 @@ def menu():
     markup = keyboard([
         [("Дядя Слава", "mode:slava")],
         [("Дядя Слава 2", "mode:slava_v2")],
+        [("Дядя Слава 3", "mode:slava_v3")],
         [("Дядя Слава · вручную", "mode:slava_manual")],
         [("👤 Существующий аккаунт", "mode:existing")],
         [("🤖 Авто", "mode:auto")],
@@ -498,7 +499,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     context.user_data.clear()
     await show_screen(update, "🤖 RakBot\n\nДядя Слава — новый персонаж и автоматический выбор сервера\n"
-                      "Дядя Слава 2 — один или пять новых персонажей либо 10×2 для сохранённых\n"
+                      "Дядя Слава 2 — новый аккаунт или 10×2 для сохранённых персонажей\n"
+                      "Дядя Слава 3 — пять новых персонажей на случайных серверах\n"
                       "👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n📊 Статус — управление и обучение",
                       reply_markup=menu())
 
@@ -554,26 +556,21 @@ async def begin_mode(update, context, mode):
             update,
             "Дядя Слава 2\n\n«Новый аккаунт» — сам выберу сервер, ник и пароль для одного персонажа. "
             "Если ник занят, выберу другой. После подтверждения регистрации начну сюжет.\n\n"
-            "«5 ботов · 10 серверов» — случайно выберу до десяти серверов из списка, "
-            "раздам пять ботов по разным серверам, каждому сгенерирую свободный ник "
-            "и пароль из шести цифр. Если ник занят, заменю ник; если на сервере "
-            "очередь — возьму запасной сервер из того же пула.\n\n"
             "«10×2» — по два сохранённых персонажа на каждом из десяти серверов.",
             reply_markup=keyboard([[("Новый аккаунт · 1 бот", "mode:slava_new")],
-                                   [("5 ботов · 10 случайных серверов", "mode:slava_random")],
                                    [("10×2 · сохранённые аккаунты", "mode:slava_pairs")],
                                    [("↩ Назад", "menu")]]))
         return
-    if mode == "slava_random":
-        await show_screen(update, "Дядя Слава 2 · выбираю случайные серверы…")
+    if mode == "slava_v3":
+        await show_screen(update, "Дядя Слава 3 · выбираю случайные серверы…")
 
         async def announce():
-            await show_screen(update, "Дядя Слава 2 · запускаю 5 ботов на случайных серверах. "
+            await show_screen(update, "Дядя Слава 3 · запускаю 5 ботов на случайных серверах. "
                               "У каждого бота свой сервер, ник и пароль из 6 цифр. "
                               "Пароль будет в карточке персонажа после подтверждения регистрации, "
                               "а account.json придёт в этот чат после выхода каждого бота.",
                               reply_markup=menu())
-            return await update.effective_chat.send_message("Дядя Слава 2 · подготовка запуска 5 ботов")
+            return await update.effective_chat.send_message("Дядя Слава 3 · подготовка запуска 5 ботов")
 
         try:
             async with batch_lock(context.bot_data):
@@ -1649,7 +1646,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if action == "menu":
         await start(update, context)
     elif action in ("mode:existing", "mode:auto", "mode:slava", "mode:slava_manual",
-                    "mode:slava_v2", "mode:slava_new", "mode:slava_random", "mode:slava_pairs"):
+                    "mode:slava_v2", "mode:slava_new", "mode:slava_v3", "mode:slava_pairs"):
         await begin_mode(update, context, action.split(":")[1])
     elif action.startswith("pairs-start:"):
         await confirm_pairs(update, context, action.split(":", 1)[1])
@@ -1782,6 +1779,8 @@ def panel_state(shared):
 
 
 def panel_limits():
+    # Отдельный режим «Дядя Слава 3» сюда не входит: у него свой action,
+    # а разбор обычной формы запуска принимает только эти три режима.
     return {"slava": mode_limit("slava"), "existing": 1, "auto": mode_limit("auto")}
 
 
