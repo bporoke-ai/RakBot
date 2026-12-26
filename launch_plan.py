@@ -24,8 +24,8 @@ class LaunchTarget:
         return f"{self.ip}:{self.port}"
 
 
-def saved_target(path):
-    """Only take the identity from a complete profile at its canonical location."""
+def read_account(path):
+    """Validate the profile and return only the four account fields."""
     try:
         if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
             return None
@@ -36,9 +36,17 @@ def saved_target(path):
                 or not isinstance(account["password"], str) or not account["password"].strip()
                 or path != rakbot.profile_path(ip, port, nick)):
             return None
-        return LaunchTarget(ip, port, nick)
+        return {"ip": ip, "port": port, "nick": nick, "password": account["password"]}
     except (OSError, KeyError, TypeError, ValueError, RecursionError, PanelError):
         return None
+
+
+def saved_target(path):
+    """Keep passwords out of the launch plan and its preview."""
+    account = read_account(path)
+    if account is not None:
+        return LaunchTarget(account["ip"], account["port"], account["nick"])
+    return None
 
 
 def saved_pairs():

@@ -1,4 +1,5 @@
 import asyncio
+from functools import partial
 from html import escape
 import json
 import logging
@@ -11,12 +12,12 @@ from ipaddress import IPv4Address
 from subprocess import TimeoutExpired
 from urllib.parse import urlsplit
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, MenuButtonWebApp
+from telegram import InputFile, Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo, MenuButtonWebApp
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import rakbot
-from launch_plan import PAIR_COUNT, PAIR_TOTAL, LaunchTarget, pair_preview, saved_pairs, saved_target
+from launch_plan import PAIR_COUNT, PAIR_TOTAL, LaunchTarget, pair_preview, read_account, saved_pairs, saved_target
 from miniapp_cards import bot_card, world_evidence
 from miniapp_http import PanelError, panel_url, serve
 from miniapp_launch import parse_launch, server_address, valid_nick
@@ -546,7 +547,8 @@ async def begin_mode(update, context, mode):
         await show_screen(update, "Дядя Слава · ищу сервер со свободными местами…")
 
         async def announce():
-            await show_screen(update, "Дядя Слава · создаю персонажа. После регистрации пароль будет в разделе «Статус» в карточке персонажа.",
+            await show_screen(update, "Дядя Слава · создаю персонажа. После подтверждения регистрации пароль будет "
+                              "в карточке персонажа. После выхода пришлю account.json в этот чат.",
                               reply_markup=menu())
             return await update.effective_chat.send_message("Дядя Слава · подготовка подключения")
 
@@ -750,6 +752,40 @@ async def start_quick_slava(shared, announce=None):
     await start_batch(shared, [LaunchTarget(ip, port, nick, "-")], "slava", announce, alternatives=servers[1:])
 
 
+async def send_account_on_exit(entry, send_document):
+    """Only a newly created, confirmed character may produce a private receipt."""
+    if not entry.get("new_account") or not entry.get("registering"):
+        return
+    try:
+        while entry["process"].poll() is None:
+            await asyncio.sleep(0.5)
+        status = read_status(entry)
+        if not isinstance(status, dict) or status.get("account_confirmed") is not True:
+            return
+        account = read_account(entry["status"].with_name("account.json"))
+        if (not account or account["nick"] != entry["nick"]
+                or f"{account['ip']}:{account['port']}" != entry["endpoint"]):
+            entry["account_delivery"] = "invalid"
+            return
+        payload = json.dumps(account, ensure_ascii=False, indent=2).encode("utf-8")
+        await send_document(
+            document=InputFile(payload, filename="account.json"),
+            caption=f"Дядя Слава · {entry['nick']} · {entry['endpoint']}\nВ файле есть пароль. Храните его в тайне.",
+        )
+        entry["account_delivery"] = "sent"
+    except Exception as exc:
+        # A failed Telegram request may already have reached the owner. Never resend blindly.
+        entry["account_delivery"] = "failed"
+        logging.getLogger(__name__).warning("Account delivery failed: %s", type(exc).__name__)
+
+
+async def finish_account_delivery(shared):
+    task = shared.get("account_delivery_task")
+    if task is not None:
+        await asyncio.shield(task)
+        shared.pop("account_delivery_task", None)
+
+
 async def start_batch(shared, targets, mode, announce=None, *, alternatives=None):
     """Call under batch_lock, for both chat and Mini App launches."""
     if batch_running(shared) or not 1 <= len(targets) <= mode_limit(mode):
@@ -762,6 +798,8 @@ async def start_batch(shared, targets, mode, announce=None, *, alternatives=None
     if use_proxy and not proxy:
         raise PanelError("Проверьте адрес прокси в настройках Telegram-бота.")
     tutorial = paired or mode == "slava" or (mode == "auto" and load_settings().get("tutorial") is True)
+    # All previous clients have exited. Finish reading their snapshots before reusing a profile.
+    await finish_account_delivery(shared)
     stop_messages(shared)
     shared.setdefault("bots", {}).clear()
     shared.update(batch=secrets.token_hex(8), batch_total=len(targets), batch_attempted=0,
@@ -836,6 +874,8 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
                 if paired and saved_target(rakbot.profile_path(ip, port, nick)) != target:
                     await publish(f"Очередь остановлена: проверьте профиль {nick} на {endpoint}", interrupted=True)
                     return
+                new_account = (mode == "slava" and len(targets) == 1 and login_mode == "auto"
+                               and not rakbot.profile_path(ip, port, nick).exists())
                 shared["batch_attempted"] = number
                 try:
                     process, status = await asyncio.to_thread(
@@ -848,7 +888,8 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
                     break
                 entry = {"process": process, "status": status, "nick": nick,
                          "endpoint": endpoint, "proxy": bool(proxy), "tutorial_enabled": tutorial,
-                         "story": paired or mode == "slava", "registering": login_mode == "auto"}
+                         "story": paired or mode == "slava", "registering": login_mode == "auto",
+                         "new_account": new_account}
                 if quick and entries.get(number, {}).get("cancelled"):
                     await stop_process(entry)
                     break
@@ -907,6 +948,11 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
         await publish("Ошибка очереди запуска", interrupted=True)
     finally:
         targets.clear()
+        # A quick launch may have retried with another nickname. Watch only the final worker.
+        entry = entries.get(1)
+        sender = shared.get("account_sender")
+        if entry and entry.get("new_account") and sender:
+            shared["account_delivery_task"] = asyncio.create_task(send_account_on_exit(entry, sender))
 
 
 async def cancel_launch(shared):
@@ -986,6 +1032,13 @@ def format_private_status(number, entry):
     headings = ("🤖 Бот #", "🌐 Подключение", "📚 Дядя Слава", "👤 Персонаж")
     text = "\n".join(f"<b>{escape(line)}</b>" if line.startswith(headings) else escape(line)
                      for line in format_status(number, entry).splitlines())
+    delivery = entry.get("account_delivery")
+    if delivery == "sent":
+        text += "\n\nФайл account.json отправлен в личный чат."
+    elif delivery == "failed":
+        text += "\n\nДоставка account.json не подтверждена. Файл сохранён на хостинге."
+    elif delivery == "invalid":
+        return text + "\n\nФайл account.json не прошёл проверку и не отправлен."
     if entry.get("story") and (not entry.get("registering") or not read_status(entry).get("account_confirmed")):
         return text
     try:
@@ -1210,12 +1263,15 @@ async def stop_one(shared, number):
         stop_messages(shared)
     shared["bots"][number]["cancelled"] = True
     await stop_process(shared["bots"][number])
+    if shared["bots"][number].get("new_account"):
+        await finish_account_delivery(shared)
 
 
 async def stop_all(shared):
     stop_messages(shared)
     await cancel_launch(shared)
     await asyncio.gather(*(stop_process(entry) for entry in shared.get("bots", {}).values()))
+    await finish_account_delivery(shared)
     if shared.get("batch"):
         shared["batch_note"] = "Группа остановлена"
 
@@ -1628,11 +1684,15 @@ async def panel_action(shared, data):
 
 
 async def init_panel(app):
+    # Chat-only deployments use the same fixed owner as the optional Mini App.
+    owner = int(os.environ["BOT_OWNER_ID"])
+    if owner <= 0:
+        raise ValueError("BOT_OWNER_ID must be a positive Telegram user ID")
+    shared = app.bot_data
+    shared["account_sender"] = partial(app.bot.send_document, chat_id=owner)
     url = panel_url()
     if not url:
         return
-    owner = int(os.environ["BOT_OWNER_ID"])
-    shared = app.bot_data
     shared["web_runner"] = await serve(
         url, os.environ["BOT_TOKEN"], owner,
         lambda: panel_state(shared), lambda data: panel_action(shared, data),
