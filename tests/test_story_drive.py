@@ -714,6 +714,73 @@ class TransferTests(unittest.TestCase):
                 self.assertEqual(self.api.target, POINTS[after][landing+1])
                 self.api.session.send_json.assert_called_once()
 
+    def accept_mine_transfer(self):
+        self.begin("mine_road")
+        self.tick(self.offer)
+        self.now += 1
+        self.tick(self.offer)
+        self.api.session.send_json.assert_called_once()
+        return POINTS["mine_road"], LANDINGS["mine_road"][1]
+
+    def test_hidden_hud_during_skip_cannot_restart_bridge_or_tunnel(self):
+        road, landing = self.accept_mine_transfer()
+        self.assertIsNone(self.drive.snapshot(self.api.pos).get("target"))
+        self.drive.tick(self.api, None, False, True)
+        self.api.pos = road[RIDE_STOPS["mine_road"] - 2]
+        self.now += 3
+        self.tick(self.offer)
+        self.assertIsNone(self.api.target)
+        self.api.pos = road[landing]
+        self.tick()
+        self.now += 3
+        self.tick()
+        self.assertEqual(self.api.target, road[landing + 1])
+        self.api.session.send_json.assert_called_once()
+
+    def test_old_bridge_positions_and_checkpoints_are_ignored_after_landing(self):
+        for hidden in (False, True):
+            with self.subTest(hidden=hidden):
+                road, landing = self.accept_mine_transfer()
+                self.api.pos = road[landing]
+                self.tick()
+                self.now += 3
+                self.tick()
+                self.assertEqual(self.api.target, road[landing + 1])
+                if hidden:
+                    self.drive.tick(self.api, None, False, False)
+                for pos in (road[RIDE_STOPS["mine_road"] - 1], POINTS["arzamas"][21], road[landing-2]):
+                    self.api.pos = pos
+                    self.drive.tick(self.api, self.stage, True, True, offer=self.offer,
+                                    checkpoint=(pos[0] + 4, *pos[1:]))
+                    self.assertIsNone(self.api.target)
+                self.assertEqual(len(self.api.moves), 1)
+                self.api.pos = road[landing + 7]
+                self.tick()
+                self.assertEqual(self.api.target, road[landing + 8])
+                self.api.session.send_json.assert_called_once()
+
+    def test_already_passed_landing_samples_are_never_retried(self):
+        for mode in ("active", "cleared", "paused", "ahead_on_arrival"):
+            with self.subTest(mode=mode):
+                road, landing = self.accept_mine_transfer()
+                self.api.pos = road[landing]
+                if mode == "ahead_on_arrival":
+                    self.api.pos = (2433.98, 1703.1, 13.10)
+                self.tick()
+                self.now += 3
+                self.tick()
+                if mode == "ahead_on_arrival":
+                    self.assertEqual(self.api.target, road[landing + 2])
+                    continue
+                if mode == "paused":
+                    self.tick(ready=False)
+                elif mode == "cleared":
+                    self.api.target = None
+                self.api.pos = road[landing + 2]
+                self.tick()
+                self.assertEqual(self.api.target, road[landing + 3])
+                self.assertFalse(self.drive.failed)
+
     def test_landing_restarts_after_correction_and_loss_of_driver(self):
         self.begin("mine_road")
         self.tick(self.offer)

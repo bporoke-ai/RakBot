@@ -232,6 +232,7 @@ class StoryTrip:
         self.calls = set()
         self.mine_reply_tick = None
         self.mine_landing_tick = None
+        self.bridge_echo_tick = None
         self.mine_stop_tick = None
         self.mine_door_tick = None
         self.auto_mine_entry = False
@@ -871,7 +872,18 @@ class StoryTrip:
                 if elapsed == 12:
                     self.mine_landing_tick = self.state["ticks"]
                     self.transfer(0, POINTS["mine_road"][LANDINGS["mine_road"][1]])
+                if self.motion and self.mine_landing_tick is not None:
+                    road = POINTS["mine_road"]
+                    first = road[LANDINGS["mine_road"][1] + 1]
+                    if self.bridge_echo_tick is None and api.getbottargetposition() == first:
+                        self.bridge_echo_tick = self.state["ticks"]
+                        self.transfer(0, road[RIDE_STOPS["mine_road"] - 2])
+                        assert api.getbottargetposition() is None
+                    elif self.bridge_echo_tick is not None and self.state["ticks"] - self.bridge_echo_tick == 3:
+                        assert api.getbottargetposition() is None
+                        self.transfer(0, first)
             if math.dist(self.state["position"], POINTS["mine_road"][-3]) <= 0.18:
+                assert not self.motion or self.bridge_echo_tick is not None
                 assert self.rides == ["mine_road"]
                 self.ui(13, o=1, t=5, s=71, b=0, d=10, i="Хочешь пропустить поездку?", k="Да")
                 self.task("enter_mine")

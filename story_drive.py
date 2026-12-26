@@ -116,6 +116,7 @@ class SlavaDrive:
         self.requested_at = None
         self.still_since = self.still_pos = None
         self.ride_done = False
+        self.mine_landed = False
         self.parking_target = None
         self.last_rejoin = None
 
@@ -128,6 +129,14 @@ class SlavaDrive:
             return api.StopMoveToCoord(movement_id=movement)
         return True
 
+    def on_position(self, api, position):
+        """Cancel our command before a sync step can run from a stale bridge position."""
+        movement = self.move_id
+        if (movement is not None and self.mine_landed and position is not None
+                and not reachable(position, self.requested)):
+            # The worker owns the cursor and rechecks the final position on its next tick.
+            api.StopMoveToCoord(movement_id=movement)
+
     def fail(self, api, reason):
         self.failed = True
         self.stop(api)
@@ -135,6 +144,9 @@ class SlavaDrive:
         return True
 
     def snapshot(self, position):
+        if self.key == "mine_road" and self.requested_at is not None:
+            # There is no active road target during the server transfer.
+            return {"rejoin": self.status}
         if self.key:
             route = route_snapshot(self.key, POINTS[self.key], self.index, self.goal, position)
             if self.last_rejoin:
@@ -142,6 +154,17 @@ class SlavaDrive:
             return route
 
     def _select(self, pos):
+        if self.mine_landed:
+            # After a confirmed skip, neither the bridge nor the tunnel is a
+            # valid rejoin, even if the server briefly echoes an old position.
+            key, landing = LANDINGS["mine_road"]
+            path = POINTS[key]
+            distance, offset = join_point(pos, path[landing:])
+            if distance > JOIN_DISTANCE:
+                self.status = "К шахте · позиция вне дороги после переноса, жду координаты у шахты"
+                return False
+            self.key, self.index, self.goal = key, landing + max(1, offset), path[-1]
+            return True
         options = DRIVE_PATHS[self.stage]
         if self.stage == "drive_mine":
             # Stage 20 can start anywhere on the continuous approach from the
@@ -172,6 +195,14 @@ class SlavaDrive:
         """A position update can leave the old PyRakBR movement running."""
         if self.key not in VIDEO_SECONDS:
             return False
+        path = POINTS[self.key]
+        if (self.key == "mine_road" and LANDINGS["mine_road"][1] < self.index < len(path) - 1
+                and (self.move_id is not None or target is None)):
+            # After a server correction even a sub-metre sample can be behind
+            # the car. Reproject instead of retrying it or resuming after pause.
+            here, ahead = path[self.index:self.index + 2]
+            if segment_distance(pos, here, ahead) + 0.18 < math.dist(pos, here):
+                return True
         if self.move_id is not None:
             # A local interruption with no active target has its own retry limit.
             if target is None:
@@ -180,7 +211,6 @@ class SlavaDrive:
         if target is not None:
             return False
         # A pause can also hide a position change while we have no command.
-        path = POINTS[self.key]
         i = min(self.index, len(path) - 1)
         return segment_distance(pos, path[max(0, i - 1)], path[i]) > JOIN_DISTANCE
 
@@ -317,6 +347,13 @@ class SlavaDrive:
                 and self.index >= MINE_BRAKE_INDEX and not self.finish and not self.failed):
             # The entrance task can appear as we cross the pin, before braking ends.
             stage = "drive_mine"
+        if (self.stage == "drive_mine" and stage in (None, "drive_arzamas")
+                and (self.requested_at is not None or self.mine_landed)):
+            # A hidden or stale HUD must not undo an accepted shortcut.
+            self.stop(api)
+            self.still_since = None
+            self.status = "К шахте · жду возвращения задания после переноса"
+            return True
         if stage != self.stage:
             self.stop(api)
             self._reset(stage)
@@ -366,10 +403,11 @@ class SlavaDrive:
                     self.still_since, self.still_pos = now, pos
                 if now - self.still_since < LANDING_SECONDS:
                     return True
-                # The landing is a reference, never a command to reverse to the pin.
-                landing += 1
+                self.mine_landed = True
+                self.key = self.goal = None  # Select the next point from the actual position.
+            else:
+                self.key, self.index, self.goal = key, landing, POINTS[key][-1]
             self.requested_at = self.still_since = None
-            self.key, self.index, self.goal = key, landing, POINTS[key][-1]
             self.ride_done = True
             self.last_rejoin = "Сервер подтвердил перенос · " + NAMES[key]
         if target is not None:
@@ -420,7 +458,7 @@ class SlavaDrive:
             self.status = "24/7 · жду машину на парковке АЗС"
             return True
         if self.key is None and not self._select(pos):
-            return self.failed or self._checkpoint(api, pos, checkpoint)
+            return self.failed or self.mine_landed or self._checkpoint(api, pos, checkpoint)
 
         path = POINTS[self.key]
         if (self.key == "styling" and self.index < len(path) and point(parking)

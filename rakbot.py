@@ -1006,7 +1006,9 @@ def worker(profile, mode, tutorial=False):
             note("Сервер прислал координаты")
         # Stopping a route can synchronously call on_move_end, which takes lock.
         if story_mode:
-            recording.on_transfer(api, position=world_point((x, y, z)))
+            position = world_point((x, y, z))
+            drive.on_position(api, position)
+            recording.on_transfer(api, position=position)
 
     @emitter.on("OnSetInterior", sync=True)
     def on_interior(api, interior_id):
