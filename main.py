@@ -813,7 +813,15 @@ def bot_keyboard(context, number, entry):
         active = context.bot_data.get("message_bot") == number and message_running(context.bot_data)
         rows.append([(("⏹ Стоп автотекста" if active else "▶ Автотекст"), f"b:{prefix}:autotext")])
         rows.append([("⏹ Остановить", f"b:{prefix}:stop")])
-        options = read_status(entry).get("spawn_options")
+        details = read_status(entry)
+        if details.get("story_source"):
+            rows.extend([
+                [("Пауза сюжета", f"b:{prefix}:tutorial_pause"),
+                 ("Продолжить", f"b:{prefix}:tutorial_resume")],
+                [("Пикап", f"b:{prefix}:tutorial_pickup"),
+                 ("Взаимодействие", f"b:{prefix}:tutorial_interact")],
+            ])
+        options = details.get("spawn_options")
         if isinstance(options, list):
             for item in options:
                 if type(item) is int and 0 <= item <= 999999999:
@@ -1343,6 +1351,12 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         handler = {"status": status_command, "logs": logs_command, "stop": stop_command}.get(parts[3])
         if parts[3] in ("control", "text", "buttons", "interfaces", "chat", "walk", "halt", "coords", "character", "players", "inventory", "dialog") and len(parts) == 4:
             await show_control(update, context, parts[2], parts[3])
+        elif parts[3] in ("tutorial_pause", "tutorial_resume", "tutorial_pickup", "tutorial_interact") and len(parts) == 4:
+            entry = selected_bot(context, context.args)
+            if entry is None or not read_status(entry).get("story_source"):
+                await show_screen(update, "Сюжет не запущен.", reply_markup=menu())
+                return
+            await queue_control(update, context, entry, int(parts[2]), parts[3])
         elif parts[3] == "tutorial" and len(parts) == 4:
             entry = selected_bot(context, context.args)
             if entry is None:

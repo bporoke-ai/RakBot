@@ -1042,12 +1042,19 @@ def check(case):
         session = api.session
         session.connected = True
         session.send_json = Mock(return_value=True)
+        if case == "source":
+            def source_reply(gui, data, **kwargs):
+                if gui == 63:
+                    state["responses"].append(data["bk"])
+                    state["next"] = "kiosk"
+                return True
+            session.send_json.side_effect = source_reply
         registration = session.registration
 
         def server(message):
             registration.handle(dict(interface_id=InterfaceID.AUTH, json=message))
 
-        server({"o": 1, "r": int(trip is not None or case in ("taken", "existing", "south"))})
+        server({"o": 1, "r": int(trip is not None or case in ("taken", "existing", "south", "source"))})
         if invalid:
             session.send_json.assert_not_called()
             return True
@@ -1109,8 +1116,12 @@ def check(case):
             emitter.emit("onQuestTask", api, MILESTONES[0]["task"])
         elif action == "training":
             emitter.emit("onNpcDialog", api, "Дядя Слава | Обучение", "Текст", 42, [{"key": 11, "text": "Хорошо"}])
+            if case == "source":
+                emitter.emit("onReceiveJSON", api, 63, {"t": 1, "b": [{"bk": 11}]}, key=63)
         elif action == "kiosk":
             emitter.emit("onQuestTask", api, MILESTONES[1]["task"])
+            if case == "source":
+                emitter.emit("onReceiveJSON", api, 3, {"o": 1, "m": 100000}, key=3)
         if south and state["ticks"] == 22:
             # Inject later HUD captions to check callback wiring, without simulating a successful trip.
             for stage in MILESTONES[2:]:
@@ -1118,7 +1129,7 @@ def check(case):
             emitter.emit("DonatMenuOpen", api, 0, 0, False, [], 0)
         if south and state["ticks"] == 24:
             emitter.emit("onNotification", api, "Ты успешно завершил стартовое обучение!", "", False)
-        if state["ticks"] >= 26:
+        if state["ticks"] >= (60 if case == "source" else 26):
             signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
     clock = SimpleNamespace(**vars(rakbot.time))
@@ -1129,6 +1140,7 @@ def check(case):
           patch("logic.movement.time", clock), patch("story_transport.time", clock), patch.object(rakbot, "time", clock),
           patch("story_actions.time", clock), patch("story_interfaces.time", clock),
           patch("story_shop.time", clock), patch("story_medkit.time", clock),
+          patch("slava_source.driver.time", clock), patch("slava_source.scripts.tutorial.time", clock),
           patch.object(BotAPI, "connect", connect), patch.object(BotAPI, "is_connected", return_value=True),
           patch.object(Bot, "_load_scripts"), patch.object(Bot, "close"),
           patch("socket.socket.connect", side_effect=AssertionError),
@@ -1137,7 +1149,10 @@ def check(case):
         old = account.read_bytes()
         profile = rakbot.get_profile("192.0.2.1", 7777, "Test_Demo", pending=True)
         expected = profile.read_bytes()
-        result = rakbot.worker(profile, "auto" if registering else "existing", True)
+        # Legacy fixtures assert the old, sampled waypoints. Exercise the new
+        # default in its own worker, with the full BRTR drive in check_source.py.
+        result = rakbot.worker(profile, "auto" if registering else "existing", True,
+                               source_story=case == "source")
         if "trip_error" in state:
             raise state["trip_error"]
         info = json.loads(profile.with_name("status.json").read_text())
@@ -1155,6 +1170,10 @@ def check(case):
                 return
             assert state["responses"] == [7, 11], info["tutorial_trace"][-12:]
             state["api"].sendchat.assert_not_called()
+            if case == "source":
+                assert info["story_source"] and info["story_progress"]["total"] == 30
+                assert [c.args[1] for c in state["api"].session.send_json.call_args_list
+                        if c.args[0] == 3] == [dict(t=1, r=8)], info["tutorial_trace"][-10:]
             if south:
                 state["api"].GetFreeReward.assert_called_once_with()
                 assert info["story_progress"]["completed"]
@@ -1165,8 +1184,9 @@ def check(case):
 
 if __name__ == "__main__":
     if len(sys.argv) == 1:
-        for variant in ("join", "join_other", "existing", "auto", "taken", "registration_required", "south", "routes",
+        for variant in ("join", "join_other", "existing", "auto", "taken", "registration_required", "south", "routes", "source",
                         "trip", "trip_early", "trip_motion", "trip_canister", "trip_return", "trip_repair"):
             subprocess.run([sys.executable, __file__, variant], check=True, timeout=15)
+        subprocess.run([sys.executable, str(ROOT / "tests/check_source.py")], check=True, timeout=30)
     else:
         check(sys.argv[1])

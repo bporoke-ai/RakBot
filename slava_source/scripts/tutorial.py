@@ -1,15 +1,21 @@
-"""Small, opt-in tutorial driver for the RakSAMP relay."""
+"""RakSAMP tutorial port. PyRakBR supplies live sync, events and the driving seat."""
 
-import os
 from bisect import bisect_right
 import math
 import struct
 import time
 from pathlib import Path
 
-from br_side.constants import RPC as BrRpc, PacketReliability as BrRel
-from br_side.parsers import parse_interface_sync, parse_show_dialog
-from samp_side.constants import PacketID as SampID
+from core.bitstream import BitStream
+from samp.constants import RPC as BrRpc, PacketReliability as BrRel, PacketID as SampID
+from samp.interfaces import parse_json_payload as parse_interface_sync
+from samp.parsers import RPCParser
+
+SPEED = 1.25
+
+
+def parse_show_dialog(payload):
+    return RPCParser.show_dialog(BitStream(payload))
 
 GOALS = (
     "Подойти к дяде Славе", "Перекусить в уличном киоске",
@@ -56,13 +62,13 @@ def load_car_route(filename="tutorial_car_route.bin"):
                   for i in range(count))
     if any(packet[:1] != b"\x22" or len(packet) != 66 for _, packet in route):
         raise ValueError("tutorial car route packet")
+    if (any(not math.isfinite(t) or t < 0 or not all(map(math.isfinite, struct.unpack_from("<10f", frame, 9)))
+            for t, frame in route) or any(b[0] < a[0] for a, b in zip(route, route[1:]))):
+        raise ValueError("invalid tutorial route coordinates or time")
     return route
 
 
 def setup(api, events):
-    if os.environ.get("BRBYPASS_TUTORIAL") != "1":
-        return
-
     routes = {7: load_car_route(), 12: load_car_route("tutorial_styling_route.bin"),
               13: load_car_route("tutorial_fuel_route.bin"),
               15: load_car_route("tutorial_fuel_exit_route.bin"),
@@ -90,15 +96,25 @@ def setup(api, events):
              "reward_cleanup_due": 0.0, "reward_cleanup_done": False,
              "reward_packages_seen": False,
              "final_exp_notice": False,
-             "quest_reward_due": 0.0}
+             "quest_reward_due": 0.0, "hired": False, "skip_sent": 0.0,
+             "skip_until": 0.0, "route_stage": None, "pending": []}
 
     def schedule(gui, data, delay, label):
-        state["due"] = time.monotonic() + delay
-        state["reply"] = (gui, data, label, state["stage"])
+        due = time.monotonic() + delay
+        item = (gui, data, label, state["stage"])
+        if item == state["reply"] or any(prev == item for _, prev in state["pending"]):
+            return
+        if state["reply"]:
+            state["pending"].append((state["due"], state["reply"]))
+        state["pending"].append((due, item))
+        state["pending"].sort(key=lambda pair: pair[0])
+        state["due"], state["reply"] = state["pending"].pop(0)
         api.log(f"[TUTORIAL] {label} queued stage={state['stage']}")
 
     def on_command(cmd, text):
         if cmd == "tutorial_pause":
+            if state["paused"]:
+                return True
             state["paused"] = True
             state["paused_at"] = time.monotonic()
             api.log("[TUTORIAL] paused")
@@ -137,6 +153,10 @@ def setup(api, events):
         return False
 
     def on_packet(event):
+        if state["paused"]:
+            return False
+        if not state["reply"] and state["pending"]:
+            state["due"], state["reply"] = state["pending"].pop(0)
         send_repeat_pickup()
         if state["reward_cleanup_due"] and time.monotonic() >= state["reward_cleanup_due"]:
             state["reward_cleanup_due"] = 0.0
@@ -160,8 +180,12 @@ def setup(api, events):
             api.send_br_interface(13, {"c": 13, "t": 1, "s": -1, "b": notice_bit},
                                   reliability=BrRel.RELIABLE, ordering_channel=0)
             api.log(f"[TUTORIAL] shop notice b={notice_bit} sent")
-        if state["skip_trip_due"] and not state["paused"] and time.monotonic() >= state["skip_trip_due"]:
+        if state["skip_trip_due"] and time.monotonic() >= state["skip_until"]:
             state["skip_trip_due"] = 0.0
+        if (state["skip_trip_due"] and time.monotonic() >= state["skip_trip_due"]
+                and api.stopped_for_skip()):
+            state["skip_trip_due"] = 0.0
+            state["skip_sent"] = time.monotonic()
             api.send_br_interface(13, {"c": 13, "t": 0, "s": 71, "b": 0},
                                   reliability=BrRel.RELIABLE, ordering_channel=0)
             api.log("[TUTORIAL] skip trip yes sent")
@@ -188,6 +212,7 @@ def setup(api, events):
                     state["medkit_sent_at"] = time.monotonic()
                 if label == "mine job accept":
                     state["repeat_pickup"] = False
+                    state["hired"] = True
                     api.log("[TUTORIAL] mine job accepted; walk to ore")
                 if label == "reward packages":
                     schedule(127, {"cmd": 4, "id": 4, "pg": 1}, 0.5, "reward package open")
@@ -197,9 +222,9 @@ def setup(api, events):
             if not state["medkit_hint_seen"]:
                 api.log(f"[TUTORIAL] shop response missing: server did not send UI 87 id={22 if state['stage'] == 8 else 24}")
         body = event.get("body", b"")
-        if body[:1] != b"\x1b":
-            return False
-        screen = parse_interface_sync(body[1:])
+        screen = event.get("screen")
+        if screen is None and body[:1] == b"\x1b":
+            screen = parse_interface_sync(body[1:])
         if not screen or "interface_id" not in screen:
             return False
         gui_id = screen["interface_id"]
@@ -222,7 +247,10 @@ def setup(api, events):
                 matches = [i for i, name in enumerate(GOALS, 1) if name == goal]
                 if not matches:
                     matches = [i for i, name in enumerate(GOALS, 1) if name in goal]
-                state["stage"] = next((i for i in matches if i > state["stage"]), matches[0] if matches else 0)
+                state["stage"] = event.get("stage") or next(
+                    (i for i in matches if i > state["stage"]), matches[0] if matches else 0)
+                state["pending"] = [p for p in state["pending"] if p[1][2] == "hint close"]
+                state["skip_trip_due"] = 0.0
                 state["goal"] = goal
                 if not (state["reply"] and state["reply"][2] == "hint close"):
                     state["reply"] = None
@@ -239,6 +267,7 @@ def setup(api, events):
                 state["medkit_wait_reported"] = False
                 api.log(f"[TUTORIAL] goal {state['stage']}: {goal}")
                 if state["stage"] in routes and state["stage"] not in (22, 29):
+                    state["route_stage"] = None
                     state["route_start"] = 0.0
                     state["route_index"] = -1
                     state["route_vehicle"] = 0
@@ -246,7 +275,8 @@ def setup(api, events):
                     state["route_done"] = False
                 if state["stage"] == 7:
                     state["stage7_call_sent"] = False
-                if state["stage"] == 28:
+                if state["stage"] in (20, 28):
+                    state["skip_sent"] = 0.0
                     state["skip_trip_accepted"] = False
                     state["skip_warp_due"] = 0.0
                 if state["stage"] == 29:
@@ -262,7 +292,10 @@ def setup(api, events):
             schedule(28, {"t": 0}, 0.1, "styling close")
         if state["paused"] or (data.get("o") != 1 and not (gui_id == 63 and data.get("t") == 1)
                               and not (gui_id == 73 and state["stage"] == 30)):
-            if gui_id == 13 and data.get("not") == 1 and state["stage"] in (22, 29):
+            if gui_id == 13 and data.get("c") == 1 and data.get("b", 0) == 0:
+                state["skip_trip_due"] = 0.0
+            if (gui_id == 13 and data.get("not") == 1 and state["stage"] in (22, 29)
+                    and state["skip_sent"] and not state["skip_trip_accepted"]):
                 state["skip_trip_accepted"] = True
                 state["route_start"] = 0.0
                 state["route_index"] = -1
@@ -274,8 +307,17 @@ def setup(api, events):
             return False
         if (gui_id == 13 and state["stage"] in (22, 29) and data.get("s") == 71
                 and data.get("t") == 5 and data.get("k") == "Да"):
+            if state["skip_sent"] or state["skip_trip_due"] or data.get("b", 0) != 0:
+                return False
+            if any(field in data for field in ("cost", "price", "currency")):
+                return False
             state["skip_trip_due"] = time.monotonic() + 1.1
+            duration = data.get("d", 10)
+            state["skip_until"] = time.monotonic() + (duration if type(duration) is int else 10)
+            api.brake()
             api.log("[TUTORIAL] skip trip prompt received; yes queued")
+            return False
+        if gui_id == 13 and data.get("s") == 71:
             return False
         if gui_id == 13 and state["stage"] == 30 and data.get("s") == 91:
             schedule(13, {"c": 13, "t": 1, "s": 91, "b": data.get("b", 1)}, 7.1, "level up notice")
@@ -502,10 +544,17 @@ def setup(api, events):
                        28 if state["stage"] in (28, 29) and not state["skip_trip_accepted"] else
                        29 if state["stage"] == 29 and state["skip_trip_accepted"] else
                        state["stage"])
+        if state["skip_sent"] and not state["skip_trip_accepted"]:
+            return False
+        if state["skip_trip_due"] or state["paused"]:
+            return False
         if (route_stage not in routes or state["route_skip"] or body[:1] != bytes([SampID.VEHICLE_SYNC])
                 or len(body) < 38):
             return False
+        state["route_stage"] = route_stage
         route = routes[route_stage]
+        if route_stage in (22, 29) and now_before_transfer(state, route, body):
+            return False
         vehicle = struct.unpack_from("<H", body, 1)[0]
         now = time.monotonic()
         if not state["route_start"]:
@@ -530,7 +579,7 @@ def setup(api, events):
             api.log("[TUTORIAL] route stopped: vehicle changed")
             return False
         elapsed = max(0.0, (state["paused_at"] or now) - state["route_start"])
-        target = max(0, bisect_right(route_times[route_stage], elapsed * 1.25) - 1)
+        target = max(0, bisect_right(route_times[route_stage], elapsed * SPEED) - 1)
         if route_stage == 7 and not state["stage7_call_sent"]:
             target = min(target, len(route) - 50)
         # Keep consecutive vehicle sync frames when the timer falls behind.
@@ -538,7 +587,7 @@ def setup(api, events):
         packet = bytearray(route[state["route_index"]][1])
         struct.pack_into("<H", packet, 1, vehicle)
         vx, vy, vz = struct.unpack_from("<3f", packet, 37)
-        speed = 0.0 if state["paused"] else 1.25
+        speed = 0.0 if state["paused"] or state["route_index"] == len(route) - 1 else SPEED
         struct.pack_into("<3f", packet, 37, vx * speed, vy * speed, vz * speed)
         api.send_to_br(packet, reliability=BrRel.UNRELIABLE_SEQUENCED)
         if now - state["route_log"] >= 2.0:
@@ -555,7 +604,16 @@ def setup(api, events):
                      29: "uncle"}[route_stage])
         return True
 
+    def now_before_transfer(state, route, body):
+        # A closed banner alone is not a new position. Ignore stale bridge updates.
+        if time.monotonic() < state["skip_warp_due"]:
+            return True
+        i = max(0, state["route_index"])
+        target = struct.unpack_from("<3f", route[i][1], 25)
+        return math.dist(target, struct.unpack_from("<3f", body, 25)) > 8
+
     events.on("OnCommand", on_command)
     events.on("OnRpcBRReceive", on_rpc)
     events.on("OnPacketBRReceive", on_packet)
     events.on("OnPacketSAMPReceive", on_samp)
+    return state, routes

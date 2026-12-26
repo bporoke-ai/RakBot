@@ -88,6 +88,7 @@ def join_index(pos, points, door=False):
 class RecordedRoute:
     def __init__(self, clock=time.monotonic):
         self.clock = clock
+        self.legs = routes()
         self.key = None
         self.move_id = None
         self.index = 0
@@ -117,7 +118,7 @@ class RecordedRoute:
             return
         # Door steps are at most 15 m. A local correction is not a transfer.
         changed = type(interior) is int and (interior > 0 if entering else interior == 0)
-        target = self.requested if movement is not None else routes()[self.key]["points"][-1]
+        target = self.requested if movement is not None else self.legs[self.key]["points"][-1]
         if changed or (position is not None and math.dist(position, target) > 15):
             self.transferred = True
             self.finish = None
@@ -127,7 +128,7 @@ class RecordedRoute:
         """Report a recorded stop before the normal interaction at the marker."""
         if self.transferred or self.finish not in ("door", "interact"):
             return False
-        target = routes()[self.key]["points"][-1]
+        target = self.legs[self.key]["points"][-1]
         return sync_standing(api, target, 0.45, inside=self.key in INDOOR_LEGS)
 
     def fail(self, api, reason):
@@ -140,7 +141,7 @@ class RecordedRoute:
         """Walk back beyond the curb, then follow the same samples to the door."""
         if self.key != "drive_shop.walk" or self.finish != "door" or self.failed or self.move_id is not None:
             return False
-        points = routes()[self.key]["points"]
+        points = self.legs[self.key]["points"]
         for index in range(len(points) - 2, -1, -1):
             if 2.5 <= math.dist(position, points[index]) <= 5:
                 self.index = index
@@ -151,7 +152,7 @@ class RecordedRoute:
     def snapshot(self, position):
         if self.goal is None or self.index is None or self.transferred:
             return None
-        return route_snapshot(self.key, routes()[self.key]["points"], self.index, self.goal, position)
+        return route_snapshot(self.key, self.legs[self.key]["points"], self.index, self.goal, position)
 
     def tick(self, api, stage, ready, *, hired=False, door_target=None):
         """Keep the walking cursor across pauses. Hand off at the recorded stop."""
@@ -182,7 +183,7 @@ class RecordedRoute:
             self.finish = self.status = self.goal = None
             self.retries = 0
             self.start_at = None
-        leg = routes().get(key)
+        leg = self.legs.get(key)
         if not leg:
             return False
         if not ready:
