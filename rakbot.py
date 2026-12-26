@@ -258,13 +258,14 @@ def worker(profile, mode, tutorial=False):
     sys.path.insert(0, str(ENGINE))
     from bot import Bot
     from core import logger
+    from core.bitstream import BitStream
     from logic.json_ui import JsonUIConfig
     from logic.registration import RegistrationConfig
     from logic.events import emitter
     from samp.constants import RPC
     from samp.interfaces import InterfaceID, build_json_packet
     from samp.packets import PacketBuilder
-    from samp.parsers import RPC_PARSERS
+    from samp.parsers import RPC_PARSERS, RPCParser
     from samp.sync import PlayerSyncScheduler
 
     # Console output is discarded by the parent; keep structured diagnostics instead.
@@ -722,6 +723,17 @@ def worker(profile, mode, tutorial=False):
             if str(value) == account["password"]:
                 return "[скрыто]"
         return value
+
+    @emitter.on("onReceiveRPC", key=RPC.SCR_SET_VEHICLE_POS, sync=True)
+    def on_vehicle_position(api, rpc_id, payload):
+        # PyRakBR does not emit OnSetPosition for a vehicle-only correction.
+        # This callback precedes the position update and the next sync step.
+        if (not story_mode or not drive.mine_landed or drive.move_id is None
+                or len(payload) < 14 or not transport.driving_assigned(api)):
+            return
+        vehicle = RPCParser.set_vehicle_pos(BitStream(payload))
+        if vehicle and vehicle["vehicle_id"] == transport.car[0]:
+            drive.on_position(api, world_point((vehicle["x"], vehicle["y"], vehicle["z"])))
 
     @emitter.on("onReceiveRPC", sync=True)
     def on_unknown_rpc(api, rpc_id, payload):

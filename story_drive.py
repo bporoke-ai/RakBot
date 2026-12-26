@@ -133,7 +133,7 @@ class SlavaDrive:
         """Cancel our command before a sync step can run from a stale bridge position."""
         movement = self.move_id
         if (movement is not None and self.mine_landed and position is not None
-                and not reachable(position, self.requested)):
+                and self._displaced(position, self.requested)):
             # The worker owns the cursor and rechecks the final position on its next tick.
             api.StopMoveToCoord(movement_id=movement)
 
@@ -193,25 +193,27 @@ class SlavaDrive:
 
     def _displaced(self, pos, target):
         """A position update can leave the old PyRakBR movement running."""
-        if self.key not in VIDEO_SECONDS:
+        key, index = self.key, self.index
+        if key not in VIDEO_SECONDS:
             return False
-        path = POINTS[self.key]
-        if (self.key == "mine_road" and LANDINGS["mine_road"][1] < self.index < len(path) - 1
+        path = POINTS[key]
+        if (key == "mine_road" and LANDINGS["mine_road"][1] < index < len(path) - 1
                 and (self.move_id is not None or target is None)):
             # After a server correction even a sub-metre sample can be behind
             # the car. Reproject instead of retrying it or resuming after pause.
-            here, ahead = path[self.index:self.index + 2]
+            here, ahead = path[index:index + 2]
             if segment_distance(pos, here, ahead) + 0.18 < math.dist(pos, here):
                 return True
         if self.move_id is not None:
-            # A local interruption with no active target has its own retry limit.
-            if target is None:
+            # After a skip the callback may already have cancelled a stale command.
+            # Rejoin the mine approach even for corrections within 36 metres.
+            if target is None and not self.mine_landed:
                 return not reachable(pos, self.requested)
             return segment_distance(pos, self.origin, self.requested) > RETRY_ROAD_DISTANCE
         if target is not None:
             return False
         # A pause can also hide a position change while we have no command.
-        i = min(self.index, len(path) - 1)
+        i = min(index, len(path) - 1)
         return segment_distance(pos, path[max(0, i - 1)], path[i]) > JOIN_DISTANCE
 
     def _move(self, api, pos, target, radius, label, tolerance, **motion):
@@ -361,8 +363,14 @@ class SlavaDrive:
             return False
         if self.failed:
             return True
-        if self.requested_at is not None and self.clock() - self.requested_at >= 15:
-            return self.fail(api, "за 15 с сервер не подтвердил перенос после пропуска поездки")
+        if self.requested_at is not None:
+            # The 15 seconds cover the server's reply. A timely arrival still
+            # needs its full stop, but a new correction cannot renew the deadline.
+            deadline = self.requested_at + 15
+            settling = (self.key == "mine_road" and self.still_since is not None
+                        and self.still_since < deadline)
+            if self.clock() >= deadline and not settling:
+                return self.fail(api, "за 15 с сервер не подтвердил перенос после пропуска поездки")
         pos = point(api.getbotposition())
         if not ready or not driver or api.getbotinterior() != 0 or not pos:
             self.still_since = None

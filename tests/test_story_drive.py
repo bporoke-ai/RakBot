@@ -781,6 +781,50 @@ class TransferTests(unittest.TestCase):
                 self.assertEqual(self.api.target, road[landing + 3])
                 self.assertFalse(self.drive.failed)
 
+    def test_late_arrival_gets_full_stop_before_departure(self):
+        road, landing = self.accept_mine_transfer()
+        self.now += 14
+        self.api.pos = road[landing]
+        self.tick()
+        self.now += 1
+        self.tick()
+        self.assertFalse(self.drive.failed)
+        self.assertIsNone(self.api.target)
+        self.now += 2
+        self.tick()
+        self.assertEqual(self.api.target, road[landing + 1])
+        self.api.session.send_json.assert_called_once()
+
+    def test_correction_after_timeout_cannot_extend_the_wait(self):
+        road, landing = self.accept_mine_transfer()
+        self.now += 14
+        self.api.pos = road[landing]
+        self.tick()
+        self.now += 2
+        self.api.pos = road[RIDE_STOPS["mine_road"]]
+        self.tick()
+        self.tick()
+        self.assertTrue(self.drive.failed)
+        self.assertFalse(self.api.moves)
+        self.api.session.send_json.assert_called_once()
+
+    def test_local_position_change_cancels_stale_command_before_next_sync(self):
+        road, landing = self.accept_mine_transfer()
+        self.api.pos = road[landing]
+        self.tick()
+        self.now += 3
+        self.tick()
+        self.drive.on_position(self.api, self.api.pos)
+        self.assertEqual(self.api.target, road[landing + 1])
+        for offset in (2, 8, 1):
+            self.api.pos = road[landing + offset]
+            self.drive.on_position(self.api, self.api.pos)
+            self.assertIsNone(self.api.target)
+            self.tick()
+            self.assertFalse(self.drive.failed)
+            self.assertEqual(self.api.target, road[landing + offset + 1])
+        self.api.session.send_json.assert_called_once()
+
     def test_landing_restarts_after_correction_and_loss_of_driver(self):
         self.begin("mine_road")
         self.tick(self.offer)

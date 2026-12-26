@@ -391,6 +391,17 @@ class StoryTrip:
         self.player.update_position(*self.state["position"])
         self.events.emit("OnSetPosition", self.api, *self.state["position"])
 
+    def vehicle_position(self, vehicle_id, xyz):
+        """Apply a vehicle-only correction through the pinned client's actual dispatcher."""
+        import struct
+        from samp.constants import RPC
+        from samp.packets import PacketBuilder, RPCBuilder
+
+        payload = struct.pack("<Hfff", vehicle_id, *xyz)
+        packet = PacketBuilder.rpc(RPCBuilder.create(RPC.SCR_SET_VEHICLE_POS, payload))
+        self.api.session.handler.process_packet({"type": "packet", "data": packet})
+        self.state["position"] = self.player.get_position()
+
     def ui(self, interface, **data):
         # Use the same parser and the same event order as PyRakBR.
         from samp.interfaces import build_json_packet, parse_json_payload
@@ -877,7 +888,14 @@ class StoryTrip:
                     first = road[LANDINGS["mine_road"][1] + 1]
                     if self.bridge_echo_tick is None and api.getbottargetposition() == first:
                         self.bridge_echo_tick = self.state["ticks"]
-                        self.transfer(0, road[RIDE_STOPS["mine_road"] - 2])
+                        bridge = road[RIDE_STOPS["mine_road"] - 2]
+                        if self.auto_canister:
+                            self.vehicle_position(self.seat + 1, bridge)
+                            assert api.getbottargetposition() == first
+                            self.vehicle_position(self.seat, bridge)
+                            assert math.dist(self.state["position"], bridge) < 0.01
+                        else:
+                            self.transfer(0, bridge)
                         assert api.getbottargetposition() is None
                     elif self.bridge_echo_tick is not None and self.state["ticks"] - self.bridge_echo_tick == 3:
                         assert api.getbottargetposition() is None
