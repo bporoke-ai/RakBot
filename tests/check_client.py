@@ -897,7 +897,7 @@ class StoryTrip:
             signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
 
-def check_join(Bot):
+def check_join(Bot, ip, port, nick):
     """Run the pinned client's join builder and reject handler without a socket."""
     from samp.api import BotAPI
     from samp.constants import RPC
@@ -906,13 +906,15 @@ def check_join(Bot):
 
     def connect(api):
         session = api.session
+        assert (session.server_ip, session.server_port) == (ip, port)
         session.connected = True
         with patch.object(session.protocol, "send_with_header") as send:
             session.send_rpc_client_join()
         packet = send.call_args.args[0]
         parsed = parse_packet(packet)
         assert parsed["rpc_id"] == RPC.CLIENT_JOIN
-        assert parsed["payload"] == bytes.fromhex("864a8b6b016b06000000") + b"\x09Test_Demo"
+        name = nick.encode("ascii")
+        assert parsed["payload"] == bytes.fromhex("864a8b6b016b06000000") + bytes([len(name)]) + name
         session.protocol.on_send_packet(b"", {"entries": [{"original_payload": packet}]})
         reject = PacketBuilder.rpc(RPCBuilder.create(RPC.CONNECTION_REJECTED, b"\x01"))
         session.handler.process_packet({"type": "packet", "data": reject})
@@ -925,16 +927,13 @@ def check_join(Bot):
           patch.object(BotAPI, "connect", connect), patch.object(Bot, "_load_scripts"),
           patch.object(Bot, "close"), patch("socket.socket.connect", side_effect=AssertionError),
           patch("socket.socket.sendto", side_effect=AssertionError)):
-        profile = rakbot.get_profile("80.66.82.170", 5125, "Test_Demo")
+        profile = rakbot.get_profile(ip, port, nick)
         assert rakbot.worker(profile, "existing") == 1
         info = json.loads(profile.with_name("status.json").read_text())
         assert info["state"] == "connection_rejected", info["failure"]
         assert info["failure"]["stage"] == "CONNECTION_REJECTED"
         assert info["failure"]["reason"].startswith("1:")
         assert any("CLIENT_JOIN отправлен" in line for line in info["events"])
-        rakbot.configure_client_join("192.0.2.1", 5125)
-        default = PacketBuilder.rpc_build("client_join", "Test_Other")
-        assert parse_packet(default)["payload"] == RPCBuilder.payload_client_join("Test_Other")[0]
     print("join OK")
 
 
@@ -942,7 +941,9 @@ def check(case):
     sys.path.insert(0, os.environ.get("RAKBOT_TEST_ENGINE", str(rakbot.ENGINE)))
     from bot import Bot
     if case == "join":
-        return check_join(Bot)
+        return check_join(Bot, "80.66.82.170", 5125, "Test_Demo")
+    if case == "join_other":
+        return check_join(Bot, "192.0.2.1", 7777, "Test_Other")
     if case == "routes":
         return check_movement(Bot)
     from samp.api import BotAPI
@@ -1089,7 +1090,7 @@ def check(case):
 
 if __name__ == "__main__":
     if len(sys.argv) == 1:
-        for variant in ("join", "existing", "auto", "taken", "registration_required", "south", "routes",
+        for variant in ("join", "join_other", "existing", "auto", "taken", "registration_required", "south", "routes",
                         "trip", "trip_early", "trip_motion", "trip_canister", "trip_return", "trip_repair"):
             subprocess.run([sys.executable, __file__, variant], check=True, timeout=15)
     else:

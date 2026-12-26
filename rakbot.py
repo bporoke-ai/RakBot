@@ -40,24 +40,23 @@ REVISION = "a9a862783f73db64c84694a27b90f5047296e591"
 ENGINE = DATA / ("PyRakBR-" + REVISION)
 
 # Only the fixed version fields from the Dec 26 CLIENT_JOIN, before the nickname length.
-JOIN_VERSIONS = {("80.66.82.170", 5125): bytes.fromhex("864A8B6B016B06000000")}
+JOIN_VERSION = bytes.fromhex("864A8B6B016B06000000")
 
 
-def configure_client_join(ip, port):
+def configure_client_join():
     """Each worker has its own PyRakBR registry. Leave the engine cache untouched."""
     from samp.packets import RPC_BUILDERS, RPCBuilder
 
-    version = JOIN_VERSIONS.get((ip, int(port)))
     original = RPCBuilder.payload_client_join
 
     def build_join(nickname, server_challenge=None):
         data, bits = original(nickname, server_challenge)
         if not data.startswith(bytes.fromhex("864A8B6B026906000000")):
             raise ValueError("Unexpected PyRakBR CLIENT_JOIN layout")
-        return version + data[len(version):], bits
+        return JOIN_VERSION + data[len(JOIN_VERSION):], bits
 
     rpc_id, _ = RPC_BUILDERS["client_join"]
-    RPC_BUILDERS["client_join"] = (rpc_id, build_join if version else original)
+    RPC_BUILDERS["client_join"] = (rpc_id, build_join)
 
 
 def prepare_engine():
@@ -1449,7 +1448,7 @@ def worker(profile, mode, tutorial=False):
 
     bot = None
     try:
-        configure_client_join(account["ip"], account["port"])
+        configure_client_join()
         note(f"PyRakBR {REVISION[:8]} · подключение к серверу")
         report("connecting")
         try:
