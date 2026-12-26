@@ -232,7 +232,7 @@ def valid_point(p):
             all(type(x) in (int,float) and math.isfinite(x) for x in p))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ShopDialog:
     stage: str
     fields: dict
@@ -245,6 +245,14 @@ class ShopDialog:
 
 class StoryActions:
     kiosk_version = 4
+
+    __slots__ = ("answered_dialog", "case_collected", "case_requested", "config",
+                 "disconnected", "exit_attempts", "exit_next", "fresh_dialog",
+                 "fuel_requested", "inventory_requested_at", "kiosk_delivered",
+                 "medkit", "medkit_press", "mine", "order_file", "parking_called",
+                 "pump_contact", "repair_before", "repair_requests",
+                 "repair_retry_at", "repair_step_at", "sent", "sent_by_stage",
+                 "stage", "status", "trace_food_request")
 
     def __init__(self, config=None):
         self.config = config or {}

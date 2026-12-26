@@ -40,6 +40,8 @@ def read_health(api):
 
 class MedkitPress:
     """The hold is local. Only the final choice goes to interface 33."""
+    __slots__ = ("due", "items", "match", "status")
+
     def __init__(self, items, match, received_at=None):
         self.items = items
         self.match = match
@@ -63,6 +65,8 @@ class MedkitPress:
 
 class MedkitUse:
     """Track a single use request independently of the heal notice and exit task."""
+    __slots__ = ("advanced", "after", "before", "notice", "requested_at", "slot")
+
     def __init__(self, slot, before):
         self.slot = slot
         self.before = before

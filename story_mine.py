@@ -14,6 +14,8 @@ def finite(v):
 
 
 class MineController:
+    __slots__ = ("clock", "last_phase", "last_progress", "rounds", "status")
+
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.rounds = set()

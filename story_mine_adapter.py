@@ -13,6 +13,9 @@ def valid_round(value):
 
 class MineAdapter:
     """One instance per worker; no cross-account shared state."""
+    __slots__ = ("active", "clock", "disabled", "enabled", "interface_id",
+                 "lock", "sent", "seq", "server", "state")
+
     def __init__(self, config=None, clock=time.monotonic):
         config = config if isinstance(config, dict) else {}
         self.interface_id = config.get("interface_id")

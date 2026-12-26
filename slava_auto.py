@@ -1,9 +1,6 @@
 """Подбор сервера и проверка ответов до регистрации нового персонажа."""
-import asyncio
 import json
 import re
-import secrets
-from ipaddress import IPv4Address
 
 from miniapp_http import PanelError
 
@@ -18,11 +15,15 @@ RANDOM_TOTAL = RANDOM_SERVER_COUNT * RANDOM_BOTS_PER_SERVER
 
 def random_password():
     """Случайный пароль из шести цифр, включая ведущие нули."""
+    import secrets
+
     return f"{secrets.randbelow(1_000_000):06d}"
 
 
 def random_servers(servers, count=RANDOM_SERVER_COUNT, *, rng=None):
     """Случайная выборка без повторений; меньше count, если серверов мало."""
+    import secrets
+
     pool = list(dict.fromkeys(servers))
     pick = (rng or secrets.SystemRandom()).sample
     return pick(pool, min(count, len(pool)))
@@ -35,6 +36,8 @@ def _number(value):
 
 
 def available_servers(rows):
+    from ipaddress import IPv4Address
+
     if not isinstance(rows, list):
         raise PanelError("Список серверов имеет неизвестный формат.", 502)
     slots = {}
@@ -60,6 +63,11 @@ def available_servers(rows):
 
 
 async def fetch_servers():
+    # asyncio and aiohttp are only needed for this network call, which runs in
+    # the control process. Workers use RegistrationGate and must not pay for
+    # the asyncio/logging/ssl bundle at import time.
+    import asyncio
+
     import aiohttp
 
     try:
@@ -92,6 +100,8 @@ def queue_notice(message):
 
 class RegistrationGate:
     """Called under the worker lock. Never switch after registration may have started."""
+
+    __slots__ = ("rejection", "started", "submitted", "world_events")
 
     def __init__(self):
         self.started = False

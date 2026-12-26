@@ -130,6 +130,9 @@ def at_cashier(api):
 
 
 class ShopVisit:
+    __slots__ = ("arrived", "door", "entrance", "entry_requested", "events",
+                 "inside", "pin_visible", "progress_saved", "retried", "stepping_back")
+
     def __init__(self, entrance, *, position=None, goal=None):
         self.entrance = entrance
         self.door = tuple(routes()[entrance + ".walk"]["points"][-1])

@@ -86,6 +86,10 @@ def join_index(pos, points, door=False):
 
 
 class RecordedRoute:
+    __slots__ = ("arrived_at", "awaiting_task", "best", "clock", "failed", "finish",
+                 "goal", "index", "key", "legs", "move_id", "progress", "requested",
+                 "retries", "start_at", "status", "tolerance", "transferred")
+
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.legs = routes()
