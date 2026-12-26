@@ -113,6 +113,16 @@ class SourceTest(unittest.TestCase):
         self.assertEqual(self.state["route_index"], -1)
         self.drive(key)
 
+    def test_poll_events_skips_intro_cinematic_without_tick(self):
+        # Катсцена Cin_FTUE (gui 76) закрывается обработкой очереди экранов,
+        # без движения и полного tick сюжета: так гейт регистрации не ждёт
+        # задание, которое заблокировано этой катсценой.
+        self.driver.screen(76, {"o": 1, "c": "Cin_FTUE-1"})
+        self.assertEqual(self.sent(76), [])
+        self.driver.poll_events()
+        self.assertEqual(self.sent(76), [dict(t=1)])
+        self.assertEqual(self.state["stage"], 0)
+
     def test_all_stages_and_frames(self):
         self.assertEqual(len(tutorial.GOALS), 30)
         self.assertEqual(sum(map(len, self.driver.tracks.values())), 9168)
