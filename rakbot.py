@@ -1167,13 +1167,23 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
     signal.signal(signal.SIGINT, stop)
 
     def manual_control_pending():
+        # Called many times per loop iteration; reuse the file result for a
+        # short window instead of stat+read on every call. Manual control
+        # latency stays within one worker tick.
+        now = time.monotonic()
+        cache = getattr(manual_control_pending, "_cache", None)
+        if cache is not None and cache[0] > now:
+            return cache[1]
         if not control_request.exists():
-            return False
-        try:
-            action = json.loads(control_request.read_text()).get("action")
-            return action != "scheduled_chat" and not (archive and action in COMMANDS)
-        except (OSError, ValueError, AttributeError):
-            return True
+            result = False
+        else:
+            try:
+                action = json.loads(control_request.read_text()).get("action")
+                result = action != "scheduled_chat" and not (archive and action in COMMANDS)
+            except (OSError, ValueError, AttributeError):
+                result = True
+        manual_control_pending._cache = (now + 0.05, result)
+        return result
 
     def update_approach(api, auth_state, manual):
         """Only a fresh spawn may move before a task. It cannot unlock story actions."""
@@ -1544,7 +1554,14 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
         note(f"PyRakBR {REVISION[:8]} · подключение к серверу")
         report("connecting")
         try:
-            scheduler = StorySync() if source_story else PlayerSyncScheduler()
+            # Same idle sync backoff as StorySync, without changing legacy rates.
+            idle_sync = dict(sync_idle_after_min=3.0, sync_idle_after_max=6.0,
+                             sync_idle_backoff_factor_min=1.5, sync_idle_backoff_factor_max=2.0,
+                             player_idle_interval_multiplier_min=4.0,
+                             player_idle_interval_multiplier_max=8.0,
+                             vehicle_idle_interval_multiplier_min=4.0,
+                             vehicle_idle_interval_multiplier_max=8.0)
+            scheduler = StorySync() if source_story else PlayerSyncScheduler(**idle_sync)
             bot = HeadlessBot(
                 account["ip"], account["port"], account["nick"],
                 sync_scheduler=scheduler, fps=50,
@@ -2348,16 +2365,30 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
                          and (menus.menu is not None or mine_adapter.matches(bot.api)
                               or callable(getattr(bot.api, "get_story_mine_state", None))))
             moving = (approach.move_id is not None
+                      or (archive is not None and archive.walk.move_id is not None)
                       or (kiosk_run is not None and kiosk_run.move_id is not None))
             if story_mode and (kiosk_run is not None or drive.move_id is not None or recording.move_id is not None
                                or (not drive.failed and (drive.requested_at is not None or drive.still_since is not None))
                                or transport.return_move is not None or drive.finish == "exit"
                                or menus.next_prompt() is not None or
+                               (archive is not None and transport.driving_assigned(bot.api)) or
                                menus.stage in ENTER_CAR | {"parking", "approach", "return_first", "start_engine",
                                                            "medkit_buy", "medkit_use", "exit_shop",
                                                            "repair_buy", "exit_second_shop"}):
                 moving = True
-            time.sleep(0.05 if mine_poll or archive else 0.1 if moving else 1)
+            # Archive bots used to spin at 20 Hz even while waiting, in a
+            # cutscene, paused or done. Keep the fast tick while anything is
+            # actually moving or being answered; idle tiers only stretch the
+            # gaps between checks (sync and scheduled replies stay on time).
+            if mine_poll or (archive and moving):
+                delay = 0.05
+            elif archive:
+                delay = 0.5 if (archive.state["paused"] or archive.state["stage"] == 30) else 0.2
+            elif moving:
+                delay = 0.1
+            else:
+                delay = 1
+            time.sleep(delay)
         report("stopped")
         return 0
     except Exception as exc:
