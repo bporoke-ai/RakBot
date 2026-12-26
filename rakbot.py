@@ -2004,6 +2004,10 @@ def worker(profile, mode, tutorial=False):
                                         action_api, menus.station,
                                         current=lambda: not story_actions.pending_dialog(action_api.GetDialog())
                                         and frozen is False and current_action())
+                                elif (recording.finish == "door" and action_stage == "enter_mine" and can_walk
+                                      and recording.clock() - recording.arrived_at < 1):
+                                    # The entrance usually transfers the player on contact.
+                                    story_actions.status = "Вход в шахту · жду перехода в интерьер"
                                 elif recording.finish in ("door", "interact") and can_walk:
                                     label = {"enter_mine": "Вход в шахту", "exit_mine": "Выход из шахты",
                                              "uniform": "Рабочая форма", "deliver_ore": "Лента сдачи руды",
@@ -2206,6 +2210,7 @@ def worker(profile, mode, tutorial=False):
             moving = (approach.move_id is not None
                       or (kiosk_run is not None and kiosk_run.move_id is not None))
             if story_mode and (kiosk_run is not None or drive.move_id is not None or recording.move_id is not None
+                               or (not drive.failed and (drive.requested_at is not None or drive.still_since is not None))
                                or transport.return_move is not None or drive.finish == "exit"
                                or menus.next_prompt() is not None or
                                menus.stage in ENTER_CAR | {"parking", "approach", "return_first", "start_engine",

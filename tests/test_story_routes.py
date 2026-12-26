@@ -301,6 +301,6 @@ class TestRecordedRoute(unittest.TestCase):
         self.assertGreater(status["remaining"], math.dist(api.pos, status["goal"]))
         details = {"character": {"position": api.pos}, "story_route": status}
         log = format_story_log(1, {"online": True}, details, True)
-        self.assertIn("Конец участка · 2378.58", log)
-        self.assertIn("Цель движения · 2380.60", log)
+        self.assertIn("Конец участка · 2379.02", log)
+        self.assertIn("Цель движения · 2384.44", log)
         self.assertIn(f"осталось {expected:.1f} м", log)

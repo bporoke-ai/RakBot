@@ -423,7 +423,9 @@ class StoryMenus:
                     self.prompts.pop("line", None)
         elif interface == getattr(ids, "NOTIFICATION", None):
             if self.stage in ("drive_mine", "return_final"):
-                self.ride_offer = ride_offer(data, time.monotonic())
+                # A progress toast can arrive while we are still braking.
+                if (closed and data.get("b", 0) == 0) or data.get("s") == 71 or data.get("b") == 0:
+                    self.ride_offer = ride_offer(data, time.monotonic())
             self._notice(data, closed)
 
     def start_prompt(self, prompt):

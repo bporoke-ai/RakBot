@@ -93,8 +93,8 @@ class DriveTests(unittest.TestCase):
         return self.drive.tick(self.api, stage, ready, self.transport.driving_assigned(self.api), **kw)
 
     def test_exact_recorded_points_and_completion_radii(self):
-        sizes = {"first_shop": 26, "styling": 32, "fuel": 77, "pull_out": 3, "arzamas": 86,
-                 "mine_road": 351, "home_road": 85, "home_park": 26}
+        sizes = {"first_shop": 26, "styling": 32, "fuel": 77, "pull_out": 3, "arzamas": 59,
+                 "mine_road": 392, "home_road": 85, "home_park": 26}
         self.assertEqual({k: len(v) for k, v in POINTS.items()}, sizes)
         self.assertEqual([k for names in DRIVE_PATHS.values() for k in names], list(POINTS))
         for stage, keys in DRIVE_PATHS.items():
@@ -341,7 +341,7 @@ class DriveTests(unittest.TestCase):
     def test_video_path_is_continuous_through_tunnel_and_mine_gate(self):
         self.assertEqual(POINTS["arzamas"][-1], POINTS["mine_road"][0])
         self.assertEqual(VIDEO_SECONDS["arzamas"][-1], VIDEO_SECONDS["mine_road"][0])
-        self.assertEqual(POINTS["mine_road"][-1], (2381.17, 1664.59, 12.92))
+        self.assertEqual(POINTS["mine_road"][-1], (2384.67, 1664.44, 12.94))
         self.assertEqual(DRIVE_KEYS["arzamas"][1:4], (32, 32, 32))
         self.assertEqual(DRIVE_KEYS["mine_road"][-1], 32)
         for key in ("arzamas", "mine_road"):
@@ -356,7 +356,7 @@ class DriveTests(unittest.TestCase):
                 self.assertLess(math.dist(a, b) / dt, 50)
         road = POINTS["mine_road"]
         for anchor in ((2827.06, -90.11, 22.88), (2910.59, 412.98, 26.43),
-                       (2698.17, 1124.32, 18.7), (2418.67, 1673.29, 13.15)):
+                       (2698.17, 1124.32, 18.7), (2418.38, 1671.74, 13.14)):
             self.assertIn(anchor, road)
 
     def test_mine_parking_finishes_braking_after_early_task_change(self):
@@ -531,7 +531,7 @@ class DriveTests(unittest.TestCase):
         log = format_story_log(1, {"online": True}, {"story_route": route}, True)
         self.assertIn("точка 55", log)
         self.assertIn("2310.70, -1761.04, 21.03", log)
-        self.assertIn("точка 22/86", log)
+        self.assertIn(f"точка 22/{len(road)}", log)
         self.api.arrive()
         self.tick("drive_mine")
         self.assertEqual(self.api.target, road[22])
@@ -704,9 +704,41 @@ class TransferTests(unittest.TestCase):
                 self.assertIsNone(self.api.target)
                 self.api.interior = 0
                 self.tick()
+                if key == "mine_road":
+                    self.now += 2.99
+                    self.tick()
+                    self.assertIsNone(self.api.target)
+                    self.now += 0.02
+                    self.tick()
                 self.assertEqual(self.drive.key, after)
                 self.assertEqual(self.api.target, POINTS[after][landing+1])
                 self.api.session.send_json.assert_called_once()
+
+    def test_landing_restarts_after_correction_and_loss_of_driver(self):
+        self.begin("mine_road")
+        self.tick(self.offer)
+        self.now += 1
+        self.tick(self.offer)
+        self.api.pos = (2433.94, 1704.53, 13.92)
+        self.tick()
+        self.now += 2
+        self.api.pos = (2433.94, 1704.54, 13.08)
+        self.tick()
+        self.now += 2
+        self.tick(driver=False)
+        self.tick()
+        self.now += 2
+        self.api.session.players.bot.get_velocity.return_value = (0, 0, 0.04)
+        self.tick()
+        self.api.session.players.bot.get_velocity.return_value = (0, 0, 0)
+        self.tick()
+        self.now += 2
+        self.tick(self.offer)
+        self.assertFalse(self.api.moves)
+        self.now += 1
+        self.tick()
+        self.assertEqual(self.api.target, (2433.96, 1703.75, 13.1))
+        self.api.session.send_json.assert_called_once()
 
     def test_velocity_position_and_pause_restart_the_stop_timer(self):
         for key in LANDINGS:
@@ -761,6 +793,9 @@ class TransferTests(unittest.TestCase):
             menus.enter(stage)
             menus.receive(13, OFFER, Interfaces)
             self.assertIsNotNone(menus.ride_offer)
+            active = menus.ride_offer
+            menus.receive(13, {"o": 1, "t": 1, "s": -1, "b": 1, "i": "Прогресс сохранён"}, Interfaces)
+            self.assertIs(menus.ride_offer, active)
             menus.receive(13, {"c": 1}, Interfaces)
             self.assertIsNone(menus.ride_offer)
             menus.receive(13, OFFER, Interfaces)
@@ -969,7 +1004,7 @@ class TransportTests(unittest.TestCase):
         self.assertIsNone(self.api.target)
         self.api.setbotvehicle.assert_not_called()
 
-    def test_leave_only_at_mine_or_home_parking_after_one_second(self):
+    def test_leave_only_after_stopping_at_mine_or_home_parking(self):
         for stage, key in (("enter_mine", "mine_road"), ("return_final", "home_park")):
             with self.subTest(stage=stage):
                 self.actions.enter(stage)
@@ -979,10 +1014,17 @@ class TransportTests(unittest.TestCase):
                     now.return_value = 10
                     api.pos = POINTS[key][-1]
                     self.transport.exit(self.actions, api)
-                    now.return_value = 10.99
+                    if key == "mine_road":
+                        now.return_value = 13
+                        api.session.players.bot.get_velocity.return_value = (0.01, 0, 0)
+                        self.transport.exit(self.actions, api)
+                        api.session.players.bot.get_velocity.return_value = (0, 0, 0)
+                        self.transport.exit(self.actions, api)
+                    deadline = 16 if key == "mine_road" else 11
+                    now.return_value = deadline - 0.01
                     self.transport.exit(self.actions, api)
                     api.setbotvehicle.assert_not_called()
-                    now.return_value = 11
+                    now.return_value = deadline
                     self.transport.exit(self.actions, api)
                     self.transport.exit(self.actions, api)
                     api.setbotvehicle.assert_called_once_with(0)

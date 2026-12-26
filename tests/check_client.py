@@ -230,6 +230,11 @@ class StoryTrip:
         self.arrival_tick = {}
         self.moves = {key: [] for key in POINTS}
         self.calls = set()
+        self.mine_reply_tick = None
+        self.mine_landing_tick = None
+        self.mine_stop_tick = None
+        self.mine_door_tick = None
+        self.auto_mine_entry = False
         self.inv_opened = None
         self.hint_opened = None
         self.hud_restored = False
@@ -260,7 +265,8 @@ class StoryTrip:
     def move(self, *xyz, mode, **kwargs):
         assert mode == ("vehicle" if self.seat else "walk")
         if self.seat:
-            paths = DRIVE_PATHS["drive_arzamas" if self.stage == "enter_second_car" else self.stage]
+            drive_stage = {"enter_second_car": "drive_arzamas", "enter_mine": "drive_mine"}
+            paths = DRIVE_PATHS[drive_stage.get(self.stage, self.stage)]
             key = paths[-1] if paths[0] in self.rides else paths[0]
             assert xyz in POINTS[key] or (key == "first_shop" and xyz == self.parking) or (
                 key == "styling" and xyz == self.garage), (key, xyz)
@@ -270,11 +276,14 @@ class StoryTrip:
                 assert kwargs["movement_keys_mode"] == f"always:{DRIVE_KEYS[key][index]}"
                 assert kwargs["randomization"] == 0 and 0 < kwargs["coord_delay"] <= 10
                 if key == "arzamas" and index > MINE_CALL_INDEX:
-                    assert {"t": 9, "b": 1} in self.sent(65)
+                    assert self.sent(65)[5:] == [{"t": 2, "b": 1}]
+                if key == "mine_road" and self.mine_reply_tick is not None:
+                    assert self.mine_landing_tick is not None
+                    assert self.state["ticks"] - self.mine_landing_tick >= 12
             else:
                 assert "coord_delay" not in kwargs and "movement_keys_mode" not in kwargs
             if key == "arzamas" and not self.moves[key]:
-                assert self.stage == "enter_second_car" and {"t": 8, "b": 1} in self.sent(65)
+                assert self.stage == "enter_second_car" and self.sent(65)[4:] == [{"t": 2, "b": 1}]
                 assert xyz == (2200.78, -1786.24, 20.98)
             assert math.dist(xyz, self.state["position"]) <= (96 if key in ("first_shop", "styling") else 36)
             self.moves[key].append(xyz)
@@ -314,6 +323,9 @@ class StoryTrip:
                 assert 0.5 <= (self.board_request_at - self.board_task_at) * .25 <= 0.75
                 self.driver_at = self.board_request_at * .25 + switch_state_after
                 return True
+        if not key and self.stage == "enter_mine":
+            assert self.at("mine_road") and self.state["ticks"] - self.mine_stop_tick >= 12
+            assert self.player.get_velocity() == (0, 0, 0)
         if not key and self.stage == "drive_shop":
             assert math.dist(self.state["position"], self.parking) < 0.18
         self.seat = key
@@ -615,14 +627,17 @@ class StoryTrip:
                 self.task("enter_shop")
 
     def late_call(self, kind, start, lines, durations=None):
+        # Both calls on the way to the mine have the same wire type.
+        call_type = 2 if kind in (8, 9) else kind
         if kind not in self.calls:
             self.calls.add(kind)
+            self.call_start = len(self.sent(65))
             if kind in (8, 9):
                 self.ui(39, c=1)
-            self.ui(65, o=1, h="Дядя Слава", t=kind, b="Ответить",
+            self.ui(65, o=1, h="Дядя Слава", t=call_type, b="Ответить",
                     s="Нажмите 'Ответить' для ответа на звонок дяди Славы.")
-        elif {"t": kind, "b": 1} in self.sent(65):
-            assert self.sent(65).count({"t": kind, "b": 1}) == 1
+        elif len(self.sent(65)) > self.call_start:
+            assert self.sent(65)[self.call_start:] == [{"t": call_type, "b": 1}]
             return self.conversation(start, lines, durations)
         return False
 
@@ -644,14 +659,21 @@ class StoryTrip:
             assert not any(c.kwargs.get("notification_s") == 71
                            for c in self.api.send_notification_response.call_args_list)
             self.rides.append(key)
-            after, landing = LANDINGS[key]
-            self.transfer(0, POINTS[after][landing])
+            self.ui(13, c=1, b=0)
+            if key == "mine_road":
+                self.mine_reply_tick = self.state["ticks"]
+            else:
+                after, landing = LANDINGS[key]
+                self.transfer(0, POINTS[after][landing])
 
     def step(self):
         api = self.api
         # Before the mine, only parking and a cashier without a streamed
         # pickup use the context button. All other targets have their own IDs.
         mine_interactions = api.pickup_interact.call_count - (1 if self.auto_canister else 2)
+        if self.auto_mine_entry:
+            # Automatic entry replaces the first context interaction.
+            mine_interactions += 1
         if self.motion:
             self.player.advance_movement_step()
             self.state["position"] = self.player.get_position()
@@ -842,10 +864,33 @@ class StoryTrip:
         elif self.stage == "drive_mine":
             if "mine_road" not in self.rides and self.state["position"][1] > -1255:
                 self.ride("mine_road")
-            if self.at("mine_road"):
+            if self.mine_reply_tick is not None:
+                elapsed = self.state["ticks"] - self.mine_reply_tick
+                if elapsed == 8:
+                    self.transfer(0, (2433.94, 1704.53, 13.92))
+                if elapsed == 12:
+                    self.mine_landing_tick = self.state["ticks"]
+                    self.transfer(0, POINTS["mine_road"][LANDINGS["mine_road"][1]])
+            if math.dist(self.state["position"], POINTS["mine_road"][-3]) <= 0.18:
                 assert self.rides == ["mine_road"]
+                self.ui(13, o=1, t=5, s=71, b=0, d=10, i="Хочешь пропустить поездку?", k="Да")
                 self.task("enter_mine")
-        elif self.stage == "enter_mine" and self.at("enter_mine.walk") and mine_interactions == 1:
+        elif self.stage == "enter_mine" and self.seat and self.at("mine_road"):
+            if self.mine_stop_tick is None:
+                self.mine_stop_tick = self.state["ticks"]
+        elif self.stage == "enter_mine" and self.at("enter_mine.walk"):
+            if self.mine_door_tick is None:
+                self.mine_door_tick = self.state["ticks"]
+            waited = self.state["ticks"] - self.mine_door_tick
+            if self.early_boarding:
+                assert mine_interactions == 0
+                if waited < 2:
+                    return
+                self.auto_mine_entry = True
+            elif not mine_interactions:
+                return
+            else:
+                assert mine_interactions == 1 and waited >= 4
             self.transfer(3, "uniform.walk")
             self.task("uniform")
         elif self.stage == "uniform" and self.at("uniform.walk") and mine_interactions == 2:

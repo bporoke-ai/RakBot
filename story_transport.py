@@ -279,6 +279,10 @@ class StoryTransport:
                 or api.getbottargetposition() is not None or not here):
             self.stopped = None
             return
+        if key == "mine_road" and point(api.session.players.bot.get_velocity()) != (0, 0, 0):
+            self.stopped = None
+            actions.status = "Шахта · жду полной остановки перед выходом"
+            return
         shop = key == "first_shop"
         if shop and parking_marker(parking):
             near = math.dist(here, parking) <= 0.8
@@ -292,7 +296,7 @@ class StoryTransport:
         if not self.stopped or self.stopped[0] != key or math.dist(here, self.stopped[1]) > 0.5:
             self.stopped = key, here, now
         # The station call controller already checks for a one-second stop.
-        delay = 2 if shop else 0 if key == "pull_out" else 1
+        delay = {"first_shop": 2, "pull_out": 0, "mine_road": 3}.get(key, 1)
         if now - self.stopped[2] < delay:
             actions.status = "Машина · остановился перед выходом"
             return

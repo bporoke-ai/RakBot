@@ -46,11 +46,14 @@ RIDE_STOPS = {
     "home_road": len(POINTS["home_road"]) - 1,
 }
 LANDINGS = {
-    "mine_road": ("mine_road", POINTS["mine_road"].index((2433.94, 1704.53, 13.10))),
+    "mine_road": ("mine_road", POINTS["mine_road"].index((2433.94, 1704.54, 13.08))),
     "home_road": ("home_park", 0),
 }
 STOP_SECONDS = 1.0
 BRIDGE_WAIT = 2.0
+LANDING_SECONDS = 3.0
+# The task can change as the car crosses the pin during the last braking legs.
+MINE_BRAKE_INDEX = POINTS["mine_road"].index((2394.70, 1665.45, 12.93))
 INITIAL = {"first_shop", "styling"}
 PRECISE = {"fuel", "pull_out", "mine_road", "home_park"}
 NAMES = {
@@ -274,6 +277,7 @@ class SlavaDrive:
             return True
         _, notification, button = offer
         self.requested_at = now
+        self.still_since = None
         # Both captured answers use t=0 and omit c, unlike the generic
         # send_notification_response helper which would echo t=5 and add c.
         sent = api.session.send_json(13, {"b": button, "s": notification, "t": 0},
@@ -310,7 +314,7 @@ class SlavaDrive:
             # let the normal stage reset rejoin from the current position.
             self.stage = stage
         if (stage == "enter_mine" and driver and self.key == "mine_road"
-                and self.index >= len(POINTS["mine_road"]) - 2 and not self.finish and not self.failed):
+                and self.index >= MINE_BRAKE_INDEX and not self.finish and not self.failed):
             # The entrance task can appear as we cross the pin, before braking ends.
             stage = "drive_mine"
         if stage != self.stage:
@@ -345,9 +349,25 @@ class SlavaDrive:
             # Never drive across the gap, even if a checkpoint or a position
             # correction arrives while the server is processing the response.
             key, landing = LANDINGS[self.key]
-            if target is not None or math.dist(pos, POINTS[key][landing]) > JOIN_DISTANCE:
+            arrival = POINTS[key][landing]
+            mine = key == "mine_road"
+            if target is not None or math.dist(pos, arrival) > (2 if mine else JOIN_DISTANCE):
+                self.still_since = None
                 self.status = "Машина · жду подтверждения переноса от сервера"
                 return True
+            if mine:
+                # The server restores the seat and corrects Z after the first position.
+                self.status = "К шахте · жду полной остановки машины после переноса"
+                if point(api.session.players.bot.get_velocity()) != (0, 0, 0):
+                    self.still_since = None
+                    return True
+                now = self.clock()
+                if self.still_since is None or math.dist(pos, self.still_pos) > 0.1:
+                    self.still_since, self.still_pos = now, pos
+                if now - self.still_since < LANDING_SECONDS:
+                    return True
+                # The landing is a reference, never a command to reverse to the pin.
+                landing += 1
             self.requested_at = self.still_since = None
             self.key, self.index, self.goal = key, landing, POINTS[key][-1]
             self.ride_done = True
