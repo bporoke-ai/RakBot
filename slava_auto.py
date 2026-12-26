@@ -2,12 +2,30 @@
 import asyncio
 import json
 import re
+import secrets
 from ipaddress import IPv4Address
 
 from miniapp_http import PanelError
 
 SERVERS_URL = "https://api.blackrussia.online/client/servers.json"
 MAX_ATTEMPTS = 3
+# «Дядя Слава 2» из пяти ботов: случайный пул серверов, из которого
+# каждый бот получает свой адрес, а оставшиеся адреса — запасные
+# на случай очереди на основном сервере.
+RANDOM_BOT_COUNT = 5
+RANDOM_SERVER_COUNT = 10
+
+
+def random_password():
+    """Случайный пароль из шести цифр, включая ведущие нули."""
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def random_servers(servers, count=RANDOM_SERVER_COUNT, *, rng=None):
+    """Случайная выборка без повторений; меньше count, если серверов мало."""
+    pool = list(dict.fromkeys(servers))
+    pick = (rng or secrets.SystemRandom()).sample
+    return pick(pool, min(count, len(pool)))
 
 
 def _number(value):

@@ -122,7 +122,9 @@ def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, *, q
     if mode not in ("existing", "auto"):
         raise ValueError("Неизвестный тип входа")
     account = profile_path(ip, port, nick)
-    if quick and (mode != "auto" or password is not None or not tutorial):
+    if quick and (mode != "auto" or not tutorial
+                  or (password is not None and (not isinstance(password, str)
+                                                or not re.fullmatch(r"[0-9]{6}", password)))):
         raise ValueError("Автоподбор поддерживает только регистрацию нового персонажа")
     if mode == "existing" and password is None and not account.is_file():
         raise ValueError("Нет сохранённого пароля")

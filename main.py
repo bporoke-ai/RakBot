@@ -21,7 +21,8 @@ from launch_plan import PAIR_COUNT, PAIR_TOTAL, LaunchTarget, pair_preview, read
 from miniapp_cards import bot_card, world_evidence
 from miniapp_http import PanelError, panel_url, serve
 from miniapp_launch import parse_launch, server_address, valid_nick
-from slava_auto import MAX_ATTEMPTS, fetch_servers
+from slava_auto import (MAX_ATTEMPTS, RANDOM_BOT_COUNT, RANDOM_SERVER_COUNT,
+                        fetch_servers, random_password, random_servers)
 from story_log import format_story_log
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import local_test, configured_test
@@ -120,7 +121,9 @@ def batch_summary(data):
     in_world = sum(world_evidence(item) for item in snapshots)
     pending = sum(item.get("state") in ("submitted", "registration_pending")
                   and not world_evidence(item) for item in snapshots)
-    plan = f"План — {PAIR_COUNT} серверов по 2 бота\n" if data.get("paired") else ""
+    plan = (f"План — {PAIR_COUNT} серверов по 2 бота\n" if data.get("paired") else
+            f"План — {RANDOM_BOT_COUNT} бота на случайных серверах из пула до {RANDOM_SERVER_COUNT}\n"
+            if data.get("random_servers") else "")
     remaining = max(0, total - attempted)
     queue = f"В очереди: {remaining}"
     if remaining and data.get("stop_launch"):
@@ -495,7 +498,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     context.user_data.clear()
     await show_screen(update, "🤖 RakBot\n\nДядя Слава — новый персонаж и автоматический выбор сервера\n"
-                      "Дядя Слава 2 — новый аккаунт или 10×2 для сохранённых персонажей\n"
+                      "Дядя Слава 2 — один или пять новых персонажей либо 10×2 для сохранённых\n"
                       "👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n📊 Статус — управление и обучение",
                       reply_markup=menu())
 
@@ -551,10 +554,32 @@ async def begin_mode(update, context, mode):
             update,
             "Дядя Слава 2\n\n«Новый аккаунт» — сам выберу сервер, ник и пароль для одного персонажа. "
             "Если ник занят, выберу другой. После подтверждения регистрации начну сюжет.\n\n"
+            "«5 ботов · 10 серверов» — случайно выберу до десяти серверов из списка, "
+            "раздам пять ботов по разным серверам, каждому сгенерирую свободный ник "
+            "и пароль из шести цифр. Если ник занят, заменю ник; если на сервере "
+            "очередь — возьму запасной сервер из того же пула.\n\n"
             "«10×2» — по два сохранённых персонажа на каждом из десяти серверов.",
             reply_markup=keyboard([[("Новый аккаунт · 1 бот", "mode:slava_new")],
+                                   [("5 ботов · 10 случайных серверов", "mode:slava_random")],
                                    [("10×2 · сохранённые аккаунты", "mode:slava_pairs")],
                                    [("↩ Назад", "menu")]]))
+        return
+    if mode == "slava_random":
+        await show_screen(update, "Дядя Слава 2 · выбираю случайные серверы…")
+
+        async def announce():
+            await show_screen(update, "Дядя Слава 2 · запускаю 5 ботов на случайных серверах. "
+                              "У каждого бота свой сервер, ник и пароль из 6 цифр. "
+                              "Пароль будет в карточке персонажа после подтверждения регистрации, "
+                              "а account.json придёт в этот чат после выхода каждого бота.",
+                              reply_markup=menu())
+            return await update.effective_chat.send_message("Дядя Слава 2 · подготовка запуска 5 ботов")
+
+        try:
+            async with batch_lock(context.bot_data):
+                await start_quick_slava_random(context.bot_data, announce)
+        except PanelError as exc:
+            await show_screen(update, str(exc), reply_markup=menu())
         return
     if mode in ("slava", "slava_new"):
         title = "Дядя Слава 2" if mode == "slava_new" else "Дядя Слава"
@@ -766,6 +791,44 @@ async def start_quick_slava(shared, announce=None):
     await start_batch(shared, [LaunchTarget(ip, port, nick, "-")], "slava", announce, alternatives=servers[1:])
 
 
+async def start_quick_slava_random(shared, announce=None):
+    """Five new characters on a random pool of up to ten servers.
+
+    Each bot gets a distinct primary server from the pool, a nickname that is
+    free locally (and not reused for the same server in this batch) and its
+    own password of six digits. The remaining pool servers are passed as
+    alternatives: a bot moves to one only when the game reports a queue or
+    no free slots before registration starts.
+    """
+    if batch_running(shared):
+        raise PanelError("Сначала остановите текущую группу.", 409)
+    limit = mode_limit("slava")
+    if limit < RANDOM_BOT_COUNT:
+        raise PanelError(f"Для запуска {RANDOM_BOT_COUNT} ботов нужно BOT_MAX={RANDOM_BOT_COUNT}. "
+                         f"На хостинге задано BOT_MAX={limit}. Установите {RANDOM_BOT_COUNT} и перезапустите RakBot.")
+    servers = await fetch_servers()
+    pool = random_servers(servers, RANDOM_SERVER_COUNT)
+    if not pool:
+        raise PanelError("Нет доступных серверов со свободными местами. Повторите запуск позже.", 503)
+    targets = []
+    used_by_server = {}
+    passwords = set()
+    for index in range(RANDOM_BOT_COUNT):
+        # With a short pool the last servers are reused; nicknames are still
+        # kept distinct per server through used_by_server.
+        ip, port = pool[index % len(pool)]
+        used = used_by_server.setdefault((ip, port), set())
+        nick = rakbot.random_nick(ip, port, used)
+        used.add(nick.casefold())
+        password = random_password()
+        while password in passwords:
+            password = random_password()
+        passwords.add(password)
+        targets.append(LaunchTarget(ip, port, nick, password))
+    alternatives = pool[RANDOM_BOT_COUNT:] if len(pool) > RANDOM_BOT_COUNT else []
+    await start_batch(shared, targets, "slava", announce, alternatives=alternatives)
+
+
 async def send_account_on_exit(entry, send_document):
     """Only a newly created, confirmed character may produce a private receipt."""
     if not entry.get("new_account") or not entry.get("registering"):
@@ -793,19 +856,37 @@ async def send_account_on_exit(entry, send_document):
         logging.getLogger(__name__).warning("Account delivery failed: %s", type(exc).__name__)
 
 
-async def finish_account_delivery(shared):
-    task = shared.get("account_delivery_task")
-    if task is not None:
+async def finish_account_delivery(shared, number=None):
+    deliveries = shared.get("account_deliveries") or {}
+    if number is not None:
+        task = deliveries.pop(number, None)
+        if task is None:
+            return
+        if shared.get("account_delivery_task") is task:
+            shared.pop("account_delivery_task", None)
         await asyncio.shield(task)
-        shared.pop("account_delivery_task", None)
+        return
+    tasks = list(deliveries.values())
+    legacy = shared.pop("account_delivery_task", None)
+    if legacy is not None and legacy not in tasks:
+        tasks.append(legacy)
+    deliveries.clear()
+    for task in tasks:
+        await asyncio.shield(task)
 
 
 async def start_batch(shared, targets, mode, announce=None, *, alternatives=None):
     """Call under batch_lock, for both chat and Mini App launches."""
     if batch_running(shared) or not 1 <= len(targets) <= mode_limit(mode):
         raise PanelError("Проверьте лимит и остановите текущие процессы.", 409)
-    if alternatives is not None and (mode != "slava" or len(targets) != 1 or targets[0].password != "-"):
-        raise PanelError("Автоподбор доступен для одного нового персонажа.")
+    random_batch = alternatives is not None and len(targets) > 1
+    if alternatives is not None and (mode != "slava"
+                                     or not ((len(targets) == 1 and targets[0].password == "-")
+                                             or (random_batch and len(targets) == RANDOM_BOT_COUNT
+                                                 and all(isinstance(t.password, str)
+                                                         and re.fullmatch(r"[0-9]{6}", t.password)
+                                                         for t in targets)))):
+        raise PanelError("Автоподбор доступен только для новых персонажей Дяди Славы.")
     paired = mode == "slava_pairs"
     if paired and (len(targets) != PAIR_TOTAL or alternatives is not None):
         raise PanelError("Для запуска 10×2 нужны десять пар сохранённых персонажей.")
@@ -818,9 +899,11 @@ async def start_batch(shared, targets, mode, announce=None, *, alternatives=None
     await finish_account_delivery(shared)
     stop_messages(shared)
     shared.setdefault("bots", {}).clear()
+    shared.pop("account_deliveries", None)
     shared.update(batch=secrets.token_hex(8), batch_total=len(targets), batch_attempted=0,
                   batch_note="Подготовка запуска", stop_launch=False, paired=paired,
-                  endpoint="" if paired else targets[0].endpoint)
+                  random_servers=random_batch,
+                  endpoint="" if paired or random_batch else targets[0].endpoint)
     progress = await announce() if announce else None
     shared["launch_task"] = asyncio.create_task(
         run_batch(shared, targets, mode, progress, proxy, tutorial, alternatives=alternatives)
@@ -836,6 +919,7 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
     quick = alternatives is not None
     paired = mode == "slava_pairs"
     entries = shared["bots"]
+    failed = []
     previous = progress.text if progress else None
 
     async def publish(header="Поочерёдный запуск", *, interrupted=False):
@@ -872,17 +956,27 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
                     return
             login_mode = "existing" if paired else mode
             if mode == "slava":
-                login_mode = "auto" if password == "-" else "existing"
-                if login_mode == "auto":
-                    password = None
-            used = set()
+                if quick:
+                    # Автоподбор всегда регистрирует нового персонажа: у одиночного
+                    # запуска пароль ещё не задан ("-"), у пяти ботов он уже
+                    # сгенерирован и должен остаться тем же при смене ника/сервера.
+                    login_mode = "auto"
+                    if password == "-":
+                        password = None
+                else:
+                    login_mode = "auto" if password == "-" else "existing"
+                    if login_mode == "auto":
+                        password = None
+            # Ретрай не должен случайно вернуть ник другого бота этой же группы.
+            used = {item.nick.casefold() for item in targets}
             reason = ""
             attempts = MAX_ATTEMPTS if quick else 1
             for attempt in range(1, attempts + 1):
                 endpoint = f"{ip}:{port}"
                 if quick:
                     shared["endpoint"] = endpoint
-                header = (f"{reason}Подключение · {nick} · {endpoint} ({attempt}/{MAX_ATTEMPTS})"
+                prefix = f"Бот #{number} · " if quick and len(targets) > 1 else ""
+                header = (f"{reason}{prefix}Подключение · {nick} · {endpoint} ({attempt}/{MAX_ATTEMPTS})"
                           if quick else f"Подключение бота #{number} из {len(targets)} · {endpoint}")
                 await publish(header)
                 if shared["stop_launch"] or (quick and entries.get(number, {}).get("cancelled")):
@@ -890,7 +984,8 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
                 if paired and saved_target(rakbot.profile_path(ip, port, nick)) != target:
                     await publish(f"Очередь остановлена: проверьте профиль {nick} на {endpoint}", interrupted=True)
                     return
-                new_account = (mode == "slava" and len(targets) == 1 and login_mode == "auto"
+                new_account = (mode == "slava" and login_mode == "auto"
+                               and (quick or len(targets) == 1)
                                and not rakbot.profile_path(ip, port, nick).exists())
                 shared["batch_attempted"] = number
                 try:
@@ -900,7 +995,9 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
                     logging.getLogger(__name__).error("RakBot launch failed: %s", type(exc).__name__)
                     if quick:
                         await publish("Не удалось запустить игровой процесс")
-                        return
+                        if len(targets) == 1:
+                            return
+                        failed.append(number)
                     break
                 entry = {"process": process, "status": status, "nick": nick,
                          "endpoint": endpoint, "proxy": bool(proxy), "tutorial_enabled": tutorial,
@@ -944,11 +1041,19 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
                     else:
                         result = "Подключение не удалось. Подробности в статусе"
                     await publish(f"{result} · {nick} · {endpoint}")
-                    return
+                    if len(targets) == 1:
+                        return
+                    # У пяти ботов отказ одного не останавливает остальных.
+                    if state not in ("authenticated", "submitted"):
+                        failed.append(number)
+                    break
                 if attempt == MAX_ATTEMPTS or (state == "server_queue" and not alternatives):
                     await publish("Ник занят. Повторите запуск позже." if state == "nickname_taken"
                                   else "Нет свободного сервера без очереди. Повторите запуск позже.")
-                    return
+                    if len(targets) == 1:
+                        return
+                    failed.append(number)
+                    break
                 if state == "server_queue":
                     ip, port = alternatives.pop(0)
                     reason = "На сервере очередь, меняю сервер. "
@@ -964,17 +1069,28 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
                         break
                     await publish(f"Следующий бот #{number + 1} через {math.ceil(remaining)} сек.")
                     await asyncio.sleep(min(1, max(0, deadline - asyncio.get_running_loop().time())))
-        await publish("Запуск остановлен" if shared["stop_launch"] or quick else "Очередь запуска завершена")
+        if shared["stop_launch"] or (quick and len(targets) == 1):
+            await publish("Запуск остановлен")
+        elif failed:
+            numbers = ", ".join(f"#{number}" for number in failed)
+            await publish(f"Очередь запуска завершена. Не запустились боты: {numbers}")
+        else:
+            await publish("Очередь запуска завершена")
     except Exception as exc:
         logging.getLogger(__name__).error("Batch launch failed: %s", type(exc).__name__)
         await publish("Ошибка очереди запуска", interrupted=True)
     finally:
         targets.clear()
-        # A quick launch may have retried with another nickname. Watch only the final worker.
-        entry = entries.get(1)
+        # A quick launch may have retried with another nickname or server.
+        # Watch each final worker so every new account gets its own receipt.
         sender = shared.get("account_sender")
-        if entry and entry.get("new_account") and sender:
-            shared["account_delivery_task"] = asyncio.create_task(send_account_on_exit(entry, sender))
+        if sender:
+            deliveries = shared.setdefault("account_deliveries", {})
+            for number, entry in entries.items():
+                if entry.get("new_account"):
+                    task = asyncio.create_task(send_account_on_exit(entry, sender))
+                    deliveries[number] = task
+                    shared["account_delivery_task"] = task
 
 
 async def cancel_launch(shared):
@@ -1007,7 +1123,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE, pag
     for number, entry in items[page * 20:(page + 1) * 20]:
         snapshot = read_state_info(entry)
         icon = "🔴" if entry["process"].poll() is not None else "🟢" if world_evidence(snapshot) or snapshot.get("state") == "authenticated" else "🟡"
-        server = f" · {entry['endpoint']}" if shared.get("paired") else ""
+        server = f" · {entry['endpoint']}" if shared.get("paired") or shared.get("random_servers") else ""
         rows.append([(f"{icon} #{number} — {entry['nick']}{server}", f"b:{shared['batch']}:{number}:status")])
     navigation = []
     if page:
@@ -1288,7 +1404,7 @@ async def stop_one(shared, number):
     shared["bots"][number]["cancelled"] = True
     await stop_process(shared["bots"][number])
     if shared["bots"][number].get("new_account"):
-        await finish_account_delivery(shared)
+        await finish_account_delivery(shared, number)
 
 
 async def stop_all(shared):
@@ -1529,7 +1645,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if action == "menu":
         await start(update, context)
     elif action in ("mode:existing", "mode:auto", "mode:slava", "mode:slava_manual",
-                    "mode:slava_v2", "mode:slava_new", "mode:slava_pairs"):
+                    "mode:slava_v2", "mode:slava_new", "mode:slava_random", "mode:slava_pairs"):
         await begin_mode(update, context, action.split(":")[1])
     elif action.startswith("pairs-start:"):
         await confirm_pairs(update, context, action.split(":", 1)[1])
@@ -1650,6 +1766,8 @@ def panel_state(shared):
     return {
         "batch": shared.get("batch"), "total": total, "starting": starting,
         "paired": shared.get("paired", False),
+        "randomServers": shared.get("random_servers", False),
+        "multiServer": bool(shared.get("paired") or shared.get("random_servers")),
         "endpoint": shared.get("endpoint", ""), "note": shared.get("batch_note", ""),
         "queued": max(0, total - attempted) if starting and not shared.get("stop_launch") else 0,
         "failed": max(0, attempted - len(cards)) if not starting else 0,
@@ -1674,6 +1792,10 @@ async def panel_action(shared, data):
             if set(data) != {"action", "batch"}:
                 raise PanelError("Сервер и данные нового персонажа бот выбирает сам.")
             await start_quick_slava(shared)
+        elif action == "start_slava_random":
+            if set(data) != {"action", "batch"}:
+                raise PanelError("Серверы, ники и пароли пяти ботов бот выбирает сам.")
+            await start_quick_slava_random(shared)
         elif action == "start_pairs":
             if set(data) != {"action", "batch", "pairs"}:
                 raise PanelError("Подтвердите выбранные пары без дополнительных параметров.")
