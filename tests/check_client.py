@@ -1026,8 +1026,10 @@ def check(case):
     from logic.events import emitter
 
     state = {"ticks": 0, "position": ROUTES[0].spawn, "responses": [], "next": None}
-    registering = case in ("auto", "taken")
-    invalid = case in ("taken", "registration_required")
+    quick = case in ("new", "new_taken", "registration_conflict")
+    source = case == "source" or quick
+    registering = quick or case in ("auto", "taken")
+    invalid = case in ("taken", "new_taken", "registration_required", "registration_conflict")
     trip = (StoryTrip(emitter, state, early_boarding=case not in ("trip", "trip_return"),
                       motion=case in ("trip_motion", "trip_canister", "trip_return", "trip_repair"),
                       auto_canister=case in ("trip_canister", "trip_repair"), recorded_return=case == "trip_return",
@@ -1042,7 +1044,7 @@ def check(case):
         session = api.session
         session.connected = True
         session.send_json = Mock(return_value=True)
-        if case == "source":
+        if source:
             def source_reply(gui, data, **kwargs):
                 if gui == 63:
                     state["responses"].append(data["bk"])
@@ -1054,8 +1056,17 @@ def check(case):
         def server(message):
             registration.handle(dict(interface_id=InterfaceID.AUTH, json=message))
 
-        server({"o": 1, "r": int(trip is not None or case in ("taken", "existing", "south", "source"))})
+        if quick:
+            assert not registration.config.auto_login
+            # A stale spawn event before registration must not confirm this account.
+            emitter.emit("onSpawn", api)
+        server({"o": 1, "r": int(trip is not None or case in ("taken", "new_taken", "existing", "south", "source"))})
+        if case == "registration_conflict":
+            assert registration.status()["queued"] == 1
+            server({"o": 1, "r": 1})
         if invalid:
+            registration.next_send = 0
+            registration.tick()
             session.send_json.assert_not_called()
             return True
         assert registration.state == ("registering" if registering else "logging_in")
@@ -1090,8 +1101,9 @@ def check(case):
             state["responses"].append(key) or state.update(next="move" if key == 7 else "kiosk"))
         api.sendchat = Mock(side_effect=AssertionError)
         api.GetFreeReward = Mock(return_value=True)
-        emitter.emit("onSpawn", api)
-        emitter.emit("OnFreeze", api, False)
+        if not quick:
+            emitter.emit("onSpawn", api)
+            emitter.emit("OnFreeze", api, False)
         if trip:
             trip.start(api)
         return True
@@ -1099,6 +1111,15 @@ def check(case):
     def step(_):
         api = state["api"]
         state["ticks"] += 1
+        if case == "new" and state["ticks"] <= 3:
+            info = json.loads(profile.with_name("status.json").read_text())
+            assert info["state"] == "registration_pending" and not info["account_confirmed"]
+            assert profile.is_file() and not account.exists()
+            assert not state["responses"] and state["position"] == ROUTES[0].spawn
+            if state["ticks"] == 3:
+                emitter.emit("onSpawn", api)
+                emitter.emit("OnFreeze", api, False)
+            return
         if trip:
             try:
                 return trip.step()
@@ -1116,11 +1137,11 @@ def check(case):
             emitter.emit("onQuestTask", api, MILESTONES[0]["task"])
         elif action == "training":
             emitter.emit("onNpcDialog", api, "Дядя Слава | Обучение", "Текст", 42, [{"key": 11, "text": "Хорошо"}])
-            if case == "source":
+            if source:
                 emitter.emit("onReceiveJSON", api, 63, {"t": 1, "b": [{"bk": 11}]}, key=63)
         elif action == "kiosk":
             emitter.emit("onQuestTask", api, MILESTONES[1]["task"])
-            if case == "source":
+            if source:
                 emitter.emit("onReceiveJSON", api, 3, {"o": 1, "m": 100000}, key=3)
         if south and state["ticks"] == 22:
             # Inject later HUD captions to check callback wiring, without simulating a successful trip.
@@ -1129,7 +1150,7 @@ def check(case):
             emitter.emit("DonatMenuOpen", api, 0, 0, False, [], 0)
         if south and state["ticks"] == 24:
             emitter.emit("onNotification", api, "Ты успешно завершил стартовое обучение!", "", False)
-        if state["ticks"] >= (60 if case == "source" else 26):
+        if state["ticks"] >= (60 if source else 26):
             signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
     clock = SimpleNamespace(**vars(rakbot.time))
@@ -1145,20 +1166,21 @@ def check(case):
           patch.object(Bot, "_load_scripts"), patch.object(Bot, "close"),
           patch("socket.socket.connect", side_effect=AssertionError),
           patch("socket.socket.sendto", side_effect=AssertionError)):
-        account = rakbot.get_profile("192.0.2.1", 7777, "Test_Demo")
-        old = account.read_bytes()
+        account = rakbot.profile_path("192.0.2.1", 7777, "Test_Demo")
+        if case != "new":
+            old = rakbot.get_profile("192.0.2.1", 7777, "Test_Demo").read_bytes()
         profile = rakbot.get_profile("192.0.2.1", 7777, "Test_Demo", pending=True)
         expected = profile.read_bytes()
         # Legacy fixtures assert the old, sampled waypoints. Exercise the new
         # default in its own worker, with the full BRTR drive in check_source.py.
         result = rakbot.worker(profile, "auto" if registering else "existing", True,
-                               source_story=case == "source")
+                               source_story=source, quick=quick)
         if "trip_error" in state:
             raise state["trip_error"]
         info = json.loads(profile.with_name("status.json").read_text())
         assert not profile.exists()
         if invalid:
-            assert result == 1 and info["state"] == ("nickname_taken" if case == "taken" else case)
+            assert result == 1 and info["state"] == ("nickname_taken" if case in ("taken", "new_taken") else case)
             assert account.read_bytes() == old
         else:
             assert result == 0 and info["account_confirmed"], info["failure"]
@@ -1170,7 +1192,7 @@ def check(case):
                 return
             assert state["responses"] == [7, 11], info["tutorial_trace"][-12:]
             state["api"].sendchat.assert_not_called()
-            if case == "source":
+            if source:
                 assert info["story_source"] and info["story_progress"]["total"] == 30
                 assert [c.args[1] for c in state["api"].session.send_json.call_args_list
                         if c.args[0] == 3] == [dict(t=1, r=8)], info["tutorial_trace"][-10:]
@@ -1185,6 +1207,7 @@ def check(case):
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         for variant in ("join", "join_other", "existing", "auto", "taken", "registration_required", "south", "routes", "source",
+                        "new", "new_taken", "registration_conflict",
                         "trip", "trip_early", "trip_motion", "trip_canister", "trip_return", "trip_repair"):
             subprocess.run([sys.executable, __file__, variant], check=True, timeout=15)
         subprocess.run([sys.executable, str(ROOT / "tests/check_source.py")], check=True, timeout=30)

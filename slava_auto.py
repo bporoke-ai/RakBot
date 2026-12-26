@@ -78,6 +78,8 @@ class RegistrationGate:
     def __init__(self):
         self.started = False
         self.rejection = None
+        self.submitted = False
+        self.world_events = set()
 
     def reject(self, reason):
         if not self.started and not self.rejection:
@@ -88,11 +90,31 @@ class RegistrationGate:
             self.reject("server_queue")
 
     def allow_auth(self, payload):
-        if payload.get("o") == 1 and payload.get("r") == 1:
-            self.reject("nickname_taken")
-            return False
         if self.rejection:
             return False
-        if payload.get("o") == 1 and payload.get("r") == 0:
+        if not isinstance(payload, dict) or ("o" in payload and type(payload["o"]) is not int):
+            self.rejection = "registration_conflict"
+            return False
+        if payload.get("o") == 1:
+            # Only an explicit registration offer can open the password step.
+            # A login prompt after that point must also cancel any queued steps.
+            kind = payload.get("r")
+            if type(kind) is not int or kind != 0:
+                taken = type(kind) is int and kind == 1 and not self.started
+                self.rejection = "nickname_taken" if taken else "registration_conflict"
+                return False
+            if self.started:
+                return False
             self.started = True
-        return True
+        return self.started
+
+    def observe_game(self, event):
+        if self.started and self.submitted and not self.rejection:
+            self.world_events.add(event)
+
+    @property
+    def confirmed(self):
+        return not self.rejection and (
+            "spawn" in self.world_events or "spawn_menu" in self.world_events
+            or {"quest", "position"} <= self.world_events
+        )

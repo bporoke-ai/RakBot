@@ -319,7 +319,8 @@ function launch(mode) {
       <p class="muted" id="mode-info"></p>
       <label id="slava-options">Способ запуска<select id="slava-method">
         <option value="quick">Автоматически · 1 персонаж</option>
-        <option value="pairs">Дядя Слава 2 · 10×2</option>
+        <option value="new_only">Дядя Слава 2 · Новый аккаунт</option>
+        <option value="pairs">Дядя Слава 2 · 10×2 сохранённых</option>
         <option value="manual">Вручную · свой сервер и аккаунты</option>
       </select></label>
       <label>Сервер<input id="endpoint" placeholder="IPv4:порт" maxlength="24" autocomplete="off"
@@ -352,9 +353,11 @@ async function configureLaunch() {
   const mode = form.dataset.mode;
   const method = mode === 'slava' ? $('#slava-method').value : 'manual';
   const paired = method === 'pairs';
+  const newOnly = method === 'new_only';
   const fixed = method !== 'manual';
   $('#sheet-error').hidden = true;
   $('#mode-info').textContent = paired ? 'По два сохранённых персонажа на 10 серверах. Проверьте адреса и ники. Пауза между запусками — 10 секунд.' :
+    newOnly ? 'Бот сам выберет сервер, ник и пароль. Если ник занят, он выберет другой. Сюжет начнётся после подтверждения регистрации. После выхода владелец получит account.json с паролем.' :
     mode === 'slava' && !fixed ? 'Укажите сервер и данные персонажей.' : modesInfo[mode];
   $('#endpoint').disabled = fixed;
   $('#endpoint').closest('label').hidden = fixed;
@@ -366,9 +369,10 @@ async function configureLaunch() {
   changeCount();
   const box = $('#pairs');
   const submit = form.querySelector('[type=submit]');
-  $('#launch-hint').hidden = paired && !demo;
+  $('#launch-hint').hidden = (paired || newOnly) && !demo;
   submit.disabled = paired;
-  submit.innerHTML = icon('play',18) + (demo ? 'Попробовать запуск' : paired ? 'Запустить 20 ботов' : 'Запустить ботов');
+  submit.innerHTML = icon('play',18) + (demo ? 'Попробовать запуск' : paired ? 'Запустить 20 ботов' :
+    newOnly ? 'Создать аккаунт и начать сюжет' : 'Запустить ботов');
   box.hidden = !paired;
   box.replaceChildren();
   form.pairPlan = null;
@@ -403,6 +407,9 @@ function changeCount(delta = 0) {
 
 function submitLaunch(event) {
   event.preventDefault();
+  if ($('#slava-method').value === 'new_only') {
+    return mutate({action: 'start_slava_new'}, demo ? 'Демо запущено' : 'Подбираем сервер для нового персонажа');
+  }
   if ($('#slava-method').value === 'pairs') {
     const pairs = $('#launch').pairPlan;
     if (pairs) mutate({action: 'start_pairs', pairs}, demo ? 'Демо запущено' : 'Запуск 10×2 начат');
@@ -418,6 +425,9 @@ function submitLaunch(event) {
 
 
 function previewAction(data) {
+  if (data.action === 'start_slava_new') {
+    data = {action: 'start', mode: 'slava', count: 1, quick: true, accounts: [{nick: 'Roman_Lesov'}]};
+  }
   if (data.action === 'preview_pairs') {
     const names = ['Volkov', 'Petrov', 'Sokolov', 'Lebedev', 'Morozov', 'Orlov', 'Smirnov', 'Popov', 'Ivanov', 'Gromov'];
     return {pairs: names.map((name, i) => ({
@@ -532,7 +542,7 @@ async function mutate(data, success) {
   try {
     state = await request({...data, batch: sheet.open ? sheetBatch : state.batch});
     if (sheet.open) closeSheet();
-    if (data.action === 'start' || data.action === 'start_pairs') filter = 'all';
+    if (['start', 'start_pairs', 'start_slava_new'].includes(data.action)) filter = 'all';
     offline = false;
     render();
     connection();

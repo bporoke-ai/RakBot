@@ -115,8 +115,11 @@ def batch_summary(data):
     active = [entry for entry in entries.values() if entry["process"].poll() is None]
     snapshots = [read_state_info(entry) for entry in active]
     states = [item.get("state", "connecting") for item in snapshots]
-    connected = sum(state in ("idle", "registering", "logging_in", "authenticated", "submitted") for state in states)
+    connected = sum(state in ("idle", "registering", "logging_in", "authenticated", "submitted",
+                              "registration_pending") for state in states)
     in_world = sum(world_evidence(item) for item in snapshots)
+    pending = sum(item.get("state") in ("submitted", "registration_pending")
+                  and not world_evidence(item) for item in snapshots)
     plan = f"План — {PAIR_COUNT} серверов по 2 бота\n" if data.get("paired") else ""
     remaining = max(0, total - attempted)
     queue = f"В очереди: {remaining}"
@@ -127,7 +130,7 @@ def batch_summary(data):
         f"Соединение установлено: {connected}\n"
         f"🟢 В игре (получены игровые данные): {in_world}\n"
         f"Вход подтверждён протоколом: {states.count('authenticated')}\n"
-        f"Регистрация отправлена, ждём игровые данные: {sum(item.get('state') == 'submitted' and not world_evidence(item) for item in snapshots)}\n"
+        f"Регистрация отправлена, ждём игровые данные: {pending}\n"
         f"Ожидают соединения: {states.count('connecting')}\n"
         f"{queue}\n"
         f"Не работают: {max(0, attempted - len(active))}"
@@ -473,7 +476,7 @@ async def show_settings(update, context, toggle=False, tutorial_toggle=False):
 def menu():
     markup = keyboard([
         [("Дядя Слава", "mode:slava")],
-        [("Дядя Слава 2 · 10×2", "mode:slava_pairs")],
+        [("Дядя Слава 2", "mode:slava_v2")],
         [("Дядя Слава · вручную", "mode:slava_manual")],
         [("👤 Существующий аккаунт", "mode:existing")],
         [("🤖 Авто", "mode:auto")],
@@ -492,7 +495,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     context.user_data.clear()
     await show_screen(update, "🤖 RakBot\n\nДядя Слава — новый персонаж и автоматический выбор сервера\n"
-                      "Дядя Слава 2 — по два сохранённых персонажа на 10 серверах\n"
+                      "Дядя Слава 2 — новый аккаунт или 10×2 для сохранённых персонажей\n"
                       "👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n📊 Статус — управление и обучение",
                       reply_markup=menu())
 
@@ -543,14 +546,25 @@ async def begin_mode(update, context, mode):
         await show_screen(update, "Сначала остановите запущенные RakBot.", reply_markup=menu())
         return
     context.user_data.clear()
-    if mode == "slava":
-        await show_screen(update, "Дядя Слава · ищу сервер со свободными местами…")
+    if mode == "slava_v2":
+        await show_screen(
+            update,
+            "Дядя Слава 2\n\n«Новый аккаунт» — сам выберу сервер, ник и пароль для одного персонажа. "
+            "Если ник занят, выберу другой. После подтверждения регистрации начну сюжет.\n\n"
+            "«10×2» — по два сохранённых персонажа на каждом из десяти серверов.",
+            reply_markup=keyboard([[("Новый аккаунт · 1 бот", "mode:slava_new")],
+                                   [("10×2 · сохранённые аккаунты", "mode:slava_pairs")],
+                                   [("↩ Назад", "menu")]]))
+        return
+    if mode in ("slava", "slava_new"):
+        title = "Дядя Слава 2" if mode == "slava_new" else "Дядя Слава"
+        await show_screen(update, f"{title} · ищу сервер со свободными местами…")
 
         async def announce():
-            await show_screen(update, "Дядя Слава · создаю персонажа. После подтверждения регистрации пароль будет "
+            await show_screen(update, f"{title} · создаю персонажа. После подтверждения регистрации пароль будет "
                               "в карточке персонажа. После выхода пришлю account.json в этот чат.",
                               reply_markup=menu())
-            return await update.effective_chat.send_message("Дядя Слава · подготовка подключения")
+            return await update.effective_chat.send_message(f"{title} · подготовка подключения")
 
         try:
             async with batch_lock(context.bot_data):
@@ -790,6 +804,8 @@ async def start_batch(shared, targets, mode, announce=None, *, alternatives=None
     """Call under batch_lock, for both chat and Mini App launches."""
     if batch_running(shared) or not 1 <= len(targets) <= mode_limit(mode):
         raise PanelError("Проверьте лимит и остановите текущие процессы.", 409)
+    if alternatives is not None and (mode != "slava" or len(targets) != 1 or targets[0].password != "-"):
+        raise PanelError("Автоподбор доступен для одного нового персонажа.")
     paired = mode == "slava_pairs"
     if paired and (len(targets) != PAIR_TOTAL or alternatives is not None):
         raise PanelError("Для запуска 10×2 нужны десять пар сохранённых персонажей.")
@@ -900,9 +916,11 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
                     state = read_state(entry)
                     if state in ("authenticated", "submitted"):
                         break
+                    if state == "registration_pending":
+                        header = f"Регистрация отправлена · жду подтверждения игры · {nick} · {endpoint}"
                     if state in ("timeout", "closed", "error", "registration_required", "nickname_taken",
-                                 "server_queue", "connection_failed", "disconnected", "stopped", "handshake_timeout",
-                                 "connection_rejected", "transport_error", "server_timeout"):
+                                 "registration_conflict", "server_queue", "connection_failed", "disconnected",
+                                 "stopped", "handshake_timeout", "connection_rejected", "transport_error", "server_timeout"):
                         await stop_process(entry)
                         break
                     if asyncio.get_running_loop().time() >= deadline:
@@ -917,8 +935,12 @@ async def run_batch(shared, targets, mode, progress, proxy=None, tutorial=False,
                 if state not in ("nickname_taken", "server_queue"):
                     if state == "authenticated":
                         result = "Вход подтверждён"
+                    elif state == "submitted" and read_state_info(entry).get("account_confirmed"):
+                        result = "Новый аккаунт создан, начинаю сюжет"
                     elif state == "submitted":
                         result = "Регистрация отправлена, жду подтверждения"
+                    elif state == "registration_conflict":
+                        result = "Не удалось подтвердить создание нового аккаунта. Вход отменён"
                     else:
                         result = "Подключение не удалось. Подробности в статусе"
                     await publish(f"{result} · {nick} · {endpoint}")
@@ -1113,7 +1135,7 @@ def format_status(number, entry):
         "registering": "Регистрация персонажа",
         "logging_in": "Авторизация",
         "authenticated": "Вход подтверждён протоколом",
-        "submitted": "Регистрация отправлена",
+        "submitted": "Новый аккаунт создан" if details.get("account_confirmed") else "Регистрация отправлена",
         "closed": "Диалог авторизации закрыт",
         "timeout": "Тайм-аут авторизации",
         "connection_failed": "Не удалось подключиться",
@@ -1125,6 +1147,8 @@ def format_status(number, entry):
         "stopped": "Остановлен",
         "error": "Ошибка движка",
         "registration_required": "Требуется регистрация",
+        "registration_pending": "Ожидаю подтверждения нового аккаунта",
+        "registration_conflict": "Сервер не подтвердил новую регистрацию. Вход отменён",
         "nickname_taken": "Ник уже занят",
         "server_queue": "На сервере очередь или нет мест",
     }
@@ -1134,7 +1158,7 @@ def format_status(number, entry):
         heading = "🟢 В игре — получены координаты и игровые задания"
     elif state == "authenticated":
         heading = "🟢 Авторизован — ожидаются игровые данные"
-    elif state in ("idle", "registering", "logging_in", "submitted"):
+    elif state in ("idle", "registering", "logging_in", "submitted", "registration_pending"):
         heading = "🟡 Соединение установлено — ожидание игровых данных"
     elif state in ("connecting",):
         heading = "🟡 Подключение"
@@ -1504,7 +1528,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     context.args = []
     if action == "menu":
         await start(update, context)
-    elif action in ("mode:existing", "mode:auto", "mode:slava", "mode:slava_manual", "mode:slava_pairs"):
+    elif action in ("mode:existing", "mode:auto", "mode:slava", "mode:slava_manual",
+                    "mode:slava_v2", "mode:slava_new", "mode:slava_pairs"):
         await begin_mode(update, context, action.split(":")[1])
     elif action.startswith("pairs-start:"):
         await confirm_pairs(update, context, action.split(":", 1)[1])
@@ -1645,7 +1670,11 @@ async def panel_action(shared, data):
             raise PanelError("Группа изменилась. Обновите список ботов.", 409)
         if action == "preview_pairs":
             return {"pairs": pair_preview(await prepare_pairs(shared))}
-        if action == "start_pairs":
+        if action == "start_slava_new":
+            if set(data) != {"action", "batch"}:
+                raise PanelError("Сервер и данные нового персонажа бот выбирает сам.")
+            await start_quick_slava(shared)
+        elif action == "start_pairs":
             if set(data) != {"action", "batch", "pairs"}:
                 raise PanelError("Подтвердите выбранные пары без дополнительных параметров.")
             await start_pairs(shared, data["pairs"])

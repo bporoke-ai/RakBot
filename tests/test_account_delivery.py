@@ -89,6 +89,58 @@ class AccountDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await main.stop_one(self.shared, 1)
         self.send.assert_awaited_once()
 
+    async def test_v2_chat_creates_one_fresh_account_and_sends_only_after_exit(self):
+        ctx = SimpleNamespace(user_data={}, bot_data=self.shared)
+        chat = SimpleNamespace(type="private", send_message=AsyncMock(return_value=AsyncMock(text="start")))
+        update = SimpleNamespace(effective_chat=chat, effective_user=SimpleNamespace(id=42))
+        screen = self.enterContext(patch.object(main, "show_screen", new_callable=AsyncMock))
+        self.rejected = True
+        saved = rakbot.get_profile("1.1.1.1", 7777, "Existing_Test", "previous")
+        before = saved.read_bytes()
+
+        async def click(button):
+            update.callback_query = SimpleNamespace(data=button.callback_data, answer=AsyncMock())
+            await main.button_callback(update, ctx)
+
+        await click(next(b for row in main.menu().inline_keyboard for b in row if b.text == "Дядя Слава 2"))
+        buttons = screen.call_args.kwargs["reply_markup"].inline_keyboard
+        self.assertNotIn("launch_task", self.shared)
+        await click(next(b for row in buttons for b in row if "Новый аккаунт" in b.text))
+        await self.shared["launch_task"]
+        self.assertEqual(self.shared["batch_total"], 1)
+        entry = self.shared["bots"][1]
+        self.assertTrue(entry["story"] and entry["new_account"] and entry["registering"])
+        self.assertNotEqual(entry["nick"], "Existing_Test")
+        self.assertEqual(saved.read_bytes(), before)
+        self.send.assert_not_awaited()
+        account = self.confirm(entry)
+        await main.stop_all(self.shared)
+        self.send.assert_awaited_once()
+        self.assertEqual(json.loads(self.send.await_args.kwargs["document"].input_file_content), account)
+
+    async def test_v2_panel_does_not_accept_credentials_or_a_batch(self):
+        request = dict(action="start_slava_new", batch=None)
+        for field in ("nick", "password", "accounts", "endpoint", "count", "pairs"):
+            with self.subTest(field=field), self.assertRaises(main.PanelError):
+                await main.panel_action(self.shared, {**request, field: "unexpected"})
+        self.assertNotIn("launch_task", self.shared)
+        state = await main.panel_action(self.shared, request)
+        self.assertEqual(state["total"], 1)
+        await self.shared["launch_task"]
+        self.assertTrue(self.shared["bots"][1]["new_account"])
+        await main.stop_all(self.shared)
+        self.send.assert_not_awaited()
+
+    def test_quick_cannot_open_an_existing_local_profile(self):
+        saved = rakbot.get_profile("1.1.1.1", 7777, "Existing_Test", "previous")
+        before = saved.read_bytes()
+        with self.assertRaises(FileExistsError):
+            rakbot.launch("1.1.1.1", 7777, "Existing_Test", "auto", tutorial=True, quick=True)
+        with self.assertRaises(ValueError):
+            rakbot.launch("1.1.1.1", 7777, "Existing_Test", "existing", tutorial=True, quick=True)
+        self.assertEqual(saved.read_bytes(), before)
+        self.assertFalse(saved.with_name("pending.json").exists())
+
     async def test_unconfirmed_is_never_delivered(self):
         entry = await self.launch()
         self.assertTrue(entry["status"].with_name("pending.json").is_file())

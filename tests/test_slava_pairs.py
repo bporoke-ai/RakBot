@@ -113,7 +113,10 @@ class PairTests(unittest.IsolatedAsyncioTestCase):
             update.callback_query = SimpleNamespace(data=action, answer=AsyncMock())
             await main.button_callback(update, ctx)
 
-        button = next(b for row in main.menu().inline_keyboard for b in row if "10×2" in b.text)
+        menu = next(b for row in main.menu().inline_keyboard for b in row if b.text == "Дядя Слава 2")
+        await click(menu.callback_data)
+        choices = screen.call_args.kwargs["reply_markup"].inline_keyboard
+        button = next(b for row in choices for b in row if "10×2" in b.text)
         await click(button.callback_data)
         self.assertIn("1.1.1.10:7777", screen.call_args.args[1])
         stale = screen.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data

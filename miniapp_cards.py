@@ -20,6 +20,7 @@ _PENDING = {
     "connecting": "Подключение", "idle": "Ожидание входа",
     "registering": "Регистрация", "logging_in": "Авторизация",
     "authenticated": "Ожидание игровых данных", "submitted": "Регистрация отправлена",
+    "registration_pending": "Ожидание подтверждения регистрации",
 }
 _ERRORS = {
     "closed": "Диалог входа закрыт", "timeout": "Тайм-аут входа",
@@ -28,6 +29,7 @@ _ERRORS = {
     "server_timeout": "Сервер не отвечает", "disconnected": "Соединение потеряно",
     "error": "Ошибка движка", "registration_required": "Нужна регистрация",
     "nickname_taken": "Ник уже занят",
+    "registration_conflict": "Новый аккаунт не подтверждён. Вход отменён",
     "server_queue": "На сервере очередь или нет мест",
 }
 _PRIVATE = re.compile(r"password|passwd|парол|token|токен|authorization|://[^ ]+@|\S+:\S+@|\d{6,}:[\w-]{25,}", re.I)
@@ -76,6 +78,8 @@ def bot_card(number, entry, details, rss_kib):
         label = "В игре"
     elif problem:
         label = _ERRORS.get(state, "Тайм-аут входа" if entry.get("launch_timeout") else "Ошибка")
+    elif state == "submitted" and details.get("account_confirmed") is True:
+        label = "Новый аккаунт создан"
     else:
         label = _PENDING.get(state, "Неизвестный статус")
 

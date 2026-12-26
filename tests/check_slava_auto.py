@@ -64,6 +64,30 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(gate.allow_auth({"o": 1, "r": 0}))
         self.assertEqual(gate.rejection, "server_queue")
 
+    def test_only_explicit_registration_can_open_auth(self):
+        for payload in (None, {}, {"t": 0}, {"o": 1}, {"o": 1, "r": False}, {"o": 1, "r": "0"},
+                        {"o": True, "r": 0}, {"o": 1, "r": 2}):
+            with self.subTest(payload=payload):
+                gate = RegistrationGate()
+                self.assertFalse(gate.allow_auth(payload))
+                self.assertFalse(gate.started)
+        gate = RegistrationGate()
+        self.assertTrue(gate.allow_auth({"o": 1, "r": 0}))
+        self.assertFalse(gate.allow_auth({"o": 1, "r": 1}))
+        self.assertFalse(gate.allow_auth({"t": 0}))
+        self.assertEqual(gate.rejection, "registration_conflict")
+
+    def test_confirmation_requires_fresh_events(self):
+        for events in (["spawn"], ["spawn_menu"], ["quest", "position"]):
+            gate = RegistrationGate()
+            gate.allow_auth({"o": 1, "r": 0})
+            gate.observe_game("spawn")
+            gate.submitted = True
+            for event in events:
+                self.assertFalse(gate.confirmed)
+                gate.observe_game(event)
+            self.assertTrue(gate.confirmed)
+
 
 class LaunchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -116,6 +140,13 @@ class LaunchTests(unittest.IsolatedAsyncioTestCase):
         await self.panel()
         self.assertEqual(self.launch.call_count, MAX_ATTEMPTS)
         self.assertIn("Ник занят", self.shared["batch_note"])
+
+    async def test_conflict_does_not_retry(self):
+        self.request = dict(batch=None, action="start_slava_new")
+        self.states = ["registration_conflict"]
+        await self.panel()
+        self.assertEqual(self.launch.call_count, 1)
+        self.assertIn("Вход отменён", self.shared["batch_note"])
 
     async def test_no_retry_for_timeout_or_empty_list(self):
         self.fetch.side_effect = PanelError("Нет мест")

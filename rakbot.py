@@ -122,9 +122,14 @@ def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, *, q
     if mode not in ("existing", "auto"):
         raise ValueError("Неизвестный тип входа")
     account = profile_path(ip, port, nick)
+    if quick and (mode != "auto" or password is not None or not tutorial):
+        raise ValueError("Автоподбор поддерживает только регистрацию нового персонажа")
     if mode == "existing" and password is None and not account.is_file():
         raise ValueError("Нет сохранённого пароля")
     engine = prepare_engine()
+    if quick:
+        # Reserve a fresh directory even if another launch chose the same name.
+        account.parent.mkdir(mode=0o700, parents=True, exist_ok=False)
     if tutorial and (mode == "auto" or password is not None):
         profile = get_profile(ip, port, nick, password, pending=True)
     else:
@@ -241,6 +246,8 @@ def configure_client_logging(logger):
 
 
 def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
+    if quick and (mode != "auto" or not tutorial or profile.name != "pending.json"):
+        raise ValueError("Для автоподбора нужен новый временный профиль")
     story_mode = bool(tutorial)
     if source_story is None:
         source_story = os.environ.get("RAKBOT_SLAVA_ENGINE", "source") != "legacy"
@@ -300,7 +307,7 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
     approach_after_scene = False
     server_position = None
     auth_block = None
-    gate = RegistrationGate() if quick and story_mode and mode == "auto" else None
+    gate = RegistrationGate() if quick else None
     account_confirmed = False
     server_queue = False
     server_queue_text = None
@@ -668,6 +675,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
             task = clean(text)
             task_key = normalize(task)
             if task_key:
+                if gate:
+                    gate.observe_game("quest")
                 if tutorial and task_key != last_task_key:
                     if task_key == APPROACH_TASK and last_task_key is None and tutorial_npc_answered:
                         # The southern intro can return to the start of the same path.
@@ -1002,6 +1011,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
                 if spawn_options != data["m"]:
                     spawn_sent = False
                 spawn_options = data["m"]
+                if gate and any(type(item) is int and item >= 0 for item in spawn_options):
+                    gate.observe_game("spawn_menu")
                 note("Получено меню выбора спавна")
 
     @emitter.on("onSpawn", sync=True)
@@ -1021,6 +1032,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
                 approach_after_scene = False
             spawn_number += 1
             spawn_queued = True
+            if gate:
+                gate.observe_game("spawn")
             spawn_options = None
             arrival_interaction = None
             nearby_labels = []
@@ -1037,6 +1050,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
         nonlocal tutorial_walk_attempted, tutorial_interaction_attempted, tutorial_walk_state, tutorial_npc
         with lock:
             server_position = [x, y, z]
+            if gate and world_point(server_position) is not None:
+                gate.observe_game("position")
             # A transfer after the first conversation may have no second onSpawn.
             if (story_mode and last_task_key in (None, APPROACH_TASK) and approach.route
                     and world_point(server_position) and math.dist(server_position, approach.route.goal) > 30
@@ -1066,6 +1081,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
     @emitter.on("onRegistrationState", sync=True)
     def on_registration(api, state):
         with lock:
+            if gate and state == "submitted":
+                gate.submitted = True
             note("Авторизация: " + str(state))
 
     @emitter.on("onCinematic", sync=True)
@@ -1386,6 +1403,13 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
         now = time.monotonic()
         approach_status = approach.status
         with lock:
+            if gate:
+                if gate.rejection:
+                    state = gate.rejection
+                elif state in ("authenticated", "logging_in"):
+                    state = "registration_conflict"
+                elif state == "submitted" and not gate.confirmed:
+                    state = "registration_pending"
             if approach.ready:
                 prefix = f"Спавн {approach.route.number} · "
                 if tutorial_npc:
@@ -1423,15 +1447,23 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
             progress = (approach_status, action_status, tutorial_task, kiosk_summary, last_interaction,
                         control_result)
         # A rejected login or taken name must never overwrite an existing profile.
-        if profile.name == "pending.json" and profile.exists() and (
-                state == "authenticated" or (state == "submitted" and (in_world or spawn_queued or spawn_options))):
-            profile.replace(profile.with_name("account.json"))
+        confirmed = (state == "submitted" if gate else
+                     state == "authenticated" or (state == "submitted" and (in_world or spawn_queued or spawn_options)))
+        if confirmed and profile.name == "pending.json" and not account_confirmed:
+            saved = profile.with_name("account.json")
+            if gate:
+                # Publish atomically without replacing a profile that appeared during registration.
+                saved.hardlink_to(profile)
+                profile.unlink()
+            else:
+                profile.replace(saved)
             account_confirmed = True
-        summary = (state, in_world)
+        summary = (state, in_world, account_confirmed)
         changed = summary != last_state
         if changed:
             state_tmp = state_path.with_suffix(".tmp")
-            state_tmp.write_text(json.dumps({"state": state, "in_world": in_world}, separators=(",", ":")))
+            state_tmp.write_text(json.dumps({"state": state, "in_world": in_world,
+                                             "account_confirmed": account_confirmed}, separators=(",", ":")))
             state_tmp.replace(state_path)
             last_state = summary
         elif progress == last_progress and now - last_snapshot_at < 3.0:
@@ -1544,11 +1576,14 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
             nonlocal auth_block
             if packet.get("interface_id") == InterfaceID.AUTH:
                 payload = packet.get("json")
+                if gate:
+                    with lock:
+                        allowed = gate.allow_auth(payload)
+                    if not allowed:
+                        if gate.rejection:
+                            bot.session.registration.reset()
+                        return
                 if isinstance(payload, dict):
-                    if gate:
-                        with lock:
-                            if not gate.allow_auth(payload):
-                                return
                     if mode == "existing" and (
                         (payload.get("o") == 1 and payload.get("r") == 0)
                         or (payload.get("t") == 3 and bot.session.registration.status()["pending"] == "login")
@@ -1589,6 +1624,16 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
                 report(network_failure)
                 return 1
             elif bot.api.is_connected():
+                if gate and not account_confirmed:
+                    # The engine's 'submitted' only means that it sent the registration form.
+                    # Keep story actions and manual controls idle until fresh game data arrives.
+                    auth_state = bot.session.registration.status()["state"]
+                    report(auth_state)
+                    if auth_state in ("logging_in", "authenticated") or gate.rejection:
+                        return 1
+                    if not account_confirmed:
+                        time.sleep(0.1)
+                        continue
                 if request.exists():
                     try:
                         spawn_id = json.loads(request.read_text())["id"]
