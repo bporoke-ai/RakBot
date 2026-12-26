@@ -53,7 +53,7 @@ class MiniAppIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def test_launch_validation(self):
         limits = main.panel_limits()
         invalid = [
-            {"mode": "admin"}, {"count": True}, {"count": 6}, {"count": 0},
+            {"mode": "admin"}, {"mode": "slava3"}, {"count": True}, {"count": 6}, {"count": 0},
             {"endpoint": "localhost:7777"}, {"endpoint": "127.0.0.1:8888"},
             {"endpoint": "1.1.1.1:0"}, {"endpoint": "1.1.1.1:65536"},
             {"mode": "existing"}, {"accounts": []},
