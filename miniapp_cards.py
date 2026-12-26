@@ -28,6 +28,7 @@ _ERRORS = {
     "server_timeout": "Сервер не отвечает", "disconnected": "Соединение потеряно",
     "error": "Ошибка движка", "registration_required": "Нужна регистрация",
     "nickname_taken": "Ник уже занят",
+    "server_queue": "На сервере очередь или нет мест",
 }
 _PRIVATE = re.compile(r"password|passwd|парол|token|токен|authorization|://[^ ]+@|\S+:\S+@|\d{6,}:[\w-]{25,}", re.I)
 

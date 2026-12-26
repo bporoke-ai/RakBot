@@ -30,6 +30,7 @@ from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFAC
                          START as KIOSK_START, decode_food_rows)
 from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
 from story_mine_adapter import MineAdapter
+from slava_auto import RegistrationGate
 from slava_routes import APPROACH_TASK, SpawnApproach, locate
 from tutorial import (SLAVA_TASKS, WALK_TASKS, normalize, npc_answer, walk_target,
                       slava_map_target, slava_interaction_ready, is_slava_label, KIOSK_TASK)
@@ -97,7 +98,7 @@ def random_nick(ip, port, used):
     while True:
         surname = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(8)).capitalize()
         nick = f"{secrets.choice(names)}_{surname}"
-        if nick.casefold() not in used and not profile_path(ip, port, nick).exists():
+        if nick.casefold() not in used and not profile_path(ip, port, nick).parent.exists():
             return nick
 
 
@@ -117,7 +118,7 @@ def get_profile(ip, port, nick, password=None, *, pending=False):
     return path
 
 
-def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False):
+def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, *, quick=False):
     if mode not in ("existing", "auto"):
         raise ValueError("Неизвестный тип входа")
     account = profile_path(ip, port, nick)
@@ -137,7 +138,8 @@ def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False):
     if proxy:
         env["_BBOT_WORKER_PROXY"] = proxy
     process = subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), str(profile), mode, "tutorial" if tutorial else "skip"],
+        [sys.executable, str(Path(__file__).resolve()), str(profile), mode, "tutorial" if tutorial else "skip",
+         *(["quick"] if quick else [])],
         cwd=engine, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -238,7 +240,7 @@ def configure_client_logging(logger):
         logger.info = client_info
 
 
-def worker(profile, mode, tutorial=False, *, source_story=None):
+def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
     story_mode = bool(tutorial)
     if source_story is None:
         source_story = os.environ.get("RAKBOT_SLAVA_ENGINE", "source") != "legacy"
@@ -298,6 +300,7 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
     approach_after_scene = False
     server_position = None
     auth_block = None
+    gate = RegistrationGate() if quick and story_mode and mode == "auto" else None
     account_confirmed = False
     server_queue = False
     server_queue_text = None
@@ -370,6 +373,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
 
     def set_screen(key, text, choices=()):
         with lock:
+            if gate:
+                gate.observe(text)
             if key in {"Уведомление", "Боковое уведомление", "Реплика NPC"}:
                 check_completion(text)
             screen[key] = clean(text)
@@ -403,6 +408,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
     def on_chat(api, message):
         nonlocal server_queue, server_queue_text
         with lock:
+            if gate:
+                gate.observe(message)
             if looks_like_server_queue(message):
                 server_queue = True
                 server_queue_text = clean(message)[:300]
@@ -421,6 +428,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
     @emitter.on("OnGameText", sync=True)
     def on_game_text(api, style, duration, text):
         with lock:
+            if gate:
+                gate.observe(text)
             check_completion(text)
             recent_text.append("GameText: " + clean(text))
             if text:
@@ -440,6 +449,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
     @emitter.on("OnShowTextDraw", sync=True)
     def on_textdraw(api, textdraw_id, info):
         with lock:
+            if gate:
+                gate.observe(info.get("text"))
             textdraws[textdraw_id] = (clean(info.get("text")), bool(info.get("selectable")))
             if story_mode:
                 observe_food_offer(info.get("text"))
@@ -450,6 +461,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
     @emitter.on("OnTextDrawSetString", sync=True)
     def on_textdraw_update(api, textdraw_id, text):
         with lock:
+            if gate:
+                gate.observe(text)
             if textdraw_id in textdraws:
                 textdraws[textdraw_id] = (clean(text), textdraws[textdraw_id][1])
                 if story_mode:
@@ -818,6 +831,9 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
                  InterfaceID.REWARD: "Награды", InterfaceID.INVENTORY: "Инвентарь",
                  InterfaceID.CASES: "Кейсы", getattr(InterfaceID, "DONATE_MENU", 22): "Донат-меню"}
         with lock:
+            if gate and not gate.started:
+                for value in strings(data):
+                    gate.observe(value)
             if story_mode:
                 if menus.stage == "drive_style" and interface_id == InterfaceID.NOTIFICATION:
                     menus.garage.progress(data, api.getbotposition(), transport.driving_assigned(api))
@@ -934,6 +950,9 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
 
     @emitter.on("onHandshakeFailed", sync=True)
     def on_handshake_failed(api, stage, reason, ip, port):
+        if gate:
+            with lock:
+                gate.observe(reason)
         if stage == "transport":
             code = "transport_error"
             if proxy:
@@ -948,6 +967,9 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
 
     @emitter.on("onKick", sync=True)
     def on_kick(api, reason_code):
+        if gate and reason_code in (2, 4):
+            with lock:
+                gate.reject("server_queue" if reason_code == 4 else "nickname_taken")
         reasons = {1: "Несовместимая версия", 2: "Ник уже подключён",
                    3: "Несовместимая версия мода", 4: "Нет свободных слотов"}
         record_failure("connection_rejected", "CONNECTION_REJECTED",
@@ -1523,6 +1545,10 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
             if packet.get("interface_id") == InterfaceID.AUTH:
                 payload = packet.get("json")
                 if isinstance(payload, dict):
+                    if gate:
+                        with lock:
+                            if not gate.allow_auth(payload):
+                                return
                     if mode == "existing" and (
                         (payload.get("o") == 1 and payload.get("r") == 0)
                         or (payload.get("t") == 3 and bot.session.registration.status()["pending"] == "login")
@@ -1537,11 +1563,17 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
 
         bot.session.registration.handle = handle_auth
         connected = bot.api.connect()
+        if gate and gate.rejection:
+            report(gate.rejection)
+            return 1
         if not connected:
             if not (bot.session.is_reconnecting() or bot.session.is_handshake_recovery_pending()):
                 report(network_failure or "connection_failed")
                 return 1
         while not stopping:
+            if gate and gate.rejection:
+                report(gate.rejection)
+                return 1
             if story_disconnected:
                 report(network_failure or "closed")
                 return 1
@@ -2279,7 +2311,7 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
         return 1
     finally:
         if profile.name == "pending.json":
-            if auth_block is not None or mode == "existing":
+            if auth_block is not None or mode == "existing" or (gate and gate.rejection):
                 profile.unlink(missing_ok=True)
         if bot is not None:
             try:
@@ -2292,4 +2324,5 @@ def worker(profile, mode, tutorial=False, *, source_story=None):
 
 
 if __name__ == "__main__":
-    sys.exit(worker(Path(sys.argv[1]), sys.argv[2], len(sys.argv) > 3 and sys.argv[3] == "tutorial"))
+    sys.exit(worker(Path(sys.argv[1]), sys.argv[2], len(sys.argv) > 3 and sys.argv[3] == "tutorial",
+                    quick=sys.argv[4:] == ["quick"]))

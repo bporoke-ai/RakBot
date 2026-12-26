@@ -9,7 +9,7 @@ const panel = $('#main');
 const sheet = $('#sheet');
 const modes = {slava: 'Дядя Слава', existing: 'Свой аккаунт', auto: 'Авто'};
 const modesInfo = {
-  slava: 'Пройти сюжет от встречи со Славой до подарка.',
+  slava: 'Подобрать сервер со свободными местами и создать персонажа для прохождения сюжета.',
   existing: 'Войти за готового персонажа на сервере.',
   auto: 'Создать персонажей со случайными никами.',
 };
@@ -136,7 +136,7 @@ function overview() {
       ${memory ? progress(memory.used, memory.limit) : ''}
     </button>
   </section>`;
-  const message = starting || /ошибк|остановлена:|недостаточно/i.test(note) ? note : '';
+  const message = starting || /ошибк|остановлена:|недостаточно|повторите запуск/i.test(note) ? note : '';
   const notice = message || failed ? `<div class="note">${icon(starting ? 'clock' : 'alert',18)}
       <span>${esc(message)}${failed ? ` Не удалось запустить ботов: ${failed}.` : ''}</span></div>` : '';
   if (!bots.length && !live()) {
@@ -316,6 +316,10 @@ function launch(mode) {
       <div class="mode-tabs">${Object.entries(modes).map(([key,title]) =>
         `<button type="button" data-mode="${key}" aria-pressed="${key === mode}">${title}</button>`).join('')}</div>
       <p class="muted" id="mode-info"></p>
+      <label id="slava-options">Способ запуска<select id="slava-method">
+        <option value="quick">Автоматически · 1 персонаж</option>
+        <option value="manual">Вручную · свой сервер и аккаунты</option>
+      </select></label>
       <label>Сервер<input id="endpoint" placeholder="IPv4:порт" maxlength="24" autocomplete="off"
         spellcheck="false" autocapitalize="off" value="${esc(endpoint)}" required></label>
       <div class="line count"><label for="count">Количество ботов</label><div class="stepper">
@@ -323,7 +327,7 @@ function launch(mode) {
         <input id="count" type="number" inputmode="numeric" min="1" value="1" required>
         <button type="button" aria-label="Увеличить" data-step="1">${icon('plus',18)}</button></div></div>
       <div id="accounts"></div>
-      <p class="muted">${demo ? 'Деморежим. Введите вымышленный ник. Данные останутся на этом устройстве до перезагрузки.' :
+      <p class="muted">${demo ? 'Деморежим. Используйте вымышленные данные. Данные останутся на этом устройстве до перезагрузки.' :
         'Пароли хранятся на хостинге. Для регистрации бот создаст пароль сам.'}</p>
       <button type="submit" class="btn primary wide">${icon('play',18)}${demo ? 'Попробовать запуск' : 'Запустить ботов'}</button>
     </form>`);
@@ -335,9 +339,19 @@ function setMode(mode) {
   if (mode === form.dataset.mode) return;
   form.dataset.mode = mode;
   form.querySelectorAll('[data-mode]').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === mode));
-  $('#mode-info').textContent = modesInfo[mode];
+  $('#slava-options').hidden = mode !== 'slava';
+  $('#slava-method').value = 'quick';
+  configureLaunch();
+}
+
+function configureLaunch() {
+  const mode = $('#launch').dataset.mode;
+  const quick = mode === 'slava' && $('#slava-method').value === 'quick';
+  $('#mode-info').textContent = mode === 'slava' && !quick ? 'Укажите сервер и данные персонажей.' : modesInfo[mode];
+  $('#endpoint').disabled = quick;
+  $('#endpoint').closest('label').hidden = quick;
   const count = $('#count');
-  count.max = state.limits[mode];
+  count.max = quick ? 1 : state.limits[mode];
   count.value = 1;
   $('.count').hidden = Number(count.max) === 1;
   $('#accounts').replaceChildren();
@@ -350,7 +364,7 @@ function changeCount(delta = 0) {
   count.value = n;
   $('[data-step="-1"]').disabled = n <= 1;
   $('[data-step="1"]').disabled = n >= Number(count.max);
-  if (mode === 'auto') return;
+  if (mode === 'auto' || $('#endpoint').disabled) return;
   const list = $('#accounts');
   while (list.children.length > n) list.lastChild.remove();
   while (list.children.length < n) list.insertAdjacentHTML('beforeend', sourceRow(list.children.length, mode));
@@ -363,7 +377,7 @@ function submitLaunch(event) {
     password: row.querySelector('input[type=password]')?.value,
   }));
   mutate({action: 'start', mode: $('#launch').dataset.mode, count: Number($('#count').value),
-    endpoint: $('#endpoint').value.trim(), accounts}, demo ? 'Демо запущено' : 'Очередь запуска создана');
+    quick: $('#endpoint').disabled, endpoint: $('#endpoint').disabled ? '' : $('#endpoint').value.trim(), accounts}, demo ? 'Демо запущено' : 'Очередь запуска создана');
 }
 
 
@@ -378,8 +392,9 @@ function previewAction(data) {
   } else if (data.action === 'settings') {
     state.settings[data.name] = data.enabled;
   } else if (data.action === 'start') {
-    const {accounts, mode, count, endpoint} = data;
+    const {accounts, mode, count} = data;
     const template = demoState();
+    const endpoint = data.quick ? template.endpoint : data.endpoint;
     state.bots = template.bots.slice(0, count).map((b, i) => ({
       ...b, mode, endpoint, nick: accounts[i]?.nick || b.nick, alive: true, online: true,
       label: 'В игре', task: mode === 'slava' ? 'Подойти к дяде Славе' : '',
@@ -560,6 +575,7 @@ document.addEventListener('change', event => {
     filter = field.value;
     render();
   } else if (field.id === 'count') changeCount();
+  else if (field.id === 'slava-method') configureLaunch();
   else if (field.classList.contains('source')) {
     field.closest('fieldset').querySelector('.pass').innerHTML = field.value === 'password' ?
       '<label>Игровой пароль<input type="password" maxlength="128" autocomplete="off" required></label>' : '';
