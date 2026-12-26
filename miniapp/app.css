@@ -323,7 +323,11 @@ input::placeholder { color: #86859c }
 fieldset { min-width: 0; margin-top: 20px; border: 1px solid var(--line); padding: 12px 14px 15px; border-radius: 15px }
 legend { padding-inline: 6px; font-size: 13px; color: var(--accent); font-weight: 750 }
 fieldset label + label, .pass label { margin-top: 14px }
-#accounts + .muted { margin-top: 16px }
+#launch-hint, #pairs { margin-top: 16px }
+#pairs { font-size: 14px }
+#pairs > div { padding: 9px 0 }
+#pairs > div + div { border-top: 1px solid var(--line) }
+#pairs small { display: block; margin-top: 3px }
 #toast {
   position: fixed;
   z-index: 3;

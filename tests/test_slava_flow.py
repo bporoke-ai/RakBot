@@ -56,7 +56,7 @@ class TelegramStoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.data)
 
     async def test_five_mixed_accounts(self):
-        await self.button("mode:slava")
+        await self.button("mode:slava_manual")
         self.assertEqual(self.data["step"], "ip")
         await self.write("1.1.1.1:7777")
         self.assertEqual(self.data["step"], "nick")
@@ -78,12 +78,9 @@ class TelegramStoryTests(unittest.IsolatedAsyncioTestCase):
         proc.poll.return_value = None
         path = rakbot.DATA / "status.json"
         path.write_text(json.dumps({"state": "authenticated"}))
-        clock = Mock()
-        clock.time.side_effect = range(0, 5000, 20)
         with (patch.object(rakbot, "launch", return_value=(proc, path)) as launch,
               patch.object(main, "read_state", return_value="authenticated"),
-              patch.object(main.asyncio, "get_running_loop", return_value=clock),
-              patch.object(main.asyncio, "to_thread", new=AsyncMock(side_effect=lambda fn, *a: fn(*a)))):
+              patch.object(main, "LAUNCH_INTERVAL", 0)):
             await self.button("saved")
             await self.ctx.bot_data["launch_task"]
         self.assertEqual(launch.call_count, 5)
@@ -98,11 +95,11 @@ class TelegramStoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.update.message.delete.await_count, 4)
 
     async def test_stale_buttons_and_single_login(self):
-        await self.button("mode:slava")
+        await self.button("mode:slava_manual")
         await self.write("1.1.1.1", "0", "7777", "Test_Player", "-")
         old = self.data["wizard"]
         await self.button("menu")
-        await self.button("mode:slava")
+        await self.button("mode:slava_manual")
         await self.write("1.1.1.1:7777", "Test_New", "demo-pass")
         with patch.object(main, "launch_accounts", new_callable=AsyncMock) as launch:
             await self.button(f"slava-count:{old}:5")

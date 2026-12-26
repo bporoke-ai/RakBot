@@ -111,6 +111,7 @@ function card(b) {
     ${avatar(b.id)}
     <span class="bot-copy">
       <span class="bot-top"><b>${esc(b.nick)}</b>${badge(b)}</span>
+      ${state.paired ? `<small>${esc(b.endpoint)}</small>` : ''}
       <span class="task ${b.problem ? 'warn' : ''}">${esc(textTask(b))}</span>
       ${hasProgress(b) && b.alive ? `<span class="track">${progress(b.stage, b.total)}<small>${b.stage} / ${b.total}</small></span>` : ''}
     </span>${icon('right', 17)}</button>`;
@@ -174,7 +175,7 @@ function row(title, value) {
 function resources() {
   const {memory, bots, queued, endpoint} = state;
   return `<div class="box info">
-    ${row('Сервер', endpoint || 'Не выбран')}
+    ${state.paired ? row('План запуска', '10 серверов по 2 бота') : row('Сервер', endpoint || 'Не выбран')}
     ${row('Запущено', bots.filter(b => b.alive).length)}
     ${row('В очереди', queued)}
     ${row('В игре', bots.filter(b => b.online).length)}
@@ -318,6 +319,7 @@ function launch(mode) {
       <p class="muted" id="mode-info"></p>
       <label id="slava-options">Способ запуска<select id="slava-method">
         <option value="quick">Автоматически · 1 персонаж</option>
+        <option value="pairs">Дядя Слава 2 · 10×2</option>
         <option value="manual">Вручную · свой сервер и аккаунты</option>
       </select></label>
       <label>Сервер<input id="endpoint" placeholder="IPv4:порт" maxlength="24" autocomplete="off"
@@ -327,7 +329,8 @@ function launch(mode) {
         <input id="count" type="number" inputmode="numeric" min="1" value="1" required>
         <button type="button" aria-label="Увеличить" data-step="1">${icon('plus',18)}</button></div></div>
       <div id="accounts"></div>
-      <p class="muted">${demo ? 'Деморежим. Используйте вымышленные данные. Данные останутся на этом устройстве до перезагрузки.' :
+      <div id="pairs" aria-live="polite" hidden></div>
+      <p class="muted" id="launch-hint">${demo ? 'Деморежим. Используйте вымышленные данные. Данные останутся на этом устройстве до перезагрузки.' :
         'Пароли хранятся на хостинге. Для регистрации бот создаст пароль сам.'}</p>
       <button type="submit" class="btn primary wide">${icon('play',18)}${demo ? 'Попробовать запуск' : 'Запустить ботов'}</button>
     </form>`);
@@ -344,18 +347,46 @@ function setMode(mode) {
   configureLaunch();
 }
 
-function configureLaunch() {
-  const mode = $('#launch').dataset.mode;
-  const quick = mode === 'slava' && $('#slava-method').value === 'quick';
-  $('#mode-info').textContent = mode === 'slava' && !quick ? 'Укажите сервер и данные персонажей.' : modesInfo[mode];
-  $('#endpoint').disabled = quick;
-  $('#endpoint').closest('label').hidden = quick;
+async function configureLaunch() {
+  const form = $('#launch');
+  const mode = form.dataset.mode;
+  const method = mode === 'slava' ? $('#slava-method').value : 'manual';
+  const paired = method === 'pairs';
+  const fixed = method !== 'manual';
+  $('#sheet-error').hidden = true;
+  $('#mode-info').textContent = paired ? 'По два сохранённых персонажа на 10 серверах. Проверьте адреса и ники. Пауза между запусками — 10 секунд.' :
+    mode === 'slava' && !fixed ? 'Укажите сервер и данные персонажей.' : modesInfo[mode];
+  $('#endpoint').disabled = fixed;
+  $('#endpoint').closest('label').hidden = fixed;
   const count = $('#count');
-  count.max = quick ? 1 : state.limits[mode];
+  count.max = fixed ? 1 : state.limits[mode];
   count.value = 1;
   $('.count').hidden = Number(count.max) === 1;
   $('#accounts').replaceChildren();
   changeCount();
+  const box = $('#pairs');
+  const submit = form.querySelector('[type=submit]');
+  $('#launch-hint').hidden = paired && !demo;
+  submit.disabled = paired;
+  submit.innerHTML = icon('play',18) + (demo ? 'Попробовать запуск' : paired ? 'Запустить 20 ботов' : 'Запустить ботов');
+  box.hidden = !paired;
+  box.replaceChildren();
+  form.pairPlan = null;
+  if (!paired) return;
+  const loading = document.createElement('p');
+  loading.textContent = 'Подбираю пары из сохранённых профилей…';
+  box.append(loading);
+  try {
+    const {pairs} = await request({action: 'preview_pairs', batch: sheetBatch});
+    if (!loading.isConnected) return;
+    box.innerHTML = pairs.map(({endpoint, nicks}, i) =>
+      `<div><b>${i + 1}. ${esc(endpoint)}</b><small>${nicks.map(esc).join(' · ')}</small></div>`).join('');
+    form.pairPlan = pairs;
+    submit.disabled = false;
+  } catch (e) {
+    loading.textContent = e.message;
+    loading.className = 'warn';
+  }
 }
 function changeCount(delta = 0) {
   const mode = $('#launch').dataset.mode;
@@ -372,6 +403,11 @@ function changeCount(delta = 0) {
 
 function submitLaunch(event) {
   event.preventDefault();
+  if ($('#slava-method').value === 'pairs') {
+    const pairs = $('#launch').pairPlan;
+    if (pairs) mutate({action: 'start_pairs', pairs}, demo ? 'Демо запущено' : 'Запуск 10×2 начат');
+    return;
+  }
   const accounts = Array.from(document.querySelectorAll('.account'), row => ({
     nick: row.querySelector('.nick').value.trim(), source: row.querySelector('.source').value,
     password: row.querySelector('input[type=password]')?.value,
@@ -382,6 +418,12 @@ function submitLaunch(event) {
 
 
 function previewAction(data) {
+  if (data.action === 'preview_pairs') {
+    const names = ['Volkov', 'Petrov', 'Sokolov', 'Lebedev', 'Morozov', 'Orlov', 'Smirnov', 'Popov', 'Ivanov', 'Gromov'];
+    return {pairs: names.map((name, i) => ({
+      endpoint: `192.0.2.${i + 1}:7777`, nicks: ['Alex_' + name, 'Mark_' + name]
+    }))};
+  }
   if (data.action === 'stop' || data.action === 'stop_all') {
     for (const b of state.bots) {
       if (!b.alive || (data.action === 'stop' && b.id !== data.id)) continue;
@@ -391,19 +433,24 @@ function previewAction(data) {
     state.memory.used = 39 + state.bots.reduce((sum, b) => sum + (b.ram || 0), 0);
   } else if (data.action === 'settings') {
     state.settings[data.name] = data.enabled;
-  } else if (data.action === 'start') {
-    const {accounts, mode, count} = data;
+  } else if (data.action === 'start' || data.action === 'start_pairs') {
+    state.paired = data.action === 'start_pairs';
+    const accounts = state.paired ? data.pairs.flatMap(({endpoint, nicks}) => nicks.map(nick => ({endpoint, nick}))) : data.accounts;
+    const count = state.paired ? accounts.length : data.count;
+    const mode = state.paired ? 'slava' : data.mode;
     const template = demoState();
-    const endpoint = data.quick ? template.endpoint : data.endpoint;
-    state.bots = template.bots.slice(0, count).map((b, i) => ({
-      ...b, mode, endpoint, nick: accounts[i]?.nick || b.nick, alive: true, online: true,
+    const endpoint = state.paired ? '' : data.quick ? template.endpoint : data.endpoint;
+    state.bots = Array.from({length: count}, (_, i) => ({
+      ...template.bots[i % template.bots.length], id: i + 1, mode, endpoint: accounts[i]?.endpoint || endpoint,
+      nick: accounts[i]?.nick || template.bots[i].nick, alive: true, online: true,
       label: 'В игре', task: mode === 'slava' ? 'Подойти к дяде Славе' : '',
       stage: mode === 'slava' ? 1 : null, action: '', proxy: state.settings.proxy,
       remaining: null, events: ['Подключение к серверу', 'Вход подтверждён'], ram: 42,
     }));
     state.total = count;
     state.endpoint = endpoint;
-    state.memory.used = 39 + 42 * count;
+    const used = 39 + 42 * count, limit = state.paired ? 1536 : 512, reserve = Math.floor(limit / 5);
+    state.memory = {used, limit, reserve, slots: Math.max(0, Math.floor((limit - used - reserve) / 48))};
   }
   return state;
 }
@@ -485,7 +532,7 @@ async function mutate(data, success) {
   try {
     state = await request({...data, batch: sheet.open ? sheetBatch : state.batch});
     if (sheet.open) closeSheet();
-    if (data.action === 'start') filter = 'all';
+    if (data.action === 'start' || data.action === 'start_pairs') filter = 'all';
     offline = false;
     render();
     connection();

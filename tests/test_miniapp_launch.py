@@ -96,7 +96,7 @@ class MiniAppIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(second, PanelError)
             self.assertEqual(second.status, 409)
             await self.shared["launch_task"]
-            launch.assert_called_once_with("1.1.1.1", 7777, "Alex_Test", "auto", None, None, True)
+            launch.assert_called_once_with("1.1.1.1", 7777, "Alex_Test", "auto", None, None, True, quick=False)
         state = main.panel_state(self.shared)
         self.assertNotIn("private", json.dumps(state))
         self.assertTrue(state["bots"][0]["online"])
