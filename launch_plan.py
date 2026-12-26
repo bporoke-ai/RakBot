@@ -12,7 +12,7 @@ PAIR_COUNT = 10
 PAIR_TOTAL = PAIR_COUNT * 2
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LaunchTarget:
     ip: str
     port: int

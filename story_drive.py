@@ -101,6 +101,12 @@ def reachable(pos, target):
 
 
 class SlavaDrive:
+    __slots__ = ("best", "clock", "failed", "finish", "goal", "index", "key",
+                 "last_rejoin", "mine_landed", "motion", "move_id", "origin",
+                 "parking_target", "progress", "requested", "requested_at",
+                 "retries", "ride_done", "sent_checkpoints", "stage", "status",
+                 "still_pos", "still_since", "tolerance")
+
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.move_id = None

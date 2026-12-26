@@ -226,6 +226,18 @@ class KioskRun:
     """One per quest, never shared between bots. Only the worker loop calls the game API."""
     version = 4
 
+    __slots__ = ("before_guide", "buy_at", "closed", "counter_pickup", "destination",
+                 "food_hint", "food_notice_at", "generation", "guide_close_confirmed",
+                 "guide_close_sent", "guide_id", "guide_open", "guide_position",
+                 "guide_reopened", "hand_position", "hand_time", "hint_at",
+                 "last_button", "last_pickup", "last_progress", "last_request",
+                 "menu_events", "menu_packets", "menu_retried", "move_id", "next_try",
+                 "open", "opened_at", "packets_before_guide", "path_index", "plain",
+                 "previous", "recorded", "remaining", "requests", "retries",
+                 "retry_accepted", "retry_after_guide", "rows", "send_request",
+                 "standing_at", "standing_since", "status", "story", "target_status",
+                 "unsafe")
+
     def __init__(self, previous=None, send_request=None, *, story=False):
         self.previous = point(previous)
         self.send_request = send_request

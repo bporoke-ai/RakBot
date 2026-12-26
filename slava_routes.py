@@ -16,7 +16,7 @@ STALL_SECONDS = 3.0
 MAX_RETRIES = 2
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SpawnRoute:
     number: int
     clip: str
@@ -102,6 +102,10 @@ def locate(position):
 
 class SpawnApproach:
     """One movement at a time. Never cancel a manual or another stage's move."""
+
+    __slots__ = ("allow_fallback", "best_distance", "clock", "failed", "index",
+                 "manual", "move_id", "progress_at", "ready", "retries",
+                 "retry_at", "route", "spawn", "status")
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock

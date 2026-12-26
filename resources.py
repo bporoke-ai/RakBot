@@ -57,5 +57,8 @@ def launch_headroom(budget, rss_kib):
     """Conservative estimate, not a guarantee of peak memory usage."""
     used, limit = budget
     reserve = max(64 * MIB, limit // 5)
-    per_client = max(48 * MIB, max(rss_kib, default=0) * 1024 * 5 // 4)
+    # Measured RakBot worker peak is ~32-34 MiB (imports, engine, connection
+    # state); 40 MiB keeps headroom for live-server data (players, inventory,
+    # map icons) while letting the batch pack closer to the container limit.
+    per_client = max(40 * MIB, max(rss_kib, default=0) * 1024 * 5 // 4)
     return reserve, per_client, max(0, (limit - used - reserve) // per_client)

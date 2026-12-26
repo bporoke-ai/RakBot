@@ -1,19 +1,15 @@
 """Run one pinned PyRakBR client as an independent child process."""
+import gc
 import json
 import math
 import os
 import re
-import secrets
 import signal
-import subprocess
 import sys
 import time
 from collections import deque
 from threading import Lock
-from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
-from urllib.request import urlopen
-from zipfile import ZipFile
+from pathlib import Path
 from game_interaction import CONTEXT_INTERACTION, InteractionReply, nearby_interaction_points, sync_standing
 from transport_diagnostics import TutorialTransportDiagnostics
 from story_guard import StoryGuard, skip_label
@@ -43,6 +39,23 @@ ENGINE = DATA / ("PyRakBR-" + REVISION)
 # Only the fixed version fields from the Dec 26 CLIENT_JOIN, before the nickname length.
 JOIN_VERSION = bytes.fromhex("864A8B6B016B06000000")
 
+# A server may stream map icons without removing them; keep the resident set
+# bounded (the status report only serializes the first 30 anyway).
+MAP_ICONS_CAP = 200
+# Same protection for text draws that are shown but never hidden.
+TEXTDRAWS_CAP = 200
+
+
+def __getattr__(name):
+    # subprocess (and its _posixsubprocess/fcntl bundle) is only needed by
+    # launch() in the control process. Load it on first attribute access so
+    # workers never pay for it, while keeping `rakbot.subprocess` patchable.
+    if name == "subprocess":
+        import subprocess
+
+        return subprocess
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 def configure_client_join():
     """Each worker has its own PyRakBR registry. Leave the engine cache untouched."""
@@ -63,6 +76,14 @@ def configure_client_join():
 def prepare_engine():
     if (ENGINE / "bot.py").is_file():
         return ENGINE
+    # zipfile/urllib pull email, http.client, shutil, bz2/lzma and friends;
+    # this download runs in the control process only, so keep them out of the
+    # worker's resident set.
+    from tempfile import TemporaryDirectory
+    from urllib.request import urlopen
+    from zipfile import ZipFile
+    from pathlib import PurePosixPath
+
     DATA.mkdir(mode=0o700, exist_ok=True)
     with TemporaryDirectory(dir=DATA) as directory:
         temp = Path(directory)
@@ -94,6 +115,9 @@ def profile_path(ip, port, nick):
 
 
 def random_nick(ip, port, used):
+    # secrets is only needed for nickname generation in the control process.
+    import secrets
+
     names = ("Alex", "Mark", "Daniel", "Roman", "Max", "Ivan", "Anton", "Artem", "Leon", "David")
     while True:
         surname = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(8)).capitalize()
@@ -103,6 +127,9 @@ def random_nick(ip, port, used):
 
 
 def get_profile(ip, port, nick, password=None, *, pending=False):
+    # Called by launch() in the control process only; keep secrets out of workers.
+    import secrets
+
     path = profile_path(ip, port, nick)
     if pending:
         path = path.with_name("pending.json")
@@ -119,6 +146,13 @@ def get_profile(ip, port, nick, password=None, *, pending=False):
 
 
 def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, *, quick=False):
+    # subprocess and its _posixsubprocess/fcntl bundle are only needed here,
+    # in the control process that spawns workers — not in the workers. The
+    # explicit global keeps `rakbot.subprocess` patchable for tests.
+    global subprocess
+
+    import subprocess
+
     if mode not in ("existing", "auto"):
         raise ValueError("Неизвестный тип входа")
     account = profile_path(ip, port, nick)
@@ -250,6 +284,9 @@ def configure_client_logging(logger):
 def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
     if quick and (mode != "auto" or not tutorial or profile.name != "pending.json"):
         raise ValueError("Для автоподбора нужен новый временный профиль")
+    # Reclaim the import-time garbage (module machinery, compiled code
+    # temporaries) before the long-lived objects and the loop allocate.
+    gc.collect()
     story_mode = bool(tutorial)
     if source_story is None:
         source_story = os.environ.get("RAKBOT_SLAVA_ENGINE", "source") != "legacy"
@@ -343,9 +380,9 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
     tutorial_npc_answered = None
     tutorial_trace = deque(maxlen=80)
     transport_diagnostics = TutorialTransportDiagnostics()
-    kiosk_v4 = (getattr(KioskRun, "version", None) == 4
-                and getattr(story_actions, "kiosk_version", None) == 4
-                and callable(getattr(transport_diagnostics, "begin_kiosk", None)))
+    kiosk_v4 = story_mode and (getattr(KioskRun, "version", None) == 4
+                               and getattr(story_actions, "kiosk_version", None) == 4
+                               and callable(getattr(transport_diagnostics, "begin_kiosk", None)))
     if story_actions is not None:
         def trace_food_request(item_id):
             payload = build_json_packet(InterfaceID.SHOP_FOOD, {"t": 1, "r": item_id})
@@ -460,6 +497,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
         with lock:
             if gate:
                 gate.observe(info.get("text"))
+            if len(textdraws) >= TEXTDRAWS_CAP and textdraw_id not in textdraws:
+                textdraws.pop(next(iter(textdraws)))  # drop the oldest draw
             textdraws[textdraw_id] = (clean(info.get("text")), bool(info.get("selectable")))
             if story_mode:
                 observe_food_offer(info.get("text"))
@@ -566,6 +605,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
             marker = {"position": list(xyz), "type": marker_type, "style": style}
             if tutorial and map_icons.get(icon_id) != marker:
                 tutorial_trace.append(f"MapIcon {icon_id}: {marker}")
+            if len(map_icons) >= MAP_ICONS_CAP and icon_id not in map_icons:
+                map_icons.pop(next(iter(map_icons)))  # drop the oldest icon
             map_icons[icon_id] = marker
             if story_mode:
                 story_gps_feed.set_icon(icon_id, marker)
@@ -1624,6 +1665,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
             if not (bot.session.is_reconnecting() or bot.session.is_handshake_recovery_pending()):
                 report(network_failure or "connection_failed")
                 return 1
+        # Drop the setup-time garbage before the long-running loop holds the heap.
+        gc.collect()
         while not stopping:
             if gate and gate.rejection:
                 report(gate.rejection)

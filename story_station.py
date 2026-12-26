@@ -52,6 +52,8 @@ def tutorial_offer(data, now):
 
 class StationStop:
     """Keep the last successful phone line and the new task across callback order."""
+    __slots__ = ("call_done", "deadline", "first_line", "offer", "parked", "task_seen")
+
     def __init__(self):
         self.offer = None
         self.deadline = None

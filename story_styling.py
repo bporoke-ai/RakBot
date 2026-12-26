@@ -67,6 +67,8 @@ def black_available(data):
 
 
 class TutorialGarage:
+    __slots__ = ("arrived", "blocked", "closed", "failed", "opened", "sent")
+
     def __init__(self):
         self.arrived = False
         self.opened = None

@@ -58,6 +58,8 @@ def nearby_interaction_points(api):
 class InteractionReply:
     """One bounded result per worker. Caller serializes reads and updates."""
 
+    __slots__ = ("deadline", "error", "events", "request", "wire")
+
     def __init__(self):
         self.reset()
 

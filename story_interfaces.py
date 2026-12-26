@@ -38,7 +38,7 @@ TIMED_GUIDES = {
 }
 
 
-@dataclass
+@dataclass(slots=True)
 class StoryPrompt:
     kind: str
     label: str
@@ -71,6 +71,14 @@ class StoryPrompt:
 
 
 class StoryMenus:
+    __slots__ = ("awaiting_shop_hud", "call_deadline", "cases", "depart_at",
+                 "free_prize_seconds", "garage", "inventory", "inventory_at",
+                 "inventory_open", "line_counts", "medkit_notice", "menu",
+                 "personal_inventory", "prizes", "prompts", "repair_closes",
+                 "repair_walk_at", "return_call", "rewards", "ride_offer",
+                 "sent_guides", "shop_call_wait", "shop_error", "shop_hidden",
+                 "slava_answered", "source", "stage", "station", "walk_to_car_at")
+
     def __init__(self):
         self.stage = None
         self.station = StationStop()
@@ -609,6 +617,8 @@ class StoryMenus:
 
 class MenuControls:
     """Use a native adapter when present, otherwise only explicitly linked live TextDraws."""
+    __slots__ = ("api", "current", "menu", "textdraws")
+
     def __init__(self, api, menu, textdraws, current):
         self.current = current
         self.api = api

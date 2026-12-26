@@ -12,6 +12,9 @@ DRIVE_PATHS = {
 }
 DRIVE_TASKS = frozenset(DRIVE_PATHS)
 ARRIVAL = 1.0
+# Destination pins are removed on map-icon events, but a hostile or noisy
+# server can still stream more than expected; keep the resident set bounded.
+ICONS_CAP = 64
 
 
 def point(value):
@@ -37,6 +40,8 @@ def route_snapshot(key, path, index, goal, position):
 
 class GPSFeed:
     """Called under the worker's existing lock. Stage-scoped live snapshots."""
+    __slots__ = ("checkpoint", "icons", "race", "race_radius", "stage")
+
     def __init__(self):
         self.stage = None
         self.checkpoint = None
@@ -70,6 +75,8 @@ class GPSFeed:
                 and value.get("type") == 85 and value.get("style") == 0):
             p = point(value.get("position"))
             if p is not None:
+                if len(self.icons) >= ICONS_CAP and icon_id not in self.icons:
+                    self.icons.pop(next(iter(self.icons)))  # drop the oldest pin
                 self.icons[icon_id] = p
 
     def snapshot(self):
