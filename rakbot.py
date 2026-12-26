@@ -36,8 +36,28 @@ from tutorial import (SLAVA_TASKS, WALK_TASKS, normalize, npc_answer, walk_targe
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".bbot"
-REVISION = "2aa048da0219124e1c0c5b4cbb81805c45e28338"
+REVISION = "a9a862783f73db64c84694a27b90f5047296e591"
 ENGINE = DATA / ("PyRakBR-" + REVISION)
+
+# Only the fixed version fields from the Dec 26 CLIENT_JOIN, before the nickname length.
+JOIN_VERSIONS = {("80.66.82.170", 5125): bytes.fromhex("864A8B6B016B06000000")}
+
+
+def configure_client_join(ip, port):
+    """Each worker has its own PyRakBR registry. Leave the engine cache untouched."""
+    from samp.packets import RPC_BUILDERS, RPCBuilder
+
+    version = JOIN_VERSIONS.get((ip, int(port)))
+    original = RPCBuilder.payload_client_join
+
+    def build_join(nickname, server_challenge=None):
+        data, bits = original(nickname, server_challenge)
+        if not data.startswith(bytes.fromhex("864A8B6B026906000000")):
+            raise ValueError("Unexpected PyRakBR CLIENT_JOIN layout")
+        return version + data[len(version):], bits
+
+    rpc_id, _ = RPC_BUILDERS["client_join"]
+    RPC_BUILDERS["client_join"] = (rpc_id, build_join if version else original)
 
 
 def prepare_engine():
@@ -242,6 +262,7 @@ def worker(profile, mode, tutorial=False):
     from logic.json_ui import JsonUIConfig
     from logic.registration import RegistrationConfig
     from logic.events import emitter
+    from samp.constants import RPC
     from samp.interfaces import InterfaceID, build_json_packet
     from samp.packets import PacketBuilder
     from samp.parsers import RPC_PARSERS
@@ -874,9 +895,17 @@ def worker(profile, mode, tutorial=False):
     def record_failure(code, stage, reason):
         nonlocal network_failure, last_failure
         with lock:
+            # PyRakBR may time out waiting for INIT_GAME after an explicit rejection.
+            if network_failure == "connection_rejected" and code != "error":
+                return
             network_failure = code
             last_failure = {"code": code, "stage": clean(stage), "reason": clean(reason)}
             note(f"{code}: {last_failure['stage']} — {last_failure['reason']}")
+
+    @emitter.on("onSendRPC", key=RPC.CLIENT_JOIN, sync=True)
+    def on_join_sent(api, rpc_id, payload):
+        with lock:
+            note("CLIENT_JOIN отправлен, ожидаю INIT_GAME")
 
     @emitter.on("onHandshakeFailed", sync=True)
     def on_handshake_failed(api, stage, reason, ip, port):
@@ -1420,6 +1449,8 @@ def worker(profile, mode, tutorial=False):
 
     bot = None
     try:
+        configure_client_join(account["ip"], account["port"])
+        note(f"PyRakBR {REVISION[:8]} · подключение к серверу")
         report("connecting")
         try:
             bot = HeadlessBot(
@@ -1471,7 +1502,7 @@ def worker(profile, mode, tutorial=False):
                 return 1
         while not stopping:
             if story_disconnected:
-                report("closed")
+                report(network_failure or "closed")
                 return 1
             if auth_block is not None:
                 report(auth_block)
