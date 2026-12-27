@@ -10,6 +10,9 @@ from core.bitstream import BitStream
 from samp.constants import RPC as BrRpc, PacketReliability as BrRel, PacketID as SampID
 from samp.interfaces import parse_json_payload as parse_interface_sync
 from samp.parsers import RPCParser
+from story_actions import named_inventory_item
+from story_guard import task_key
+from ..shop import Counter
 
 SPEED = 1.25
 
@@ -85,7 +88,7 @@ def setup(api, events):
              "fuel_route_complete": False,
              "route_log": 0.0, "paused_at": 0.0, "repeat_pickup": False,
              "repeat_pickup_last": 0.0, "repeat_pickup_count": 0,
-             "onfoot_pos": None, "near_pickup_since": 0.0,
+             "counter": Counter(), "medkit_used": False, "canister_sent": False,
              "shop_notice_due": 0.0, "shop_status_due": 0.0,
              "shop_status_count": 0, "medkit_sent_at": 0.0,
              "medkit_hint_seen": False, "medkit_wait_reported": False,
@@ -110,6 +113,11 @@ def setup(api, events):
         state["pending"].sort(key=lambda pair: pair[0])
         state["due"], state["reply"] = state["pending"].pop(0)
         api.log(f"[TUTORIAL] {label} queued stage={state['stage']}")
+
+    def cancel(label):
+        state["pending"] = [p for p in state["pending"] if p[1][2] != label]
+        if state["reply"] and state["reply"][2] == label:
+            state["reply"] = None
 
     def on_command(cmd, text):
         if cmd == "tutorial_pause":
@@ -142,7 +150,14 @@ def setup(api, events):
                 state["repeat_pickup_last"] = time.monotonic()
                 state["repeat_pickup_count"] = 1
             return True
-        if cmd == "tutorial_pickup" and state["stage"] in (10, 18, 19) and not state["paused"]:
+        if cmd == "tutorial_pickup" and state["stage"] in (8, 18) and not state["paused"]:
+            counter = state["counter"]
+            if counter.sent or counter.dialog:
+                return False
+            counter.requests.clear()
+            counter.next_request = 0.0
+            return True
+        if cmd == "tutorial_pickup" and state["stage"] in (10, 19) and not state["paused"]:
             state["repeat_pickup"] = True
             send_repeat_pickup()
             return True
@@ -152,7 +167,7 @@ def setup(api, events):
             return True
         return False
 
-    def on_packet(event):
+    def timers():
         if state["paused"]:
             return False
         if not state["reply"] and state["pending"]:
@@ -166,7 +181,7 @@ def setup(api, events):
             state["quest_reward_due"] = 0.0
             api.send_br_interface(31, {"c": 1}, reliability=BrRel.RELIABLE, ordering_channel=0)
             api.log("[QUEST] окно награды закрыто")
-        if (state["stage"] in (8, 18) and state["shop_status_due"] and not state["paused"]
+        if (state["stage"] in (8, 18) and state["shop_status_due"] and not state["counter"].sent
                 and time.monotonic() >= state["shop_status_due"]):
             api.send_br_rpc(BrRpc.PICKED_UP_INTERACT,
                             SHOP_STATUS if state["stage"] == 8 else REPAIR_SHOP_STATUS)
@@ -195,21 +210,22 @@ def setup(api, events):
             api.log("[TUTORIAL] reward screen requested")
         if state["reply"] and not state["paused"] and time.monotonic() >= state["due"]:
             gui, data, label, stage = state["reply"]
-            if label in ("medkit purchase", "repair purchase") and state["repeat_pickup_count"] < 5:
-                state["due"] = time.monotonic() + 0.3
-            else:
-                state["reply"] = None
-            if state["reply"] is None and (stage == state["stage"] or label == "hint close"):
-                api.send_br_interface(gui, data,
-                                      reliability=BrRel.RELIABLE, ordering_channel=0)
+            state["reply"] = None
+            if stage == state["stage"] or label == "hint close":
+                if api.send_br_interface(gui, data, reliability=BrRel.RELIABLE, ordering_channel=0) is False:
+                    api.log(f"[TUTORIAL] {label} not sent stage={stage}")
+                    return
                 api.log(f"[TUTORIAL] {label} sent stage={stage}")
+                if label == "medkit use":
+                    state["medkit_used"] = True
+                if label == "canister purchase":
+                    state["repeat_pickup"] = False
+                    state["canister_sent"] = True
                 if label == "uncle call line" and stage == 7:
                     state["stage7_call_sent"] = True
                 if label == "level up notice" and state["final_exp_notice"]:
                     state["final_exp_notice"] = False
                     schedule(13, {"c": 13, "t": 1, "s": -1, "b": 2}, 0.5, "final exp notice")
-                if label in ("medkit purchase", "repair purchase"):
-                    state["medkit_sent_at"] = time.monotonic()
                 if label == "mine job accept":
                     state["repeat_pickup"] = False
                     state["hired"] = True
@@ -220,7 +236,14 @@ def setup(api, events):
                 and time.monotonic() - state["medkit_sent_at"] > 5.0):
             state["medkit_wait_reported"] = True
             if not state["medkit_hint_seen"]:
-                api.log(f"[TUTORIAL] shop response missing: server did not send UI 87 id={22 if state['stage'] == 8 else 24}")
+                api.log("24/7 · нет подсказки после выбора товара, жду новое задание без повторной оплаты")
+
+    def on_packet(event):
+        # Apply queued closes, task changes and replacement lists before sending.
+        if not event:
+            return timers()
+        if state["paused"]:
+            return False
         body = event.get("body", b"")
         screen = event.get("screen")
         if screen is None and body[:1] == b"\x1b":
@@ -235,7 +258,7 @@ def setup(api, events):
         if gui_id == 127 and isinstance(data.get("rub"), int) and data["rub"] >= 0:
             api.log(f"[QUEST] наличные: {data['rub']} ₽")
         if state["stage"] in (8, 18) and gui_id in (39, 87):
-            api.log(f"[TUTORIAL] incoming UI {gui_id} at medkit: {data}")
+            api.log(f"[TUTORIAL] incoming UI {gui_id} at shop stage={state['stage']}: {data}")
         if gui_id == 39 and data.get("o") == 1:
             goal = str(data.get("mq", "")).strip()
             if goal and goal != state["goal"]:
@@ -247,6 +270,7 @@ def setup(api, events):
                 matches = [i for i, name in enumerate(GOALS, 1) if name == goal]
                 if not matches:
                     matches = [i for i, name in enumerate(GOALS, 1) if name in goal]
+                previous = state["stage"]
                 state["stage"] = event.get("stage") or next(
                     (i for i in matches if i > state["stage"]), matches[0] if matches else 0)
                 state["pending"] = [p for p in state["pending"] if p[1][2] == "hint close"]
@@ -254,12 +278,13 @@ def setup(api, events):
                 state["goal"] = goal
                 if not (state["reply"] and state["reply"][2] == "hint close"):
                     state["reply"] = None
-                state["repeat_pickup"] = state["stage"] == 8
+                if state["stage"] in (7, 17) or (state["stage"] in (8, 18) and previous != state["stage"] - 1):
+                    state["counter"] = Counter()
+                state["repeat_pickup"] = False
                 state["repeat_pickup_last"] = 0.0
                 state["repeat_pickup_count"] = 0
-                state["onfoot_pos"] = None
-                state["near_pickup_since"] = 0.0
-                state["shop_notice_due"] = 0.0
+                state["shop_notice_due"] = (time.monotonic() + 0.36 if state["stage"] == 8
+                                            and state["counter"].choice else 0.0)
                 state["shop_status_due"] = time.monotonic() + 1.2 if state["stage"] in (8, 18) else 0.0
                 state["shop_status_count"] = 0
                 state["medkit_sent_at"] = 0.0
@@ -284,10 +309,38 @@ def setup(api, events):
                     state["lost_car_fallback"] = False
                 if state["stage"] == 6:
                     schedule(13, {"c": 13, "t": 0, "s": 3, "b": 2}, 1.7, "engine button")
-                if state["stage"] == 10:
+                if state["stage"] == 10 and api.inventory_open:
                     schedule(33, {"t": 16}, 0.3, "inventory close")
                 if state["stage"] == 30:
                     state["reward_open_due"] = time.monotonic() + 0.9
+        if gui_id == 33 and state["stage"] == 10 and (not api.inventory_open or data.get("i") == 1):
+            cancel("inventory close")
+        if gui_id == 33 and state["stage"] == 9:
+            if state["medkit_used"]:
+                return False
+            if (data.get("o") != 1 or data.get("i", 0) != 0 or data.get("c") == 1
+                    or data.get("t") in (16, 17, 34)):
+                if not api.inventory_open or data.get("t") not in (20, 33) or "it" in data:
+                    cancel("medkit use")
+                return False
+            items = data.get("it")
+            match = named_inventory_item(items, "аптечка", None)
+            if items == [22]:  # Compact, single-item list from the relay.
+                match = (22, 1)
+            if not match or match[0] != 22:
+                cancel("medkit use")
+                return False
+            slot = match[1]
+            reply = {"ga": 22, "os": slot, "s": slot, "t": 19}
+            if api.has_pending("medkit use", reply):
+                return True
+            cancel("medkit use")
+            schedule(33, reply, 3.0, "medkit use")
+            return True
+        if gui_id == 10 and state["stage"] in (7, 8, 17, 18):
+            if data.get("c") == 1 or data.get("o") == 0:
+                state["counter"].show(state["stage"], None, time.monotonic())
+            return False
         if gui_id == 28 and state["stage"] == 12 and data.get("c") == 1:
             schedule(28, {"t": 0}, 0.1, "styling close")
         if state["paused"] or (data.get("o") != 1 and not (gui_id == 63 and data.get("t") == 1)
@@ -394,7 +447,8 @@ def setup(api, events):
             if data.get("g") == 2:
                 schedule(31, {"s": 1}, 0.8, "mine dig confirm")
                 return True
-        elif gui_id == 87 and data.get("id") in (23, 21, 22, 24, 2, 3):
+        elif gui_id == 87 and (data.get("id") in (23, 21, 22, 24, 2, 3)
+                               or (data.get("id") == 25 and state["stage"] in (17, 18, 19))):
             if data["id"] in (22, 24):
                 state["medkit_hint_seen"] = True
             api.log(f"[TUTORIAL] hint id={data['id']} received at stage={state['stage']}")
@@ -421,29 +475,17 @@ def setup(api, events):
         elif gui_id == 2 and state["stage"] == 14:
             schedule(2, {"f": 1, "t": 0, "v": int(data.get("m", 0))}, 1.1, "tutorial refuel")
             return True
-        elif (gui_id == 33 and state["stage"] == 9 and data.get("o") == 1
-              and isinstance(data.get("it"), list) and 22 in data["it"]):
-            schedule(33, {"ga": 22, "os": 1, "s": 1, "t": 19}, 3.0, "medkit use")
-            return True
         return False
 
     def send_repeat_pickup():
         now = time.monotonic()
-        if (not state["repeat_pickup"] or state["stage"] not in (8, 10, 16, 17, 18, 19, 24) or state["paused"]
-                or (state["stage"] in (8, 18) and state["medkit_sent_at"])
+        if (not state["repeat_pickup"] or state["stage"] not in (10, 16, 17, 19, 24) or state["paused"]
                 or state["repeat_pickup_count"] >= (6 if state["stage"] == 24 else 30)
                 or now - state["repeat_pickup_last"] < 0.3):
             return
-        target = ((1547.13, 414.24) if state["stage"] in (8, 18) else
-                  (2241.57, -1783.60) if state["stage"] == 16 else
+        target = ((2241.57, -1783.60) if state["stage"] == 16 else
                   (2241.66, -1796.44) if state["stage"] == 17 else
                   (540.51, 515.35) if state["stage"] == 24 else (1544.05, 416.30))
-        if state["stage"] in (8, 18):
-            pos = state["onfoot_pos"]
-            if (pos is None or math.dist(pos[:2], target) > 1.6
-                    or abs(pos[2] - 1001.04) > 2
-                    or now - state["near_pickup_since"] < 0.1):
-                return
         near = [(math.dist(pos[:2], target), pickup_id)
                 for pickup_id, pos in state["pickups"].items()]
         if near and min(near)[0] < 3:
@@ -452,7 +494,7 @@ def setup(api, events):
             state["repeat_pickup_last"] = now
             state["repeat_pickup_count"] += 1
             if state["repeat_pickup_count"] in (1, 5):
-                api.log(f"[TUTORIAL] pickup {pickup_id} count={state['repeat_pickup_count']} stage={state['stage']} pos={state['onfoot_pos']}")
+                api.log(f"[TUTORIAL] pickup {pickup_id} count={state['repeat_pickup_count']} stage={state['stage']}")
 
     def on_rpc(rpc_id, payload):
         if (state["stage"] in (8, 18) and state["medkit_sent_at"]
@@ -463,24 +505,34 @@ def setup(api, events):
             dialog = parse_show_dialog(payload)
             if dialog and "Вызов транспорта" in dialog["dialog_title"]:
                 schedule(10, {"r": 1, "i": "1.", "l": 0}, 0.8, "tutorial car")
-        elif rpc_id == BrRpc.SCR_DIALOG_BOX and state["stage"] in (8, 18) and not state["medkit_sent_at"]:
-            dialog = parse_show_dialog(payload)
-            item = "2. Аптечка" if state["stage"] == 8 else "6. Ремонтный набор"
-            if dialog and "Магазин 24/7" in dialog["dialog_title"] and item in dialog["dialog_info"]:
-                if state["stage"] == 8:
-                    state["shop_notice_due"] = time.monotonic() + 0.36
-                state["repeat_pickup"] = True
-                schedule(10, {"r": 1, "i": item, "l": 1 if state["stage"] == 8 else 5},
-                         1.42, "medkit purchase" if state["stage"] == 8 else "repair purchase")
-                send_repeat_pickup()
+        elif rpc_id == BrRpc.SCR_DIALOG_BOX and state["stage"] in (7, 8, 17, 18):
+            counter = state["counter"]
+            stage = 8 if state["stage"] in (7, 8) else 18
+            previous = counter.dialog
+            try:
+                dialog = parse_show_dialog(payload)
+            except (TypeError, ValueError, struct.error, EOFError, IndexError):
+                counter.show(stage, None, time.monotonic())
+                raise
+            counter.show(stage, dialog, time.monotonic())
+            if state["stage"] == 8 and counter.choice and counter.dialog != previous:
+                state["shop_notice_due"] = time.monotonic() + 0.36
         elif rpc_id == BrRpc.SCR_DIALOG_BOX and state["stage"] == 16:
             dialog = parse_show_dialog(payload)
-            if dialog and "Покупка канистры" in dialog["dialog_title"]:
+            if (dialog and not state["canister_sent"] and dialog["dialog_id"] != 65535
+                    and task_key(dialog["dialog_title"]) == "покупка канистры"):
+                state["repeat_pickup"] = False
                 schedule(10, {"r": 1, "i": "", "l": -1}, 0.9, "canister purchase")
+            else:
+                cancel("canister purchase")
         elif rpc_id == BrRpc.SCR_DIALOG_BOX and state["stage"] == 24:
             dialog = parse_show_dialog(payload)
-            if dialog and "Работа шахтера" in dialog["dialog_title"]:
+            if (dialog and not state["hired"] and dialog["dialog_id"] != 65535
+                    and "работа шахтера" in task_key(dialog["dialog_title"])):
+                state["repeat_pickup"] = False
                 schedule(10, {"r": 1, "i": "", "l": -1}, 0.8, "mine job accept")
+            else:
+                cancel("mine job accept")
         elif rpc_id == BrRpc.SCR_DIALOG_BOX and state["stage"] == 25:
             dialog = parse_show_dialog(payload)
             if dialog and "Рабочий день - Завершен" in dialog["dialog_title"]:
@@ -522,23 +574,8 @@ def setup(api, events):
                         api.log("[TUTORIAL] car lost after skip; walk to uncle")
                 else:
                     state["lost_car_since"] = 0.0
-        if state["stage"] in (8, 18) and body[:1] == bytes([SampID.PLAYER_SYNC]) and len(body) >= 19:
-            state["onfoot_pos"] = struct.unpack_from("<3f", body, 7)
-            pos = state["onfoot_pos"]
-            if math.dist(pos[:2], (1547.13, 414.24)) <= 1.6 and abs(pos[2] - 1001.04) <= 2:
-                if not state["near_pickup_since"]:
-                    state["near_pickup_since"] = time.monotonic()
-                    api.log(f"[TUTORIAL] shop position synchronized pos={pos}")
-            else:
-                state["near_pickup_since"] = 0.0
-                if (state["repeat_pickup_count"] and not state["medkit_sent_at"]
-                        and math.dist(pos[:2], (1547.13, 414.24)) > 2.0):
-                    state["repeat_pickup_count"] = 0
-                    state["repeat_pickup_last"] = 0.0
-                    api.log("[TUTORIAL] shop pickup retry reset after stepping away")
-            send_repeat_pickup()
-            return False
-        route_stage = (13 if state["stage"] == 14 and state["route_done"] else
+        route_stage = (state["route_stage"] if (state["route_stage"], state["stage"]) in
+                       ((7, 8), (13, 14), (15, 16)) else
                        20 if state["stage"] in (20, 21, 22) and not state["skip_trip_accepted"] else
                        22 if state["stage"] in (22, 23) and state["skip_trip_accepted"] else
                        28 if state["stage"] in (28, 29) and not state["skip_trip_accepted"] else
@@ -580,7 +617,7 @@ def setup(api, events):
             return False
         elapsed = max(0.0, (state["paused_at"] or now) - state["route_start"])
         target = max(0, bisect_right(route_times[route_stage], elapsed * SPEED) - 1)
-        if route_stage == 7 and not state["stage7_call_sent"]:
+        if state["stage"] == 7 and not state["stage7_call_sent"]:
             target = min(target, len(route) - 50)
         # Keep consecutive vehicle sync frames when the timer falls behind.
         state["route_index"] = min(target, state["route_index"] + 2, len(route) - 1)

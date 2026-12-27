@@ -201,6 +201,183 @@ class SourceTest(unittest.TestCase):
         self.tick(1.8)
         self.assertEqual(self.sent(13), [dict(c=13, t=0, s=3, b=2)])
 
+    def cashier(self, stage=18):
+        self.player.set_onfoot()
+        self.player.interior = 1
+        self.player.update_position(1546.903, 415.0, 1001.043)
+        self.quest(stage)
+
+    def products(self, rows, style=5, dialog_id=9):
+        title, button = "{0099FF}Магазин 24/7".encode(), "Купить".encode()
+        info = rows.encode()
+        raw = (struct.pack("<HBB", dialog_id, style, len(title)) + title
+               + bytes([len(button)]) + button + b"\x00" + struct.pack("<I", len(info)) + info)
+        self.driver.rpc(RPC.SCR_DIALOG_BOX, raw)
+
+    def test_repair_header_without_pickup(self):
+        self.cashier()
+        self.products("Название\tЦена\r\nАптечка\t300 руб\r\n{00CC00}Ремонтный набор\t790 руб")
+        self.tick(frozen=True)
+        self.tick(2, frozen=True)
+        self.assertEqual(self.sent(10), [dict(r=1, l=1, i="Ремонтный набор")])
+
+    def test_repair_menu_before_quest_and_duplicate(self):
+        self.cashier(17)
+        rows = "1. Аптечка\t300 руб\n2. Ремонтный набор\t790 руб"
+        self.products(rows, 4)
+        self.tick()
+        self.quest(18)
+        self.tick(.7)
+        self.products(rows, 4)
+        self.tick(.8)
+        self.products(rows, 4)
+        self.tick(8)
+        self.assertEqual(self.sent(10), [dict(r=1, l=1, i="2. Ремонтный набор")])
+
+    def test_no_buy_after_dialog_closed_or_replaced(self):
+        self.cashier()
+        self.driver.rpc(RPC.CREATE_PICKUP, struct.pack('<iiifff', 201, 1314, 23, *self.player.get_position()))
+        self.dialog("Магазин 24/7", "6. Ремонтный набор")
+        self.tick()
+        for _ in range(4):
+            self.tick(.31)
+        self.products("", dialog_id=65535)
+        self.tick(2)
+        self.assertFalse(self.sent(10))
+        for items in ("Ремонтный набор\t790 руб\nРемонтный набор\t790 руб",
+                      "6. Ремонтный набор\t10000 руб", "Неизвестный товар"):
+            self.products(items, 4)
+            self.tick()
+            self.tick(3)
+            self.assertFalse(self.sent(10))
+
+    def test_repair_pickup_replaced_and_overlay(self):
+        self.cashier()
+        self.api.SendPickup = Mock()
+        pickups = {201: dict(x=1547.13, y=414.24, z=1001.04, model_id=1314, spawn_type=23)}
+        self.api.getallpickups = Mock(return_value=pickups)
+        self.tick(.5)
+        self.api.SendPickup.assert_called_once_with(201)
+        pickups[207] = pickups.pop(201)
+        self.tick(5.1)
+        self.api.SendPickup.assert_called_with(207)
+        self.products("1. Букет\t150 руб\n2. Ремонтный набор\t790 руб", 4)
+        self.screen(87, o=1, id=25)
+        self.tick(1)
+        self.assertEqual(self.sent(87), [dict(c=1)])
+        self.tick(.6)
+        self.assertEqual(self.sent(10), [dict(r=1, l=1, i="2. Ремонтный набор")])
+        self.assertEqual(self.api.SendPickup.call_count, 2)
+
+    def test_medkit_current_slot_once(self):
+        self.cashier(9)
+        self.screen(33, o=1, i=0, it=[58, 1, 0, 0, 0, 22, 1, 7, 0, 0])
+        self.tick(1)
+        self.screen(33, o=1, i=0, it=[22, 1, 0, 0, 0])
+        self.tick(3.1)
+        self.screen(33, o=1, i=0, it=[22, 1, 0, 0, 0])
+        self.tick(3.1)
+        self.assertEqual(self.sent(33), [dict(ga=22, os=0, s=0, t=19)])
+
+    def test_no_use_on_trade_or_after_close(self):
+        self.cashier(9)
+        self.screen(33, o=1, i=1, it=[22, 1, 0, 0, 0])
+        self.tick(4)
+        self.screen(33, o=1, i=0, it=[22, 1, 7, 0, 0])
+        self.driver.screen(33, {"t": 16})
+        self.tick(4)
+        self.screen(33, o=1, i=0, it=[58, 22, 0, 0, 0])
+        self.tick(4)
+        self.assertFalse(self.sent(33))
+
+    def test_manual_selection_does_not_buy_twice(self):
+        self.cashier()
+        self.products("Название\tЦена\nАптечка\t300 руб\nРемонтный набор\t790 руб")
+        self.tick()
+        self.driver.dialog_answered({"dialog_id": 9}, 1)
+        self.tick(3)
+        self.assertTrue(self.state["counter"].sent)
+        self.assertEqual(self.sent(10), [])
+
+    def test_repair_regular_sixth_row_and_exit(self):
+        self.cashier()
+        self.products("1. Фейерверки\t50000 руб\n2. Аптечка\t300 руб\n3. Букет\t150 руб\n"
+                      "4. Трость\t600 руб\n5. Билет\t400 руб\n{FFFFFF}6. Ремонтный набор\t790 руб", 4, 0)
+        self.tick()
+        self.session.chat.last_dialog = dict(self.state["counter"].dialog, updated_at=12)
+        self.tick(1.5)
+        self.assertEqual(self.sent(10), [dict(r=1, l=5, i="6. Ремонтный набор")])
+        self.screen(87, o=1, id=24)
+        self.quest(19)
+        self.assertIsNone(self.api.getbottargetposition())
+        self.tick(.2)
+        self.assertEqual(self.sent(87), [dict(c=1)])
+        self.assertEqual(self.driver.walk.key, "exit_second_shop.walk")
+        self.assertIsNotNone(self.api.getbottargetposition())
+
+    def test_repair_live_dialog_changed(self):
+        self.cashier()
+        self.products("Название\tЦена\nРемонтный набор\t790 руб")
+        self.tick()
+        self.session.chat.last_dialog = dict(self.state["counter"].dialog, dialog_info="Другой товар")
+        self.tick(2)
+        self.assertEqual(self.sent(10), [])
+
+    def test_counter_no_reply_bounded_and_manual_retry(self):
+        self.cashier()
+        self.api.pickup_interact = Mock()
+        for _ in range(6):
+            self.tick(5.1)
+        self.assertEqual(self.api.pickup_interact.call_count, 3)
+        self.assertTrue(self.driver.command("tutorial_pickup"))
+        self.tick(.1)
+        self.assertEqual(self.api.pickup_interact.call_count, 4)
+
+    def test_shop_hud_before_door(self):
+        self.player.set_onfoot()
+        self.player.update_position(*self.driver.legs["enter_shop.walk"]["points"][0])
+        self.quest(18)
+        self.assertEqual(self.driver.walk.key, "enter_shop.walk")
+        self.player.interior = 1
+        self.player.update_position(*self.driver.legs["repair_buy.walk"]["points"][0])
+        self.tick(.1)
+        self.assertEqual(self.driver.walk.key, "repair_buy.walk")
+
+    def test_car_finishes_if_next_quest_comes_early(self):
+        for stage in (7, 13, 15):
+            self.quest(stage)
+            self.player.update_position(*self.at(stage, 0))
+            self.sync.send_vehicle_sync()
+            self.quest(stage + 1)
+            for _ in range(len(self.driver.tracks[stage]) + 5):
+                self.now += .05
+                self.sync.send_vehicle_sync()
+                if self.state["route_done"]:
+                    break
+            self.assertTrue(self.state["route_done"], stage)
+            self.assertEqual(self.player.get_position(), self.at(stage, -1))
+            self.assertEqual(self.player.get_velocity(), (0, 0, 0))
+
+    def test_duplicate_canister_and_mine_dialog(self):
+        for n, title in ((16, "Покупка канистры"), (24, "Работа шахтёра")):
+            self.quest(n)
+            self.session._sender.send.reset_mock()
+            for _ in range(2):
+                self.dialog(title)
+                self.tick()
+                self.tick(1)
+            self.assertEqual(len(self.sent(10)), 1)
+        self.assertTrue(self.state["hired"])
+
+    def test_cancel_on_new_task_and_inventory_auto_close(self):
+        self.cashier(9)
+        self.screen(33, o=1, i=0, it=[22, 1, 7, 0, 0])
+        self.driver.quest(tutorial.GOALS[9], "exit_shop")
+        self.driver.screen(33, {"t": 16})
+        self.tick(5)
+        self.tick(1)
+        self.assertFalse(self.sent(33))
+
     def test_second_shop_and_mine_job(self):
         self.player.set_onfoot()
         self.player.interior = 1
@@ -242,7 +419,9 @@ class SourceTest(unittest.TestCase):
         self.dialog("Магазин 24/7", "2. Аптечка")
         for _ in range(10):
             self.tick(.31)
-        self.assertGreaterEqual(self.state['repeat_pickup_count'], 5)
+        # An open list is sufficient. Do not keep triggering the cashier.
+        self.assertEqual(self.state["counter"].requests, [])
+        self.assertTrue(self.state["counter"].sent)
         self.assertGreater(self.state['shop_status_count'], 0)
         self.assertEqual(self.sent(10), [dict(r=1, i="2. Аптечка", l=1)])
         self.api.open_inventory = Mock(return_value=True)

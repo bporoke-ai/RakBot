@@ -1370,6 +1370,8 @@ def worker(profile, mode, tutorial=False, *, source_story=None, quick=False):
                 else:
                     raise ValueError("Этот тип ответа не поддержан")
                 if tutorial and sent:
+                    if archive:
+                        archive.dialog_answered(dialog, value)
                     if story_mode and menus.stage == "repair_buy":
                         story_actions.shop_dialog_closed(manual_dialog=dialog, row=value)
                     else:

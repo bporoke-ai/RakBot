@@ -65,6 +65,8 @@ class SourceStory:
         self.walk.legs = self.legs
         self.foot_return = False
         self.inventory_open = False
+        self.inventory_requests = 0
+        self.inventory_retry = 0.0
 
     def on(self, name, callback):
         self.callbacks[name] = callback
@@ -98,6 +100,10 @@ class SourceStory:
         if stage:
             text = tutorial.GOALS[stage - 1]
         self.screen(39, {"o": 1, "mq": text}, stage)
+
+    def dialog_answered(self, dialog, row):
+        # Keep manual selections ordered with incoming RPCs and task changes.
+        self.queue.put(("ManualDialog", (dialog, row)))
 
     def rpc(self, rpc_id, payload):
         if rpc_id in RPC_EVENTS:
@@ -191,6 +197,10 @@ class SourceStory:
                     completed=self.state["final_reward_seen"], allowed=bool(n),
                     blocked=None, unmapped=None if n else self.state["goal"])
 
+    def has_pending(self, label, data=None):
+        replies = [self.state["reply"], *(item for _, item in self.state["pending"])]
+        return any(item and item[2] == label and (data is None or item[1] == data) for item in replies)
+
     def _events(self):
         while True:
             try:
@@ -198,10 +208,23 @@ class SourceStory:
             except Empty:
                 break
             try:
+                if name == "ManualDialog":
+                    dialog, row = args
+                    counter = self.state["counter"]
+                    if counter.dialog and counter.dialog["dialog_id"] == dialog.get("dialog_id"):
+                        if counter.choice and row == counter.choice["l"]:
+                            counter.sent = True
+                        else:
+                            counter.show(self.state["stage"], None, time.monotonic())
+                    continue
                 if name == "OnPacketBRReceive":
                     screen = args[0]["screen"]
-                    if screen["interface_id"] == 33 and "o" in screen["json"]:
-                        self.inventory_open = screen["json"]["o"] == 1
+                    if screen["interface_id"] == 33:
+                        data = screen["json"]
+                        if data.get("c") == 1 or data.get("t") in (16, 34) or data.get("o") == 0:
+                            self.inventory_open = False
+                        elif data.get("o") == 1 or data.get("t") == 17:
+                            self.inventory_open = True
                 self.callbacks[name](*args)
             except (TypeError, ValueError, OverflowError, KeyError, struct.error, EOFError, IndexError) as error:
                 self.log(f"Сюжет · некорректное событие {name} · {type(error).__name__}")
@@ -224,12 +247,10 @@ class SourceStory:
         self.handled.add(stage)
         if stage in (3, 4, 29):
             self.command("tutorial_interact")
-        elif stage in (8, 10, 16, 17, 18, 19, 24):
-            if stage == 8:
-                return  # The source arms cashier retries on the quest event.
+        elif stage in (10, 16, 17, 19, 24):
             before = self.state["repeat_pickup_count"]
             self.command("tutorial_pickup")
-            if self.state["repeat_pickup_count"] == before and stage != 18:
+            if self.state["repeat_pickup_count"] == before:
                 self.api.pickup_interact(18)
         else:
             self.api.pickup_interact(18)
@@ -301,8 +322,23 @@ class SourceStory:
                 return "Финальная награда получена"
             if n in (0, 1):
                 return self.status
-            if api.getbotsyncstate() == "onfoot" and n in (8, 18, 29):
+            if api.getbotsyncstate() == "onfoot" and n == 29:
                 self.callbacks["OnPacketSAMPReceive"]({"body": PacketBuilder.player_sync(api.session.players.bot)})
+            if n in (8, 18):
+                counter = s["counter"]
+                if counter.dialog or counter.sent:
+                    self.walk.stop(api)
+                    if self.has_pending("hint close"):
+                        return "24/7 · закрываю подсказку"
+                    status = counter.respond(api, time.monotonic())
+                    if counter.sent and not s["medkit_sent_at"]:
+                        s["medkit_sent_at"] = time.monotonic()
+                        self.log(status)
+                    if status:
+                        return status
+            if n in (9, 19) and self.has_pending("hint close"):
+                self.walk.stop(api)
+                return "24/7 · закрываю подсказку"
             if not self.active:
                 self.walk.stop(api)
                 if self.kiosk:
@@ -316,14 +352,23 @@ class SourceStory:
             if n == 2 and kiosk:
                 return kiosk.approach(api, icons, labels, checkpoint, True, time.monotonic())
             if n == 9:
-                if not self.inventory_open and n not in self.handled:
-                    self.handled.add(n)
+                if s["medkit_used"]:
+                    return "Аптечка · применение отправлено, жду смены задания"
+                if not self.inventory_open and time.monotonic() >= self.inventory_retry:
+                    if self.inventory_requests >= 3:
+                        return "Аптечка · инвентарь не открылся, проверьте «Интерфейсы»"
+                    self.inventory_requests += 1
+                    self.inventory_retry = time.monotonic() + 5.0
                     api.open_inventory()
                 return "Аптечка · жду применения" if self.inventory_open else "Аптечка · жду инвентарь"
             if n == 29 and s["lost_car_fallback"]:
                 self._walk_home()
-            if n == 7 and api.getbotinterior() != 0:
+            if n in (7, 17) and api.getbotinterior() != 0:
+                self.walk.stop(api)
                 return "24/7 · жду задание у кассы"
+            # The quest HUD may change before the exterior door transfers us.
+            if n in (8, 18) and api.getbotinterior() == 0:
+                key = STAGES[n - 1]
             if n in (5, 11, 12) or (n == 10 and api.getbotinterior() == 0):
                 self.transport.enter(self.actions, api, key, checkpoint, icons)
                 return self.actions.status
@@ -331,6 +376,15 @@ class SourceStory:
                 return "Подарок · жду подтверждения награды"
             self.walk.tick(api, key, True, hired=s["hired"])
             if self.walk.finish and not self.walk.transferred and not self.walk.awaiting_task:
+                if n in (8, 18):
+                    if self.walk.clock() - self.walk.arrived_at < 0.3 or self.has_pending("hint close"):
+                        return "24/7 · жду у точки взаимодействия"
+                    if api.getbotinterior() == 0:
+                        if n - 1 not in self.handled:
+                            self.handled.add(n - 1)
+                            api.pickup_interact(18)
+                        return "24/7 · жду входа в магазин"
+                    return s["counter"].request(api, n, time.monotonic()) or self.walk.status
                 if n in (20, 28):
                     self.transport.enter(self.actions, api, key, checkpoint, icons)
                     return self.actions.status
