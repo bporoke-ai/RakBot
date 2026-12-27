@@ -30,6 +30,14 @@ def selection(stage, dialog):
     return {"r": 1, "l": index, "i": text}
 
 
+def request_label(method):
+    if method == "/buy":
+        return method
+    if method is None:
+        return "кнопка взаимодействия"
+    return f"пикап ID {method}"
+
+
 class Counter:
     def __init__(self):
         self.dialog = self.choice = None
@@ -70,28 +78,44 @@ class Counter:
         self.sent = True
         return f"24/7 · выбран товар «{label}», жду ответа игры"
 
-    def request(self, api, stage, now):
-        if not at_cashier(api) or api.getbottargetposition() is not None:
+    def request(self, api, stage, now, log):
+        if (self.dialog or self.sent or not api.session.connected
+                or not at_cashier(api) or api.getbottargetposition() is not None):
             return None
         if now < self.next_request:
-            return "24/7 · жду список товаров"
+            return f"24/7 · жду список товаров · {request_label(self.requests[-1])}"
         if len(self.requests) >= REPAIR_OPEN_LIMIT:
-            return "24/7 · касса не ответила, проверьте «Интерфейсы»"
-        counter = repair_counter(api)
-        if counter is None:
-            return "24/7 · жду однозначную точку кассы"
-        pickup, target = counter
+            return "24/7 · список не открылся · " + " → ".join(map(request_label, self.requests))
         pos = api.getbotposition()
-        if max(math.dist(pos, target), math.dist(pos, MEDKIT_COUNTER)) > COUNTER_REACH:
+        if math.dist(pos, MEDKIT_COUNTER) > COUNTER_REACH:
             return "24/7 · касса вне радиуса взаимодействия"
-        # Refresh the pickup for each attempt. The game may replace its ID.
-        if pickup is not None and pickup not in self.requests:
-            api.SendPickup(pickup)
-        elif stage == 8 and None not in self.requests:
-            api.sendchat("/buy")
-            pickup = None
+
+        # The second store advertises /buy at the counter. Opening the list
+        # does not require a streamed pickup or authorize a purchase.
+        if stage == 18 and not self.requests:
+            method = "/buy"
         else:
+            counter = repair_counter(api)
+            if counter is None:
+                return "24/7 · жду однозначную точку кассы"
+            pickup, target = counter
+            if math.dist(pos, target) > COUNTER_REACH:
+                return "24/7 · касса вне радиуса взаимодействия"
+            if pickup is not None and pickup not in self.requests:
+                method = pickup
+            elif stage == 8 and "/buy" not in self.requests:
+                method = "/buy"
+            else:
+                method = None
+
+        if method == "/buy":
+            api.sendchat("/buy")
+        elif method is None:
             api.pickup_interact(CONTEXT_INTERACTION)
-        self.requests.append(pickup)
+        else:
+            api.SendPickup(method)
+        self.requests.append(method)
         self.next_request = now + REPAIR_LIST_TIMEOUT
-        return f"24/7 · запрошен список товаров ({len(self.requests)}/{REPAIR_OPEN_LIMIT})"
+        status = f"24/7 · запрос списка {len(self.requests)}/{REPAIR_OPEN_LIMIT} · {request_label(method)}"
+        log(status)
+        return status

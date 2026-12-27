@@ -384,7 +384,7 @@ class SourceStory:
                             self.handled.add(n - 1)
                             api.pickup_interact(18)
                         return "24/7 · жду входа в магазин"
-                    return s["counter"].request(api, n, time.monotonic()) or self.walk.status
+                    return s["counter"].request(api, n, time.monotonic(), self.log) or self.walk.status
                 if n in (20, 28):
                     self.transport.enter(self.actions, api, key, checkpoint, icons)
                     return self.actions.status

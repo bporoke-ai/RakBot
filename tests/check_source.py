@@ -14,6 +14,7 @@ sys.path.insert(0, os.environ.get("RAKBOT_TEST_ENGINE", str(rakbot.ENGINE)))
 from bot import Bot
 from samp.constants import RPC
 from samp.interfaces import parse_json_payload
+from samp.packets import PacketBuilder
 from slava_source.driver import SourceStory, StorySync, STAGES, tutorial
 from story_actions import StoryActions
 from story_routes import RecordedRoute
@@ -214,11 +215,52 @@ class SourceTest(unittest.TestCase):
                + bytes([len(button)]) + button + b"\x00" + struct.pack("<I", len(info)) + info)
         self.driver.rpc(RPC.SCR_DIALOG_BOX, raw)
 
+    def commands(self):
+        return [c.args[0] for c in self.session._sender.send.call_args_list
+                if c.kwargs.get("rpc_name") == "server_command"]
+
+    def test_repair_buy_opens_list_at_recorded_stop(self):
+        # Replay the second shop, starting at the end of repair_buy.walk.
+        self.cashier(17)
+        self.player.update_position(1546.90, 415.00, 1001.04)
+        self.driver.trace = Mock()
+        self.api.pickup_interact = Mock()
+        self.api.SendPickup = Mock()
+        self.screen(39, c=1)
+        self.screen(39, o=1, m=5, t=4, mq="Купить ремонтный набор", mt=0, ma=1)
+        self.screen(13, o=1, t=3, i="Цель изменена", d=3, s=-1, b=0)
+        self.assertEqual(self.commands(), [])
+        self.tick(.5)
+        buy = PacketBuilder.rpc_build("server_command", "/buy")
+        self.assertEqual(self.commands(), [buy])
+        self.assertTrue(any("/buy" in c.args[0] for c in self.driver.trace.call_args_list))
+        self.tick(3)
+        self.assertEqual(self.sent(10), [])
+        self.products("Название\tЦена\nАптечка\t300 руб\nРемонтный набор\t790 руб")
+        self.tick()
+        self.tick(2)
+        self.tick(15)
+        self.assertEqual(self.sent(10), [dict(r=1, l=1, i="Ремонтный набор")])
+        self.assertEqual(self.commands(), [buy])
+        self.api.pickup_interact.assert_not_called()
+        self.api.SendPickup.assert_not_called()
+        self.quest(19)
+        self.assertEqual(self.driver.walk.key, "exit_second_shop.walk")
+
+    def test_repair_command_requires_stopped_player_near_cashier(self):
+        self.cashier()
+        self.player.update_position(1544.9, 414.24, 1001.04)
+        self.tick(.5)
+        self.player.update_position(1546.90, 415.00, 1001.04)
+        self.tick(.5, frozen=True)
+        self.assertEqual(self.commands(), [])
+
     def test_repair_header_without_pickup(self):
         self.cashier()
         self.products("Название\tЦена\r\nАптечка\t300 руб\r\n{00CC00}Ремонтный набор\t790 руб")
         self.tick(frozen=True)
         self.tick(2, frozen=True)
+        self.assertEqual(self.commands(), [])
         self.assertEqual(self.sent(10), [dict(r=1, l=1, i="Ремонтный набор")])
 
     def test_repair_menu_before_quest_and_duplicate(self):
@@ -257,6 +299,9 @@ class SourceTest(unittest.TestCase):
         pickups = {201: dict(x=1547.13, y=414.24, z=1001.04, model_id=1314, spawn_type=23)}
         self.api.getallpickups = Mock(return_value=pickups)
         self.tick(.5)
+        self.assertEqual(self.commands(), [PacketBuilder.rpc_build("server_command", "/buy")])
+        self.api.SendPickup.assert_not_called()
+        self.tick(5.1)
         self.api.SendPickup.assert_called_once_with(201)
         pickups[207] = pickups.pop(201)
         self.tick(5.1)
@@ -328,10 +373,27 @@ class SourceTest(unittest.TestCase):
         self.api.pickup_interact = Mock()
         for _ in range(6):
             self.tick(5.1)
-        self.assertEqual(self.api.pickup_interact.call_count, 3)
+        buy = PacketBuilder.rpc_build("server_command", "/buy")
+        self.assertEqual(self.commands(), [buy])
+        self.assertEqual(self.api.pickup_interact.call_count, 2)
         self.assertTrue(self.driver.command("tutorial_pickup"))
         self.tick(.1)
-        self.assertEqual(self.api.pickup_interact.call_count, 4)
+        self.assertEqual(self.commands(), [buy, buy])
+        self.assertEqual(self.api.pickup_interact.call_count, 2)
+
+    def test_repair_late_list_after_all_requests(self):
+        self.cashier()
+        self.api.pickup_interact = Mock()
+        for _ in range(4):
+            self.tick(5.1)
+        self.assertEqual(self.sent(10), [])
+        self.products("Аптечка\t300 руб\nРемонтный набор\t790 руб", 4)
+        self.tick()
+        self.tick(2)
+        self.assertFalse(self.driver.command("tutorial_pickup"))
+        self.tick(10)
+        self.assertEqual(self.sent(10), [dict(r=1, l=1, i="Ремонтный набор")])
+        self.assertEqual(self.commands(), [PacketBuilder.rpc_build("server_command", "/buy")])
 
     def test_shop_hud_before_door(self):
         self.player.set_onfoot()
