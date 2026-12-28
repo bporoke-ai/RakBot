@@ -8,14 +8,14 @@ from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import rakbot
+import classic_rakbot as rakbot
 sys.path.insert(0, os.environ.get("RAKBOT_TEST_ENGINE", str(rakbot.ENGINE)))
 
 from bot import Bot
 from samp.constants import RPC
 from samp.interfaces import parse_json_payload
 from samp.packets import PacketBuilder
-from slava_source.driver import SourceStory, StorySync, STAGES, tutorial
+from slava_source.classic_driver import SourceStory, StorySync, STAGES, tutorial
 from story_actions import StoryActions
 from story_routes import RecordedRoute
 from story_transport import StoryTransport
@@ -25,7 +25,7 @@ class SourceTest(unittest.TestCase):
     def setUp(self):
         self.now = 100.0
         self.clock = SimpleNamespace(monotonic=lambda: self.now)
-        for obj in (patch.object(tutorial, 'time', self.clock), patch('slava_source.driver.time', self.clock),
+        for obj in (patch.object(tutorial, 'time', self.clock), patch('slava_source.classic_driver.time', self.clock),
                     patch('story_transport.time', self.clock), patch.object(Bot, '_load_scripts'),
                     patch.object(Bot, '_start_window_title_updater'),
                     patch('socket.socket.connect', side_effect=AssertionError),

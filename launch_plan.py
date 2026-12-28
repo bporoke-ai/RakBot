@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 import json
 
-import rakbot
+import classic_rakbot as rakbot
 from miniapp_http import PanelError
 from miniapp_launch import server_address, valid_nick
 

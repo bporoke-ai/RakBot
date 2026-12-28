@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-import main
-import rakbot
+import classic_main as main
+import classic_rakbot as rakbot
 from launch_plan import saved_pairs
 from miniapp_http import PanelError
 

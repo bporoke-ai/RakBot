@@ -10,8 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import aiohttp
-import main
-import rakbot
+import classic_main as main
+import classic_rakbot as rakbot
 from miniapp_http import PanelError
 from slava_auto import MAX_ATTEMPTS, RegistrationGate, available_servers, fetch_servers
 

@@ -10,8 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-import main
-import rakbot
+import classic_main as main
+import classic_rakbot as rakbot
 from miniapp_http import PanelError
 from slava_auto import (RANDOM_BOTS_PER_SERVER, RANDOM_SERVER_COUNT, RANDOM_TOTAL,
                         random_password, random_servers)

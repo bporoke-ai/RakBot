@@ -124,15 +124,15 @@ packets.RPC_BUILDERS = {"client_join": (67, lambda n, c=None: (b"", 0))}
 packets.RPCConstants = RPCConstants
 packets.RPCBuilder = DummyRPCBuilder
 samp.packets = packets
-sys.modules["samp"] = samp
-sys.modules["samp.packets"] = packets
+engine_stubs = {"samp": samp, "samp.packets": packets}
 
 brversion.VARIANT_COUNTER.unlink(missing_ok=True)
 brversion.VARIANT_PIN.unlink(missing_ok=True)
 brversion.set_override("1630")
 notes = []
-version = brversion.install("80.66.82.19", 7030, note=notes.append)
-rawj, bitlen = packets.RPC_BUILDERS["client_join"][1]("Test_RackBot")
+with patch.dict(sys.modules, engine_stubs):
+    version = brversion.install("80.66.82.19", 7030, note=notes.append)
+    rawj, bitlen = packets.RPC_BUILDERS["client_join"][1]("Test_RackBot")
 check("install patches RPC_BUILDERS and RPCBuilder",
       version == 1630
       and DummyRPCBuilder.payload_client_join is not None
@@ -153,7 +153,7 @@ packets.PacketBuilder = types.SimpleNamespace(rpc=lambda rpc: rpc)
 DummyRPCBuilder.create = staticmethod(lambda rid, data, bits: (rid, data, bits))
 login = types.SimpleNamespace(nickname="Test_User", _server_challenge=None,
                               _sender=types.SimpleNamespace(send=lambda pkt, **kw: sent.append(pkt)))
-with patch.dict(sys.modules, {"core": core, "samp.constants": constants}):
+with patch.dict(sys.modules, {**engine_stubs, "core": core, "samp.constants": constants}):
     build = brversion.attach_session_join(login, "192.0.2.1", 5125, game_mode="existing")
     other = types.SimpleNamespace(nickname="Other", _server_challenge=None, _sender=login._sender)
     brversion.attach_session_join(other, "192.0.2.2", 5125)

@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-import main
-import rakbot
+import classic_main as main
+import classic_rakbot as rakbot
 from telegram.error import TelegramError
 
 
@@ -168,7 +168,7 @@ class AccountDeliveryTests(unittest.IsolatedAsyncioTestCase):
         entry = await self.launch()
         account = self.confirm(entry)
         self.send.side_effect = TelegramError(account["password"])
-        with self.assertLogs("main", level="WARNING") as logs:
+        with self.assertLogs(main.__name__, level="WARNING") as logs:
             await main.shutdown(self.app)
         self.assertNotIn(account["password"], str(logs.output))
         self.assertEqual(entry["account_delivery"], "failed")

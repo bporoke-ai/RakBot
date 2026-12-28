@@ -3,7 +3,7 @@
 import re
 from ipaddress import IPv4Address
 
-import rakbot
+import classic_rakbot as rakbot
 from miniapp_http import PanelError
 
 

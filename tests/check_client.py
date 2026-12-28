@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-import rakbot
+import classic_rakbot as rakbot
 from slava_routes import ALTERNATE_SPAWN, ROUTES, SpawnApproach
 from story_kiosk import KioskRun, PATH
 from story_routes import INDOOR_LEGS, RecordedRoute, routes
@@ -1161,7 +1161,7 @@ def check(case):
           patch("logic.movement.time", clock), patch("story_transport.time", clock), patch.object(rakbot, "time", clock),
           patch("story_actions.time", clock), patch("story_interfaces.time", clock),
           patch("story_shop.time", clock), patch("story_medkit.time", clock),
-          patch("slava_source.driver.time", clock), patch("slava_source.scripts.tutorial.time", clock),
+          patch("slava_source.classic_driver.time", clock), patch("slava_source.scripts.classic_tutorial.time", clock),
           patch.object(BotAPI, "connect", connect), patch.object(BotAPI, "is_connected", return_value=True),
           patch.object(Bot, "_load_scripts"), patch.object(Bot, "close"),
           patch("socket.socket.connect", side_effect=AssertionError),

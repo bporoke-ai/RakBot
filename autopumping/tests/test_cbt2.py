@@ -1208,10 +1208,13 @@ class CBT2EndToEndLoopbackTests(unittest.TestCase):
         finally:
             server.close()
 
-    def test_end_to_end_auto_fallback_from_prod_1547_to_cbt2_1630_on_port_5125(self):
+    def _check_regular_port(self, server_version, server_platform, expected_state):
+        # The local 5125 listener is a regular endpoint. A CBT-only version
+        # override must never affect it, even after a version rejection.
         try:
             server = MockBlackRussiaServer(
-                expected_version=1630, expected_platform=1, expected_password="654321", udp_port=5125
+                expected_version=server_version, expected_platform=server_platform,
+                expected_password="654321", udp_port=5125,
             )
         except OSError:
             self.skipTest("UDP port 5125 is already in use on loopback")
@@ -1223,17 +1226,24 @@ class CBT2EndToEndLoopbackTests(unittest.TestCase):
             )
             try:
                 snapshot = self._wait_for_status(
-                    proc, status_path, lambda s: s.get("state") == "authenticated"
+                    proc, status_path, lambda s: s.get("state") == expected_state
                 )
-                self.assertEqual(snapshot.get("state"), "authenticated", f"Unexpected snapshot: {snapshot}")
+                self.assertEqual(snapshot.get("state"), expected_state)
+                self.assertFalse(snapshot["client_version_endpoint"])
                 self.assertEqual(
                     [(j["version"], j["platform"]) for j in server.client_joins],
-                    [(1547, 2), (1630, 1)],
+                    [(brversion.PROD_GAME_VERSION, 2)],
                 )
             finally:
                 self._stop_worker(proc)
         finally:
             server.close()
+
+    def test_regular_port_uses_production_build(self):
+        self._check_regular_port(brversion.PROD_GAME_VERSION, 2, "authenticated")
+
+    def test_regular_port_does_not_retry_with_cbt_after_rejection(self):
+        self._check_regular_port(1630, 1, "connection_rejected")
 
     def test_end_to_end_cbt2_over_socks5_proxy(self):
         server = MockBlackRussiaServer(expected_version=1630, expected_platform=1, expected_password="777888")
@@ -1309,9 +1319,6 @@ class CBT2EndToEndLoopbackTests(unittest.TestCase):
             async def edit_text(self, text):
                 self.text = text
 
-        class _DummyCtx:
-            bot_data = {"bots": {}}
-
         try:
             main.rakbot.launch = _fake_launch
             main.proxy_enabled = lambda: True
@@ -1322,10 +1329,8 @@ class CBT2EndToEndLoopbackTests(unittest.TestCase):
             main.configured_test = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("configured_test called!"))
 
             for ip, port in exempt:
-                proxy_val, ok = main.scan_guard(None, _DummyCtx(), ip, port)
-                self.assertIsNone(proxy_val)
-                self.assertTrue(ok)
-
+                # Exercise the actual queue. Both proxy selection and validation
+                # raise above if either is attempted on a direct-only endpoint.
                 shared = {"bots": {}, "stop_launch": False}
                 asyncio.run(
                     main.run_batch(
