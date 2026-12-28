@@ -45,13 +45,6 @@ def coordinates(xyz, origin=None):
     return text if not origin else f"{text} · осталось {math.dist(origin, xyz):.2f} м"
 
 
-def story_infos(shared):
-    state = shared.get("levelup") or {}
-    if not shared.get("batch") or state.get("batch") != shared["batch"]:
-        return {}
-    return {n: i for n, i in state.get("infos", {}).items() if i.get("story")}
-
-
 def clean(value, limit=180):
     return " ".join(str(value).split())[:limit] if value is not None else ""
 

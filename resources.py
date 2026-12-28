@@ -57,5 +57,5 @@ def launch_headroom(budget, rss_kib):
     """Conservative estimate, not a guarantee of peak memory usage."""
     used, limit = budget
     reserve = max(64 * MIB, limit // 5)
-    per_client = max(48 * MIB, max(rss_kib, default=0) * 1024 * 5 // 4)
+    per_client = max(4 * MIB, max(rss_kib, default=0) * 1024 * 5 // 4)
     return reserve, per_client, max(0, (limit - used - reserve) // per_client)
