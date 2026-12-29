@@ -727,7 +727,8 @@ def queue_bot_control(entry, action, value):
 
 
 PROMO_PASSWORD = "444444"
-UNLIMITED_ROUND_PAUSE = 5.0
+# «Безлимит» waits the same join gap before the next batch of five.
+UNLIMITED_ROUND_PAUSE = float(BOT_LAUNCH_GAP_SEC)
 # batches without a single reward in a row — the server is busy or the queue was
 # cut by the RAM guard, so «Безлимит» stops instead of burning the server forever
 UNLIMITED_FAILED_ROUNDS = 3
@@ -902,13 +903,9 @@ def promo_caption(accounts, note=None, totals=None):
     if unknown:
         lines.append(f"⚠️ Неполные данные о призах у {unknown} из {len(accounts)} аккаунтов.")
     if totals:
-        lines.extend(["", f"♾ Безлимит · партий: {totals['rounds']} · новых аккаунтов: {totals['accounts']}"
-                      f" · наград получено: {totals['completed']}"])
-        if totals.get("virts"):
-            lines.append(f"♾ Виртов за всё время — {format_virts(totals['virts'])} ₽")
-        weapons_total = [f"{name} × {count}" for name, count in totals.get("weapons") or () if count]
-        if weapons_total:
-            lines.append("♾ Оружие за всё время — " + ", ".join(weapons_total))
+        lines.extend(["", f"♾ За запуск · партий: {totals['rounds']}"
+                      f" · новых аккаунтов: {totals['accounts']}"
+                      f" · с наградой: {totals['completed']}"])
     return "\n".join(lines)
 
 
@@ -1020,9 +1017,21 @@ async def send_promo_report(chat, shared, launch_task, nicks, ip, port):
     await deliver_promo_report(chat, accounts, report)
 
 
+async def wait_batch_off(shared, timeout=10.0):
+    """Block until no client of the running batch is still connected, so joins never overlap."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while any(item["process"].poll() is None for item in shared.get("bots", {}).values()):
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.2)
+    return True
+
+
 async def start_promo_batch(shared, chat, nicks, ip, port, progress):
     """Register one fresh promo batch — five new accounts — and start its launch queue."""
     entries = shared.setdefault("bots", {})
+    await wait_batch_off(shared)
     stop_messages(shared)
     entries.clear()
     shared["batch"] = secrets.token_hex(4)
@@ -1071,15 +1080,17 @@ async def run_promo_unlimited(chat, shared, ip, port, nicks, progress, *, pause_
                               failed_rounds_limit=UNLIMITED_FAILED_ROUNDS):
     """«♾ Безлимит» — same scenario as «Промо-М67», but the loop never ends on its own.
 
-    A batch of `promo_batch_limit()` new accounts gets the promo code, its rewards.json is
-    sent, and the next batch of accounts with other random RP nicknames starts right away.
-    Nothing has to be typed: the loop keeps going until «⏹ Остановить всех» (or /stop) is
-    pressed.
+    A batch of `promo_batch_limit()` new accounts gets the promo code and the rewards are
+    collected; the next batch of accounts with other random nicknames starts right away.
+    Every report carries all accounts that collected a reward since the run started (not
+    only the last five) with the money and the weapons gathered so far. Nothing has to be
+    typed: the loop keeps going until «⏹ Остановить всех» (or /stop) is pressed.
     """
     if chat.type != "private":
         return
     limit = promo_batch_limit()
-    totals = {"rounds": 0, "accounts": 0, "completed": 0, "drops": Counter(), "virts": 0, "weapons": []}
+    totals = {"rounds": 0, "accounts": 0, "completed": 0}
+    seen, rows, counted = [], [], set()
     empty_streak = 0
     reason = ""
     shown = {"text": None}
@@ -1100,28 +1111,30 @@ async def run_promo_unlimited(chat, shared, ip, port, nicks, progress, *, pause_
             await publish(f"♾ Безлимит · партия #{totals['rounds']}\n" + ", ".join(nicks))
             await start_promo_batch(shared, chat, nicks, ip, port, progress)
             accounts, report = await collect_promo_batch(shared, shared["launch_task"], nicks, ip, port)
-            totals["drops"].update(
-                award.get("award_id")
-                for account in accounts
-                for award in account.get("rewards") or []
-            )
             totals["accounts"] += len(accounts)
-            collected = sum(account["status"] == "ok" for account in accounts)
-            totals["completed"] += collected
-            totals["virts"] = promo_virts(totals["drops"])
-            totals["weapons"] = [(name, totals["drops"][award_id]) for award_id, name in PROMO_WEAPONS]
+            seen.extend(accounts)
+            # Награда после каждых пяти ботов, но в JSON — все аккаунты с наградами за весь запуск.
+            fresh = 0
+            for account, row in zip(accounts, report):
+                nick = str(row.get("nick") or account.get("nick") or "").casefold()
+                if account.get("status") != "ok" or not account.get("rewards") or nick in counted:
+                    continue
+                counted.add(nick)
+                rows.append(row)
+                fresh += 1
+            totals["completed"] += fresh
             await stop_promo_batch(shared)
-            if collected or not shared.get("stop_launch"):
-                # Награда после каждых пяти ботов; пустую партию, прерванную «Стопом», не шлём.
+            if rows and (fresh or not shared.get("stop_launch")):
                 try:
                     await deliver_promo_report(
-                        chat, accounts, report,
-                        note=f"♾ Безлимит · партия #{totals['rounds']} · {ip}:{port}",
+                        chat, list(seen), list(rows),
+                        note=(f"♾ Безлимит · партия #{totals['rounds']} · {ip}:{port}"
+                              f" · новых с наградой: {fresh}"),
                         totals=totals,
                     )
                 except TelegramError:
                     logging.getLogger(__name__).exception("Failed to deliver the unlimited rewards report")
-            empty_streak = 0 if collected else empty_streak + 1
+            empty_streak = 0 if fresh else empty_streak + 1
             if shared.get("stop_launch"):
                 break
             if empty_streak >= failed_rounds_limit:
@@ -1129,7 +1142,7 @@ async def run_promo_unlimited(chat, shared, ip, port, nicks, progress, *, pause_
                 await publish(f"♾ Безлимит остановлен:{reason}. Проверь сервер, прокси и свободную RAM.")
                 break
             if not await promo_round_pause(shared, publish, totals,
-                                           pause_sec if collected else pause_sec * 4):
+                                           pause_sec if fresh else pause_sec * 4):
                 break
             try:
                 nicks = await asyncio.to_thread(promo_batch_nicks, ip, port, limit)
@@ -1149,8 +1162,10 @@ async def run_promo_unlimited(chat, shared, ip, port, nicks, progress, *, pause_
         stopped = shared.get("stop_launch")
         text = (("🛑 Безлимит остановлен" if stopped else "♾ Безлимит завершён") + reason + (
             f"\n\nПартий: {totals['rounds']} · новых аккаунтов: {totals['accounts']}"
-            f" · наград получено: {totals['completed']}"
+            f" · с наградой: {totals['completed']}"
         ))
+        if len(text) > 3600:
+            text = text[:3600]
         try:
             await progress.edit_text(text + "\n\n" + batch_summary(shared))
         except TelegramError:
@@ -1714,9 +1729,10 @@ async def begin_mode(update, context, mode):
         await show_screen(
             update,
             "♾ Безлимит · Промо-М67\nВведите публичный IP игрового сервера или IP:порт.\n\n"
-            f"Каждая партия — {limit} новых аккаунтов с другими RP-никами, rewards.json приходит после "
-            f"каждой партии, входы идут с разрывом {bot_launch_gap_sec()} сек. Ничего вводить больше не "
-            "нужно: цикл идёт, пока не нажмёшь «⏹ Остановить всех» (или /stop).",
+            f"Каждая партия — {limit} новых аккаунтов с другими никами: они заходят по одному "
+            f"с разрывом {bot_launch_gap_sec()} сек., следующая партия начинается только после "
+            "наград текущей. Ничего вводить больше не нужно: цикл идёт, пока не нажмёшь "
+            "«⏹ Остановить всех» (или /stop).",
             reply_markup=keyboard([[("↩ Отмена", "menu")]]),
         )
         return
@@ -2022,6 +2038,8 @@ async def launch_accounts(update, context):
         proxy_warn = (f"\n⚠️ Пул прокси пуст: первые {proxy_cap()} аккаунтов пойдут со своего IP, "
                       "остальные не запустятся. Нажми «🆓 Найти прокси» в настройках.")
     entries = bots(context)
+    if unlimited:
+        await wait_batch_off(context.bot_data)
     stop_messages(context.bot_data)
     entries.clear()
     context.bot_data["batch"] = secrets.token_hex(4)
@@ -2046,9 +2064,10 @@ async def launch_accounts(update, context):
         names = "\n".join(f"{i}. {nick}" for i, (nick, _) in enumerate(accounts, 1))
         message = f"👴 Квесты Дяди Славы · {ip}:{port}\nВ очереди {count}\n{names}"
     elif unlimited:
-        message = (f"♾ Безлимит · Промо-М67 · {ip}:{port}\nПартия 1: {count} новых аккаунтов. "
-                   "rewards.json приходит после каждой партии, партиями идут уже другие RP-ники. "
-                   f"Входы — с разрывом {bot_launch_gap_sec()} сек. "
+        message = (f"♾ Безлимит · Промо-М67 · {ip}:{port}\nПартия 1: {count} новых аккаунтов "
+                   f"заходят по одному с разрывом {bot_launch_gap_sec()} сек. "
+                   "rewards.json приходит после каждой партии и содержит уже все аккаунты "
+                   "с наградами за весь запуск, партиями идут другие ники. "
                    "Ничего вводить не нужно — цикл длится до «⏹ Остановить всех».")
     elif promo_batch:
         message = f"Промо-М67 · {ip}:{port}\nВ очереди {count}. Награды придут в rewards.json."
@@ -3109,8 +3128,14 @@ async def start_dodge_runner(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await show_dodge_menu(update, context)
 
 
-def batch_launch_concurrency(ip, port, mode):
-    """Return 5 simultaneous connection streams strictly for CBT2 80.66.82.19:7030 in 'auto' mode; 1 otherwise."""
+def batch_launch_concurrency(ip, port, mode, *, batched=False):
+    """Return 5 simultaneous connection streams strictly for CBT2 80.66.82.19:7030 in 'auto' mode; 1 otherwise.
+
+    A promo batch («Промо-М67» / «♾ Безлимит») is always sequential: five accounts join one
+    by one with the join gap, so no other bot is connecting while the batch is still open.
+    """
+    if batched:
+        return 1
     try:
         endpoint = (str(ip).strip(), int(port))
     except (TypeError, ValueError):
@@ -3153,7 +3178,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
     used_story_nicks = {nick.casefold() for nick, _ in accounts} if tutorial or promo_batch else set()
     promo_origins = {}
     previous = progress.text
-    concurrency = batch_launch_concurrency(ip, port, mode)
+    concurrency = batch_launch_concurrency(ip, port, mode, batched=promo_batch)
     last_publish_at = 0.0
     publish_backoff_until = 0.0
     publish_busy = False
