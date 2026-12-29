@@ -37,13 +37,13 @@ from pathlib import Path
 
 EXAMPLE_SERVER = ("80.66.82.51", 5125)
 
-# Two clients must never join the server closer than this (seconds). Promo batches of
-# five accounts go in strictly one by one with this gap, and the next batch waits for it too.
-BOT_LAUNCH_GAP_SEC = 10
+# Two clients must never join the server closer than this (seconds). Promo batches go in
+# strictly one by one with this gap, and the next batch waits for it too.
+BOT_LAUNCH_GAP_SEC = 15
 
 
 def bot_launch_gap_sec():
-    """Join gap between two clients — BOT_LAUNCH_GAP_SEC overrides the default 10 seconds."""
+    """Join gap between two clients — BOT_LAUNCH_GAP_SEC overrides the default 15 seconds."""
     try:
         value = int(os.environ.get("BOT_LAUNCH_GAP_SEC", BOT_LAUNCH_GAP_SEC))
     except (TypeError, ValueError):
@@ -727,8 +727,17 @@ def queue_bot_control(entry, action, value):
 
 
 PROMO_PASSWORD = "444444"
-# «Безлимит» waits the same join gap before the next batch of five.
-UNLIMITED_ROUND_PAUSE = float(BOT_LAUNCH_GAP_SEC)
+
+
+def promo_round_pause_sec():
+    """Pause between two «Безлимит» batches — `PROMO_ROUND_PAUSE_SEC`, otherwise the join gap."""
+    try:
+        return float(os.environ.get("PROMO_ROUND_PAUSE_SEC", BOT_LAUNCH_GAP_SEC))
+    except (TypeError, ValueError):
+        return float(BOT_LAUNCH_GAP_SEC)
+
+
+UNLIMITED_ROUND_PAUSE = promo_round_pause_sec()
 # batches without a single reward in a row — the server is busy or the queue was
 # cut by the RAM guard, so «Безлимит» stops instead of burning the server forever
 UNLIMITED_FAILED_ROUNDS = 3
