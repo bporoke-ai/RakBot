@@ -1,4 +1,4 @@
-"""«♾ Безлимит» — промо-М67 партиями по пять новых аккаунтов, пока не нажат «Стоп»."""
+"""«♾ Безлимит» — промо-М67 партиями по сорок новых аккаунтов, пока не нажат «Стоп»."""
 import asyncio
 import os
 import pathlib
@@ -99,14 +99,14 @@ async def unlimited_rounds(stop_after=2):
 rounds, reports, shared, progress = asyncio.run(unlimited_rounds())
 stopped = [entry["nick"] for entry in shared["bots"].values() if entry["process"].poll() is not None]
 
-check("batch size follows the promo limit (five accounts)",
+check("batch size follows the promo limit (forty accounts)",
       rounds and all(len(batch) == main.promo_batch_limit() for batch in rounds), rounds)
 check("every next batch goes in with other nicknames",
       len({nick for batch in rounds for nick in batch}) == sum(len(batch) for batch in rounds), rounds)
-check("rewards.json comes after every batch of five",
+check("rewards.json comes after every batch of forty",
       len(reports) == len(rounds) == 2, (len(reports), len(rounds)))
 limit = main.promo_batch_limit()
-check("rewards.json keeps growing: all accounts with a reward, not only the last five",
+check("rewards.json keeps growing: all accounts with a reward, not only the last batch",
       [len(entry["report"]) for entry in reports] == [limit, limit * 2],
       [len(entry["report"]) for entry in reports])
 check("the last rewards.json lists every collected account exactly once",
@@ -124,16 +124,19 @@ check("report is marked as an unlimited batch",
       [entry["note"] for entry in reports])
 check("cumulative totals grow with every batch",
       [(entry["totals"]["rounds"], entry["totals"]["accounts"], entry["totals"]["completed"])
-       for entry in reports] == [(1, 5, 5), (2, 10, 10)], [entry["totals"] for entry in reports])
+       for entry in reports] == [(1, limit, limit), (2, limit * 2, limit * 2)],
+      [entry["totals"] for entry in reports])
 check("the chat sums up the money of all batches",
-      "💰 Виртов всего — 3.000.000 ₽" in reports[-1]["caption"], reports[-1]["caption"])
-check("the chat sums up the weapon of all batches",
-      "🔫 Выпало оружие — М-67 × 10" in reports[-1]["caption"]
-      and "♾ За запуск · партий: 2 · новых аккаунтов: 10 · с наградой: 10" in reports[-1]["caption"],
+      f"💰 Виртов всего — {limit * 2 * 300_000:,}".replace(",", ".") + " ₽" in reports[-1]["caption"],
       reports[-1]["caption"])
-check("the first report only knows its own five accounts",
-      "💰 Виртов всего — 1.500.000 ₽" in reports[0]["caption"]
-      and "🔫 Выпало оружие — М-67 × 5" in reports[0]["caption"], reports[0]["caption"])
+check("the chat sums up the weapon of all batches",
+      f"🔫 Выпало оружие — М-67 × {limit * 2}" in reports[-1]["caption"]
+      and f"♾ За запуск · партий: 2 · новых аккаунтов: {limit * 2} · с наградой: {limit * 2}"
+      in reports[-1]["caption"],
+      reports[-1]["caption"])
+check("the first report only knows its own forty accounts",
+      f"💰 Виртов всего — {limit * 300_000:,}".replace(",", ".") + " ₽" in reports[0]["caption"]
+      and f"🔫 Выпало оружие — М-67 × {limit}" in reports[0]["caption"], reports[0]["caption"])
 check("«Стоп» ends the loop without starting another batch",
       shared["stop_launch"] is True and len(rounds) == 2, (shared.get("stop_launch"), len(rounds)))
 check("clients of a finished batch are stopped before the next one",
@@ -175,7 +178,7 @@ check("a stopped batch without a single reward is not reported",
 
 
 async def failing_rounds():
-    """Пять ботов без наград подряд — цикл гаснет сам, а не крутится вхолостую."""
+    """Сорок ботов без наград подряд — цикл гаснет сам, а не крутится вхолостую."""
     rounds, sent = [], []
 
     async def fake_start(shared, chat, nicks, ip, port, progress):
@@ -301,12 +304,12 @@ check("no nick is listed twice across batches",
 accounts = [{"nick": "Ivan_Almov", "status": "ok",
              "rewards": [{"award_id": 1, "name": "300 000 ₽ виртов"}, {"award_id": 12, "name": "Винтовка М-67"}]},
             {"nick": "Petr_Borlin", "status": "error", "rewards": []}]
-totals = {"rounds": 3, "accounts": 15, "completed": 12}
+totals = {"rounds": 3, "accounts": 120, "completed": 96}
 caption = main.promo_caption(accounts, note="♾ Безлимит · партия #3", totals=totals)
 check("caption keeps the promo summary", "Промокод" in caption and "1 из 2 аккаунтов" in caption, caption)
 check("caption adds the unlimited note and the run totals",
       caption.startswith("♾ Безлимит · партия #3")
-      and "♾ За запуск · партий: 3 · новых аккаунтов: 15 · с наградой: 12" in caption, caption)
+      and "♾ За запуск · партий: 3 · новых аккаунтов: 120 · с наградой: 96" in caption, caption)
 check("caption sums the money and the weapon",
       "💰 Виртов по известным наградам — 300.000 ₽" in caption
       and "🔫 Выпало оружие — М-67 × 1" in caption, caption)
@@ -548,7 +551,7 @@ async def sequential_batch():
         progress = BatchProgress()
         task = asyncio.ensure_future(main.run_batch(shared, accounts, "80.66.82.19", 7030, "auto",
                                                    progress, False, promo_batch=True, unlimited=True))
-        # The queue stays open while the batch is alive, so stop it once all five joined.
+        # The queue stays open while the batch is alive, so stop it once all joined.
         while len(joins) < len(accounts) and not task.done():
             await asyncio.sleep(0.05)
         shared["stop_launch"] = True
@@ -560,7 +563,7 @@ async def sequential_batch():
 
 async def sequential_batch_all():
     joins, gaps, shared, frames = await sequential_batch()
-    check("a batch of five joins the server strictly one by one",
+    check("a batch of forty joins the server strictly one by one",
           [nick for nick, _ in joins] == ["Ivan_Al1nov", "Ivan_Al2nov", "Ivan_Al3nov"], joins)
     check("every next bot waits the full gap before joining",
           gaps and all(gap >= 0.4 for gap in gaps), gaps)

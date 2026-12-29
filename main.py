@@ -38,7 +38,7 @@ from pathlib import Path
 EXAMPLE_SERVER = ("80.66.82.51", 5125)
 
 # Two clients must never join the server closer than this (seconds). Promo batches of
-# five accounts go in strictly one by one with this gap, and the next batch waits for it too.
+# forty accounts go in strictly one by one with this gap, and the next batch waits for it too.
 BOT_LAUNCH_GAP_SEC = 10
 
 
@@ -727,23 +727,23 @@ def queue_bot_control(entry, action, value):
 
 
 PROMO_PASSWORD = "444444"
-# «Безлимит» waits the same join gap before the next batch of five.
+# «Безлимит» waits the same join gap before the next batch of forty.
 UNLIMITED_ROUND_PAUSE = float(BOT_LAUNCH_GAP_SEC)
 # batches without a single reward in a row — the server is busy or the queue was
 # cut by the RAM guard, so «Безлимит» stops instead of burning the server forever
 UNLIMITED_FAILED_ROUNDS = 3
 
 
-PROMO_BATCH_SIZE = 5
+PROMO_BATCH_SIZE = 40
 
 
 def promo_batch_limit():
     """How many accounts one promo batch («Промо-М67» / «♾ Безлимит») takes at a time.
 
-    A promo batch is always at most five accounts, exactly like «Квесты Дяди Славы».
-    `BOT_MAX` may only make the batch smaller: when it was taken as the batch size,
-    a host with `BOT_MAX=999` queued 999 clients as "one batch of five" — the RAM
-    guard and the server kick them one by one, so nothing ever stays in the game.
+    A promo batch is always at most forty accounts. `BOT_MAX` may only make the batch
+    smaller: when it was taken as the batch size, a host with `BOT_MAX=999` queued 999
+    clients as "one batch" — the RAM guard and the server kick them one by one, so nothing
+    ever stays in the game. «Квесты Дяди Славы» keep their own limit of five.
     """
     return min(PROMO_BATCH_SIZE, max_bots(default=PROMO_BATCH_SIZE))
 
@@ -1008,7 +1008,7 @@ async def wait_batch_off(shared, timeout=10.0):
 
 
 async def start_promo_batch(shared, chat, nicks, ip, port, progress):
-    """Register one fresh promo batch — five new accounts — and start its launch queue."""
+    """Register one fresh promo batch — forty new accounts — and start its launch queue."""
     entries = shared.setdefault("bots", {})
     await wait_batch_off(shared)
     stop_messages(shared)
@@ -1062,7 +1062,7 @@ async def run_promo_unlimited(chat, shared, ip, port, nicks, progress, *, pause_
     A batch of `promo_batch_limit()` new accounts gets the promo code and the rewards are
     collected; the next batch of accounts with other random nicknames starts right away.
     Every report carries all accounts that collected a reward since the run started (not
-    only the last five) with the money and the weapons gathered so far. Nothing has to be
+    only the last batch) with the money and the weapons gathered so far. Nothing has to be
     typed: the loop keeps going until «⏹ Остановить всех» (or /stop) is pressed.
     """
     if chat.type != "private":
@@ -1092,7 +1092,7 @@ async def run_promo_unlimited(chat, shared, ip, port, nicks, progress, *, pause_
             accounts, report = await collect_promo_batch(shared, shared["launch_task"], nicks, ip, port)
             totals["accounts"] += len(accounts)
             seen.extend(accounts)
-            # Награда после каждых пяти ботов, но в JSON — все аккаунты с наградами за весь запуск.
+            # Награда после каждых сорока ботов, но в JSON — все аккаунты с наградами за весь запуск.
             fresh = 0
             for account, row in zip(accounts, report):
                 nick = str(row.get("nick") or account.get("nick") or "").casefold()
@@ -1678,7 +1678,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                               "👴 Квесты Дяди Славы — от 1 до 5 новых аккаунтов\n"
                               "🧪 Тесты — проверочные запуски\n"
                               "Промо-М67 — награды по промокоду за одну партию\n"
-                              "♾ Безлимит — те же награды партиями по 5, пока не нажмёшь «Стоп»\n"
+                              "♾ Безлимит — те же награды партиями по 40, пока не нажмёшь «Стоп»\n"
                               "📊 Статус — управление запущенными ботами", reply_markup=menu())
 
 
@@ -1840,7 +1840,7 @@ def parse_server_endpoint(value):
 async def advance_after_port(update, context):
     data = context.user_data
     if data["mode"] == "unlimited":
-        # «Безлимит» никогда не спрашивает количество: партия всегда из пяти аккаунтов.
+        # «Безлимит» никогда не спрашивает количество: партия всегда из сорока аккаунтов.
         data["count"] = promo_batch_limit()
         data["accounts"] = []
     if data["mode"] == "promo" and "count" not in data:
@@ -3097,7 +3097,7 @@ async def start_dodge_runner(update: Update, context: ContextTypes.DEFAULT_TYPE)
 def batch_launch_concurrency(ip, port, mode, *, batched=False):
     """Return 5 simultaneous connection streams strictly for CBT2 80.66.82.19:7030 in 'auto' mode; 1 otherwise.
 
-    A promo batch («Промо-М67» / «♾ Безлимит») is always sequential: five accounts join one
+    A promo batch («Промо-М67» / «♾ Безлимит») is always sequential: forty accounts join one
     by one with the join gap, so no other bot is connecting while the batch is still open.
     """
     if batched:
