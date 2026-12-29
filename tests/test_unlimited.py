@@ -474,16 +474,23 @@ asyncio.run(batch_wiring())
 
 
 # ---------- join gap and one batch at a time ----------
-check("clients join with a 10 second gap",
-      main.BOT_LAUNCH_GAP_SEC == 10 and main.bot_launch_gap_sec() == 10, main.bot_launch_gap_sec())
-check("the next unlimited batch waits the same gap", main.UNLIMITED_ROUND_PAUSE == 10.0,
+check("clients join with a 15 second gap",
+      main.BOT_LAUNCH_GAP_SEC == 15 and main.bot_launch_gap_sec() == 15, main.bot_launch_gap_sec())
+check("the next unlimited batch waits the same gap", main.UNLIMITED_ROUND_PAUSE == 15.0,
       main.UNLIMITED_ROUND_PAUSE)
 with patch.dict(os.environ, {"BOT_LAUNCH_GAP_SEC": "25"}):
     check("the gap can be changed with BOT_LAUNCH_GAP_SEC", main.bot_launch_gap_sec() == 25)
 with patch.dict(os.environ, {"BOT_LAUNCH_GAP_SEC": "abc"}):
-    check("a broken value falls back to 10 seconds", main.bot_launch_gap_sec() == 10)
+    check("a broken value falls back to 15 seconds", main.bot_launch_gap_sec() == 15)
 with patch.dict(os.environ, {"BOT_LAUNCH_GAP_SEC": "99999"}):
     check("the gap is clamped to a sane range", main.bot_launch_gap_sec() == 600)
+with patch.dict(os.environ, {"PROMO_ROUND_PAUSE_SEC": "4"}):
+    check("the pause between batches can be set apart from the join gap",
+          main.promo_round_pause_sec() == 4.0, main.promo_round_pause_sec())
+with patch.dict(os.environ, {"PROMO_ROUND_PAUSE_SEC": "abc"}):
+    check("a broken pause falls back to the join gap",
+          main.promo_round_pause_sec() == float(main.BOT_LAUNCH_GAP_SEC),
+          main.promo_round_pause_sec())
 
 check("a promo batch never uses the 5-parallel wave",
       main.batch_launch_concurrency(*main.CBT2_PARALLEL_AUTO_ENDPOINT, "auto", batched=True) == 1,
