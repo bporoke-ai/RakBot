@@ -748,15 +748,36 @@ def promo_batch_limit():
     return min(PROMO_BATCH_SIZE, max_bots(default=PROMO_BATCH_SIZE))
 
 
-def promo_batch_nicks(ip, port, count):
-    """Fresh random story nicknames for the next promo batch.
+ONLINE_NICKS_TTL = 30.0
+_ONLINE_NICKS = {}
+# «Ник занят» costs a whole rejoin, so a promo batch is allowed to try more nicknames.
+PROMO_NICK_RETRY_LIMIT = 10
 
-    ``random_story_nick`` skips surnames already saved for this endpoint, so every
-    unlimited round gets brand-new accounts with brand-new nicknames.
+
+def online_nicks(ip, port, *, refresh=False):
+    """Who is on the server right now — cached briefly so one batch does not re-query per nick."""
+    key = (str(ip), int(port))
+    now = time.monotonic()
+    cached = _ONLINE_NICKS.get(key)
+    if not refresh and cached is not None and now - cached[0] < ONLINE_NICKS_TTL:
+        return cached[1]
+    busy = rakbot.server_online_nicks(*key)
+    _ONLINE_NICKS[key] = (now, busy)
+    return busy
+
+
+def promo_batch_nicks(ip, port, count, busy=None):
+    """Fresh random RP `Name_Surname` nicknames for the next promo batch.
+
+    Every name is a real RP pair (Ivan_Petrov), never a nickname that is already online on
+    this server, already saved in `.bbot/profiles/` or handed out earlier in the batch — so
+    each unlimited round enters with brand-new accounts under other nicknames.
     """
+    if busy is None:
+        busy = online_nicks(ip, port)
     used, nicks = set(), []
     for _ in range(count):
-        nick = rakbot.random_story_nick(ip, port, used)
+        nick = rakbot.random_rp_nick(ip, port, used, busy=busy)
         used.add(nick.casefold())
         nicks.append(nick)
     return nicks
@@ -1851,14 +1872,27 @@ async def advance_after_port(update, context):
             reply_markup=keyboard([[("↩ Отмена", "menu")]]),
         )
         return
-    if data["mode"] in ("auto", "slava", "promo", "unlimited"):
-        choose_nick = (rakbot.random_story_nick if data["mode"] in ("slava", "promo", "unlimited")
-                       else rakbot.random_nick)
+    if data["mode"] in ("promo", "unlimited"):
+        # RP «Name_Surname» nicknames nobody has on the server right now.
+        try:
+            nicks = await asyncio.to_thread(promo_batch_nicks, data["ip"], data["port"], data["count"])
+        except ValueError as exc:
+            await show_screen(update, str(exc), reply_markup=menu())
+            return
+        data["accounts"] = [(nick, None) for nick in nicks]
+        await launch_accounts(update, context)
+        return
+    if data["mode"] in ("auto", "slava"):
+        if data["mode"] == "slava":
+            choose_nick = rakbot.random_story_nick
+        else:
+            def choose_nick(ip, port, used):
+                return rakbot.random_nick(ip, port, used, busy=online_nicks(ip, port))
         used = set()
         accounts = []
         try:
             for _ in range(data["count"]):
-                nick = choose_nick(data["ip"], data["port"], used)
+                nick = await asyncio.to_thread(choose_nick, data["ip"], data["port"], used)
                 used.add(nick.casefold())
                 accounts.append((nick, None))
         except ValueError as exc:
@@ -3150,13 +3184,23 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
     publish_busy = False
 
     def replacement_registration_nick(entry, attempt, end_state):
+        limit = PROMO_NICK_RETRY_LIMIT if promo_batch else STORY_NICK_RETRY_LIMIT
         if (not (tutorial or promo_batch) or shared["stop_launch"] or entry.get("entered") or entry.get("stop_requested")
                 or entry["mode"] != "auto" or (not promo_batch and entry.get("password") is not None)
-                or attempt >= STORY_NICK_RETRY_LIMIT or end_state != "nickname_taken"):
+                or attempt >= limit or end_state != "nickname_taken"):
             return None
         first = entry["nick"].partition("_")[0]
         try:
-            nick = rakbot.random_story_nick(ip, port, used_story_nicks, first_name=first)
+            if promo_batch:
+                # The server said this nickname is taken: take another free RP name,
+                # skipping everyone who is online right now.
+                busy = online_nicks(ip, port, refresh=True) | {entry["nick"].casefold()}
+                try:
+                    nick = rakbot.random_rp_nick(ip, port, used_story_nicks, first_name=first, busy=busy)
+                except ValueError:
+                    nick = rakbot.random_rp_nick(ip, port, used_story_nicks, busy=busy)
+            else:
+                nick = rakbot.random_story_nick(ip, port, used_story_nicks, first_name=first)
         except ValueError:
             return None
         used_story_nicks.add(nick.casefold())
@@ -3350,7 +3394,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
                             entry["queued_retry"] = True
                             pending.append((replacement, password, False, my_num, 0, nick_retries + 1))
                             shared["batch_pending_count"] = len(pending)
-                            await publish(f"Ник {nick} занят. Бот #{my_num} попробует фамилию {replacement.partition('_')[2]}.")
+                            await publish(f"Ник {nick} занят на сервере. Бот #{my_num} пробует RP-ник {replacement}.")
                             return
                         is_transient = (
                             entry.get("launch_timeout")
@@ -3568,7 +3612,8 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
                                   "Останови работающих ботов или добавь прокси через «🆓 Найти прокси»")
                 return
             proxy = slot["address"]
-            for nick_retries in range(STORY_NICK_RETRY_LIMIT + 1):
+            nick_limit = PROMO_NICK_RETRY_LIMIT if promo_batch else STORY_NICK_RETRY_LIMIT
+            for nick_retries in range(nick_limit + 1):
                 await publish(f"Подключение бота #{number} — {nick} ({slot['label']}), в пакете {len(accounts)} акк.")
                 if shared["stop_launch"]:
                     break
@@ -3615,9 +3660,9 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
                     if replacement is None:
                         break
                     await stop_process(entry)
-                    await publish(f"Ник {nick} занят. Бот #{number} попробует фамилию {replacement.partition('_')[2]}.")
+                    await publish(f"Ник {nick} занят на сервере. Бот #{number} пробует RP-ник {replacement}.")
                     nick = replacement
-                    await asyncio.sleep(3)
+                    await asyncio.sleep(bot_launch_gap_sec())
             shared["batch_connecting_count"] = 0
             shared["batch_pending_count"] = len(pending)
             if not pending:

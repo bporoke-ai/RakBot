@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import socket
 import secrets
 import signal
 import string
@@ -1224,14 +1225,22 @@ _SURNAMES = (
 )
 
 
-def random_nick(ip, port, used):
+def random_nick(ip, port, used, *, busy=None):
+    """Random RP `Name_Surname` free locally; `busy` (players online) are skipped too."""
+    online = {str(nick).casefold() for nick in (busy or ()) if nick}
+    batch = {str(nick).casefold() for nick in used if nick}
     surnames = len(_SURNAMES)
     total = len(_FIRST_NAMES) * surnames
     start = secrets.randbelow(total)
-    for offset in range(total):
-        first, last = divmod((start + offset) % total, surnames)
-        nick = f"{_FIRST_NAMES[first]}_{_SURNAMES[last]}"
-        if nick.casefold() not in used and not profile_path(ip, port, nick).exists():
+    for ignore_online in (False, True):
+        for offset in range(total):
+            first, last = divmod((start + offset) % total, surnames)
+            nick = f"{_FIRST_NAMES[first]}_{_SURNAMES[last]}"
+            key = nick.casefold()
+            if key in batch or profile_path(ip, port, nick).exists():
+                continue
+            if not ignore_online and key in online:
+                continue
             return nick
     raise ValueError("Все сочетания имён и фамилий для этого сервера уже заняты")
 
@@ -1270,6 +1279,111 @@ def random_story_nick(ip, port, used, *, first_name=None):
         if surname.casefold() not in excluded:
             return f"{first}_{surname}"
     raise ValueError("На данном сервере исчерпаны фамилии для автоматического запуска сюжета")
+
+
+RP_NICK_PATTERN = re.compile(r"[A-Z][a-z]+_[A-Z][a-z]+")
+SAMP_QUERY_TIMEOUT = 2.0
+
+
+def saved_rp_nicks(ip, port):
+    """Nicks already registered on this endpoint locally — profiles under `.bbot/profiles/`."""
+    endpoint = f"{ip}_{port}_"
+    found = set()
+    for folder in (DATA / "profiles").glob(f"{endpoint}*"):
+        nick = folder.name[len(endpoint):]
+        if RP_NICK_PATTERN.fullmatch(nick):
+            found.add(nick.casefold())
+    return found
+
+
+def _samp_query_names(packet):
+    """Pull «Name_Surname» entries out of a SAMP «q» reply.
+
+    Reply layouts differ between server builds, so the payload is scanned rather than
+    parsed strictly: a player entry is an ID, a length byte, the name and a score. Names
+    that do not look like `Name_Surname` are ignored, and anything unreadable yields an
+    empty set — the caller then falls back to the server's own «ник занят» answer.
+    """
+    if not packet.startswith(b"SAMP") or len(packet) < 8:
+        return set()
+    names, index = [], 4
+    while index < len(packet) - 5 and len(names) < 600:
+        size = packet[index]
+        raw = packet[index + 1:index + 1 + size] if 5 <= size <= 32 else b""
+        if len(raw) == size:
+            try:
+                nick = raw.decode("ascii")
+            except UnicodeDecodeError:
+                nick = ""
+            if RP_NICK_PATTERN.fullmatch(nick):
+                names.append(nick)
+                index += 1 + size + 4  # jump over the score that follows the name
+                continue
+        index += 1
+    return {nick.casefold() for nick in names}
+
+
+def server_online_nicks(ip, port, timeout=SAMP_QUERY_TIMEOUT):
+    """Ask the server who is online right now (SAMP UDP query), so a fresh nick avoids them.
+
+    Returns an empty set when the server does not answer, is behind Anti-DDoS or the reply
+    is unreadable — nick collisions are then caught by the registration retry.
+    """
+    try:
+        packed = socket.inet_aton(str(ip))
+    except OSError:
+        return set()
+    request = b"SAMP" + packed + struct.pack("<H", int(port)) + b"q"
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.sendto(request, (str(ip), int(port)))
+        return _samp_query_names(sock.recv(65535))
+    except OSError:
+        return set()
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def random_rp_nick(ip, port, used, *, first_name=None, busy=None):
+    """A random free RP nickname `Name_Surname` — real RP names, never a taken one.
+
+    Both parts come from the RP lists (`_FIRST_NAMES` / `_SURNAMES`), the walk starts at a
+    `secrets`-shuffled position, so two batches never try the same order. Skipped: nicks of
+    the current batch, profiles saved for this endpoint and the online players reported by
+    the server. If the whole pool looks busy locally, a random combination is still returned
+    and the caller retries on the server's «Ник уже занят».
+    """
+    if first_name is not None and first_name not in _FIRST_NAMES:
+        raise ValueError("Некорректное имя для автоматического RP-ника")
+    firsts = (first_name,) if first_name else _FIRST_NAMES
+    batch = {nick.casefold() for nick in used}
+    online = {nick.casefold() for nick in (busy or ()) if nick}
+    saved = saved_rp_nicks(ip, port)
+    taken_surnames = {nick.partition("_")[2] for nick in saved | batch}
+    total = len(firsts) * len(_SURNAMES)
+    start = secrets.randbelow(total)
+    # 1 — strictly free: nobody online, never registered here, even the surname is new;
+    # 2 — online players still avoided, a repeated surname is fine;
+    # 3 — who is online now is ignored, they log out; a saved profile is never reused.
+    for stage in (1, 2, 3):
+        for offset in range(total):
+            index = (start + offset) % total
+            nick = f"{firsts[index // len(_SURNAMES)]}_{_SURNAMES[index % len(_SURNAMES)]}"
+            key = nick.casefold()
+            if key in batch or key in saved:
+                continue
+            if stage == 1 and nick.partition("_")[2] in taken_surnames:
+                continue
+            if stage <= 2 and key in online:
+                continue
+            return nick
+    raise ValueError("Не удалось подобрать свободный RP-ник: все имена уже заняты")
 
 
 def get_profile(ip, port, nick, password=None, *, root_dir=None):

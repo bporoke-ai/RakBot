@@ -1,5 +1,6 @@
 """«♾ Безлимит» — промо-М67 партиями по пять новых аккаунтов, пока не нажат «Стоп»."""
 import asyncio
+import json
 import os
 import pathlib
 import shutil
@@ -341,22 +342,20 @@ async def wizard():
     async def fake_launch(update, context):
         launched.update(dict(context.user_data))
 
-    launch = []
-
-    def pick(ip, port, seen, *, first_name=None):
-        nick = f"Ivan_Al{len(launch) + 1}nov"
-        launch.append(nick)
-        return nick
+    def rp_nick(ip, port, seen, *, first_name=None, busy=None):
+        return f"Ivan_Pet{len(seen) + 1}ov"
 
     context.user_data.clear()
     context.user_data.update(mode="unlimited", step="port", ip="80.66.82.19", port=7030)
     with patch.object(main, "launch_accounts", fake_launch), \
-            patch.object(main.rakbot, "random_story_nick", pick):
+            patch.object(main, "online_nicks", lambda ip, port, **kw: {"Ivan_Petrov"}), \
+            patch.object(main.rakbot, "random_rp_nick", rp_nick):
         await main.advance_after_port(update, context)
-    check("no count question: the batch is fixed at the promo limit and gets fresh nicks",
+    nicks = [nick for nick, _ in launched.get("accounts", [])]
+    check("no count question: the batch is fixed at the promo limit and gets fresh RP nicks",
           launched.get("mode") == "unlimited" and launched.get("count") == main.promo_batch_limit()
-          and [nick for nick, _ in launched.get("accounts", [])] == launch and launch,
-          launched)
+          and nicks == ["Ivan_Pet1ov", "Ivan_Pet2ov", "Ivan_Pet3ov", "Ivan_Pet4ov", "Ivan_Pet5ov"][:len(nicks)]
+          and len(nicks) == main.promo_batch_limit(), (nicks, launched.get("count")))
 
     context.user_data.clear()
     context.user_data.update(mode="promo", step="port", ip="80.66.82.19", port=7030)
@@ -448,19 +447,19 @@ async def batch_wiring():
         captured["kwargs"] = kwargs
         await asyncio.sleep(0)
 
-    def pick(ip, port, seen, *, first_name=None):
-        return f"Ivan_Al{len(seen) + 1}nov"
-
+    root = pathlib.Path(tempfile.mkdtemp())
     shared = {"bots": {1: {"process": FakeProcess("old"), "status": pathlib.Path("s.json"),
                            "nick": "old", "endpoint": "x"}},
               "stop_launch": False, "batch": "stale"}
     progress = Progress()
     with patch.object(main, "run_batch", fake_run_batch), \
-            patch.object(main.rakbot, "random_story_nick", pick):
+            patch.object(main.rakbot, "DATA", root), \
+            patch.object(main, "online_nicks", lambda ip, port, **kw: set()):
         nicks = main.promo_batch_nicks("80.66.82.19", 7030, main.promo_batch_limit())
         await main.start_promo_batch(shared, Chat(), nicks, "80.66.82.19", 7030, progress)
         await shared["launch_task"]
-    check("each unlimited batch uses fresh story nicks",
+    shutil.rmtree(root, ignore_errors=True)
+    check("each unlimited batch uses fresh RP nicks",
           len(nicks) == main.promo_batch_limit() and len(set(nicks)) == len(nicks), nicks)
     check("a new batch replaces the finished one and reuses the progress message",
           shared["bots"] == {} and shared["batch"] != "stale"
@@ -619,5 +618,153 @@ async def wait_off_timeout():
 
 check("wait_batch_off stops waiting on time and passes on an empty batch",
       asyncio.run(wait_off_timeout()) == (False, True), asyncio.run(wait_off_timeout()))
+
+# ---------- RP nicknames ----------
+async def rp_batches():
+    """Promo batches must pick random RP names that nobody has on the server."""
+    import re
+    root = pathlib.Path(tempfile.mkdtemp())
+    with patch.object(main.rakbot, "DATA", root), \
+            patch.object(main, "online_nicks", lambda ip, port, **kw: {"Ivan_Petrov", "Petr_Smirnov"}):
+        nicks = main.promo_batch_nicks("80.66.82.19", 7030, main.promo_batch_limit())
+        again = main.promo_batch_nicks("80.66.82.19", 7030, main.promo_batch_limit())
+
+        chat = Chat()
+        update = SimpleNamespace(effective_chat=chat, callback_query=None, effective_message=None)
+        context = SimpleNamespace(user_data={"mode": "promo", "step": "port", "ip": "80.66.82.19",
+                                             "port": 7030, "count": main.promo_batch_limit()},
+                                  bot_data={})
+        asked = {}
+
+        async def fake_launch(update_, context_):
+            asked.update(dict(context_.user_data))
+
+        with patch.object(main, "launch_accounts", fake_launch):
+            await main.advance_after_port(update, context)
+        wizard = [nick for nick, _ in asked.get("accounts", [])]
+        shutil.rmtree(root, ignore_errors=True)
+    pattern = re.compile(r"[A-Z][a-z]+_[A-Z][a-z]+$")
+    check("promo nicks are RP Name_Surname", all(pattern.fullmatch(nick) for nick in nicks + wizard),
+          [nick for nick in nicks if not pattern.fullmatch(nick)][:3])
+    check("promo nicks skip the players who are online",
+          not ({"Ivan_Petrov", "Petr_Smirnov"} & set(nicks)), nicks)
+    check("promo batch has no repeated nicknames",
+          len(set(nicks)) == len(nicks) == main.promo_batch_limit(), nicks)
+    check("every unlimited batch gets other RP nicks", set(nicks).isdisjoint(again), (nicks, again))
+    check("the promo wizard hands RP nicks to the launch",
+          len(wizard) == main.promo_batch_limit() and all(pattern.fullmatch(nick) for nick in wizard),
+          wizard)
+
+
+asyncio.run(rp_batches())
+
+
+def promo_shared():
+    return {"bots": {}, "stop_launch": False, "batch": "b", "batch_pending_count": 0,
+            "batch_connecting_count": 0, "batch_queue_settled": False, "batch_attempted": 0,
+            "batch_total": 1, "auto_proxy_refreshes": 0}
+
+
+class TakeoverProcess:
+    def poll(self):
+        return None
+
+    def terminate(self):
+        self.poll = lambda: 0
+
+    def wait(self, timeout=None):
+        return 0
+
+
+async def taken_nick_retries():
+    """«Ник занят» on the server — the bot takes another free RP name instead of failing."""
+    root = pathlib.Path(tempfile.mkdtemp())
+    joins = []
+    scripted = iter(["Ivan_Smirnov", "Ivan_Sidorov"])
+    taken = {"ivan_petrov", "ivan_smirnov"}
+
+    def fake_launch(ip, port, nick, mode, password, proxy, tutorial, **kwargs):
+        joins.append(nick)
+        folder = root / f"try{len(joins)}"
+        folder.mkdir(parents=True, exist_ok=True)
+        free = nick.casefold() not in taken
+        (folder / "status.json").write_text("{}")
+        (folder / "state.json").write_text(json.dumps(
+            {"state": "authenticated" if free else "nickname_taken", "in_world": free}))
+        return TakeoverProcess(), folder / "status.json"
+
+    shared, progress = promo_shared(), BatchProgress()
+    direct = SimpleNamespace(is_direct_only_endpoint=lambda ip, port: True)
+    with patch.object(main.rakbot, "launch", fake_launch), \
+            patch.object(main.rakbot, "random_rp_nick", lambda *a, **kw: next(scripted)), \
+            patch.object(main, "online_nicks", lambda ip, port, **kw: set()), \
+            patch.object(main, "resource_snapshot", lambda shared: None), \
+            patch.object(main, "proxy_enabled", lambda: False), \
+            patch.object(main, "stop_process", AsyncMock()), \
+            patch.object(main, "brversion", direct), \
+            patch.dict(os.environ, {"BOT_LAUNCH_GAP_SEC": "0"}):
+        task = asyncio.ensure_future(main.run_batch(shared, [("Ivan_Petrov", main.PROMO_PASSWORD)],
+                                                    "80.66.82.19", 7030, "auto", progress, False,
+                                                    promo_batch=True, unlimited=True))
+        while len(joins) < 3 and not task.done():
+            await asyncio.sleep(0.02)
+        # The queue stays open while the client is alive — close it like «Стоп» would.
+        shared["stop_launch"] = True
+        await asyncio.wait_for(task, timeout=30)
+    entry = shared["bots"][1]
+    frames = progress.texts
+    shutil.rmtree(root, ignore_errors=True)
+    return joins, entry, frames
+
+
+joins, entry, frames = asyncio.run(taken_nick_retries())
+check("a nickname taken on the server is retried with another RP name",
+      joins == ["Ivan_Petrov", "Ivan_Smirnov", "Ivan_Sidorov"], joins)
+check("the promo bot finally enters under the free nickname",
+      entry["nick"] == "Ivan_Sidorov" and entry.get("entered") is True
+      and entry.get("promo_original_nick") == "Ivan_Petrov",
+      (entry["nick"], entry.get("entered"), entry.get("promo_original_nick")))
+check("the chat explains that the nickname was taken on the server",
+      any("занят на сервере" in frame for frame in frames), [f for f in frames if "занят" in f][:2])
+
+
+async def taken_nick_limit():
+    """Promo gets more attempts than the story quest before it admits defeat."""
+    root = pathlib.Path(tempfile.mkdtemp())
+    joins = []
+    counter = iter(range(1, 10_000))
+
+    def fake_launch(ip, port, nick, mode, password, proxy, tutorial, **kwargs):
+        joins.append(nick)
+        folder = root / f"try{len(joins)}"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "status.json").write_text("{}")
+        (folder / "state.json").write_text('{\"state\": \"nickname_taken\"}')
+        return TakeoverProcess(), folder / "status.json"
+
+    shared, progress = promo_shared(), BatchProgress()
+    direct = SimpleNamespace(is_direct_only_endpoint=lambda ip, port: True)
+    with patch.object(main.rakbot, "launch", fake_launch), \
+            patch.object(main.rakbot, "random_rp_nick", lambda *a, **kw: f"Ivan_S{next(counter)}"), \
+            patch.object(main, "online_nicks", lambda ip, port, **kw: set()), \
+            patch.object(main, "resource_snapshot", lambda shared: None), \
+            patch.object(main, "proxy_enabled", lambda: False), \
+            patch.object(main, "stop_process", AsyncMock()), \
+            patch.object(main, "brversion", direct), \
+            patch.dict(os.environ, {"BOT_LAUNCH_GAP_SEC": "0"}):
+        task = asyncio.ensure_future(main.run_batch(shared, [("Ivan_Petrov", main.PROMO_PASSWORD)],
+                                                    "80.66.82.19", 7030, "auto", progress, False,
+                                                    promo_batch=True, unlimited=True))
+        while len(joins) <= main.PROMO_NICK_RETRY_LIMIT and not task.done():
+            await asyncio.sleep(0.02)
+        shared["stop_launch"] = True
+        await asyncio.wait_for(task, timeout=30)
+    shutil.rmtree(root, ignore_errors=True)
+    return joins
+
+
+joins = asyncio.run(taken_nick_limit())
+check("promo keeps looking for a free nickname up to its own retry limit",
+      len(joins) == main.PROMO_NICK_RETRY_LIMIT + 1 > main.STORY_NICK_RETRY_LIMIT + 1, len(joins))
 
 summary()
