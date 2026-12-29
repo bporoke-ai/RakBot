@@ -25,7 +25,7 @@ from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFAC
                          START as KIOSK_START, decode_food_rows)
 from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
 from story_mine_adapter import MineAdapter
-from slava_routes import APPROACH_TASK, SpawnApproach, locate
+from slava_routes import APPROACH_TASK, ARRIVAL, SpawnApproach
 from tutorial import (SLAVA_TASKS, normalize, npc_answer, walk_target,
                       slava_map_target, slava_interaction_ready, is_slava_label, KIOSK_TASK)
 
@@ -137,7 +137,9 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
     source_story = story_mode and source_story
     archive = None
     story_started = False
-    story_guard = StoryGuard(allow_kiosk_start=mode == "existing") if story_mode else None
+    # Only the dedicated quest client with an existing profile is SLAVA REG.
+    slava_reg = mode == "existing"
+    story_guard = StoryGuard(allow_kiosk_start=slava_reg) if story_mode else None
     story_actions = StoryActions.load(levelup_story=story_mode) if tutorial else None
     transport = StoryTransport() if story_mode else None
     recording = RecordedRoute(clock=time.monotonic) if story_mode else None
@@ -180,7 +182,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
     spawn_sent = False
     spawn_number = 0
     last_task_key = None
-    approach = SpawnApproach()
+    approach = SpawnApproach(slava_reg=slava_reg)
     approach_after_scene = False
     server_position = None
     auth_block = None
@@ -544,12 +546,22 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
         with lock:
             task = clean(text)
             task_key = normalize(task)
+            if slava_reg and not task_key and last_task_key in (None, APPROACH_TASK):
+                # An empty HUD refresh is not a new task. In particular it must
+                # not put the first walk into the "start_required" state.
+                return
+            keep_meeting = (
+                slava_reg and last_task_key is None and task_key == APPROACH_TASK
+                and (tutorial_walk_state == "manual_stage"
+                     or (tutorial_interaction_attempted and not tutorial_npc_answered)
+                     or (tutorial_npc is not None and tutorial_npc[:2] != tutorial_npc_answered))
+            )
             if task_key:
                 if tutorial and task_key != last_task_key:
-                    if task_key == APPROACH_TASK and last_task_key is None and tutorial_npc_answered:
+                    if task_key == APPROACH_TASK and last_task_key is None and tutorial_npc_answered and not keep_meeting:
                         # The southern intro can return to the start of the same path.
                         spawn_number += 1
-                    if tutorial_npc and (archive or tutorial_npc[:2] == tutorial_npc_answered):
+                    if tutorial_npc and not keep_meeting and (archive or tutorial_npc[:2] == tutorial_npc_answered):
                         tutorial_npc = None
                         npc_keys.clear()
                     next_label_scan = 0.0
@@ -569,11 +581,12 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                 if task_key == APPROACH_TASK:
                     next_label_scan = 0.0
                     nearby_labels.clear()
-                tutorial_walk_attempted = False
-                tutorial_walk_state = "waiting_checkpoint"
-                tutorial_interaction_attempted = False
-                tutorial_last_point = None
-                tutorial_npc_answered = None
+                if not keep_meeting:
+                    tutorial_walk_attempted = False
+                    tutorial_walk_state = "waiting_checkpoint"
+                    tutorial_interaction_attempted = False
+                    tutorial_last_point = None
+                    tutorial_npc_answered = None
             if story_mode:
                 story_guard.observe(task)
                 stage = story_guard.snapshot()["stage_id"] if story_guard.allowed else None
@@ -694,7 +707,11 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
         if interface_id == InterfaceID.AUTH or not isinstance(data, dict):
             return
         if archive:
-            if interface_id != InterfaceID.QUEST_TASK:
+            # The worker owns the initial meeting in both engines. Do not let
+            # the relay independently schedule a reply to the first button.
+            meeting = (slava_reg and interface_id == InterfaceID.NPC_DIALOG
+                       and last_task_key in (None, APPROACH_TASK))
+            if interface_id != InterfaceID.QUEST_TASK and not meeting:
                 archive.screen(interface_id, data)
         elif story_mode:
             mine_adapter.receive(api, interface_id, data)
@@ -789,7 +806,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                     # Keep the current quest until a new caption actually arrives.
                     if story_mode and menus.stage == "drive_shop":
                         menus.shop_quest(visible=False)
-                    if not (story_mode and menus.stage in SHOP_STAGES.keys() | SHOP_EXITS | {
+                    if not (slava_reg and last_task_key == APPROACH_TASK) and not (
+                            story_mode and menus.stage in SHOP_STAGES.keys() | SHOP_EXITS | {
                             "medkit_use", "enter_style_car", "drive_style", "drive_fuel", "leave_fuel", "canister"}):
                         tutorial_task = None
                     if story_mode:
@@ -873,6 +891,16 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                 spawn_options = data["m"]
                 note("Получено меню выбора спавна")
 
+    def reset_meeting():
+        """Under lock, drop only the previous spawn's pending conversation."""
+        nonlocal tutorial_walk_attempted, tutorial_walk_state, tutorial_last_point, tutorial_interaction_attempted
+        nonlocal tutorial_npc, tutorial_npc_answered
+        tutorial_npc = tutorial_npc_answered = tutorial_last_point = None
+        npc_keys.clear()
+        if tutorial_walk_state != "manual_stage":
+            tutorial_walk_attempted = tutorial_interaction_attempted = False
+            tutorial_walk_state = "waiting_checkpoint"
+
     @emitter.on("onSpawn", sync=True)
     def on_spawn(api):
         nonlocal spawn_queued, spawn_options, spawn_number, nearby_labels, next_label_scan, approach_after_scene
@@ -894,7 +922,9 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
             arrival_interaction = None
             nearby_labels = []
             next_label_scan = 0.0
-            if normalize(tutorial_task) == APPROACH_TASK:
+            if slava_reg and last_task_key in (None, APPROACH_TASK):
+                reset_meeting()
+            elif normalize(tutorial_task) == APPROACH_TASK:
                 tutorial_walk_attempted = tutorial_interaction_attempted = False
                 tutorial_walk_state = "waiting_checkpoint"
                 tutorial_last_point = None
@@ -907,18 +937,19 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
         with lock:
             server_position = [x, y, z]
             # A transfer after the first conversation may have no second onSpawn.
-            if (story_mode and last_task_key in (None, APPROACH_TASK) and approach.route
-                    and world_point(server_position) and math.dist(server_position, approach.route.goal) > 30
-                    and locate(server_position)):
+            if story_mode and last_task_key in (None, APPROACH_TASK) and approach.transferred(server_position):
                 spawn_number += 1
                 nearby_labels.clear()
                 next_label_scan = 0.0
-                if tutorial_npc and (archive or tutorial_npc[:2] == tutorial_npc_answered):
-                    tutorial_npc = None
-                    npc_keys.clear()
-                if tutorial_walk_state != "manual_stage":
-                    tutorial_walk_attempted = tutorial_interaction_attempted = False
-                    tutorial_walk_state = "waiting_checkpoint"
+                if slava_reg:
+                    reset_meeting()
+                else:
+                    if tutorial_npc and (archive or tutorial_npc[:2] == tutorial_npc_answered):
+                        tutorial_npc = None
+                        npc_keys.clear()
+                    if tutorial_walk_state != "manual_stage":
+                        tutorial_walk_attempted = tutorial_interaction_attempted = False
+                        tutorial_walk_state = "waiting_checkpoint"
                 tutorial_trace.append("Смена спавна после вступления, определяю путь к Славе")
             note("Сервер прислал координаты")
         # Stopping a route can synchronously call on_move_end, which takes lock.
@@ -1037,7 +1068,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
 
     def update_approach(api, auth_state, manual):
         """Only a fresh spawn may move before a task. It cannot unlock story actions."""
-        nonlocal tutorial_walk_attempted, tutorial_walk_state, next_label_scan
+        nonlocal tutorial_walk_attempted, tutorial_walk_state, next_label_scan, tutorial_interaction_attempted
         with lock:
             generation = spawn_number
             task_at_start = normalize(tutorial_task)
@@ -1049,14 +1080,30 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
             enabled = not story_disconnected and (first or intro)
             if story_mode and last_task_key is not None:
                 enabled = enabled and story_started and story_guard.allowed
+            # Retry a missing interaction window once. Never resubmit a choice,
+            # and require a fresh label scan before another interaction.
+            if (slava_reg and enabled and not manual and approach.arrived
+                    and tutorial_walk_state == "interaction_requested" and not (tutorial_npc or npc_keys)
+                    and not interaction_reply.active() and interaction_reply.request
+                    and interaction_reply.snapshot()["state"] == "timeout"):
+                if approach.interactions == 1:
+                    nearby_labels.clear()
+                    next_label_scan = 0.0
+                    tutorial_interaction_attempted = False
+                    tutorial_walk_state = "walk_started"
+                    tutorial_trace.append("Дядя Слава · нет ответа, повторно проверяю место встречи")
+                else:
+                    tutorial_walk_state = "interaction_failed"
+                    tutorial_trace.append("Дядя Слава · диалог не открылся после двух попыток")
             pause = None
             if (auth_state not in ("authenticated", "submitted") or spawn_options is not None
-                    or not (spawn_queued or server_position is not None)):
+                    or not (spawn_queued or server_position is not None)
+                    or (slava_reg and not api.session.sync.enabled)):
                 pause = "Жду появления в игре"
-            elif tutorial_npc or npc_keys:
-                pause = "Открыт диалог NPC"
             elif tutorial_walk_state == "npc_answered":
                 pause = "Ответ отправлен, жду новое задание"
+            elif tutorial_npc or npc_keys:
+                pause = "Открыт диалог NPC"
             elif tutorial_interaction_attempted:
                 pause = ("Ошибка взаимодействия" if tutorial_walk_state == "interaction_failed"
                          else "Взаимодействие отправлено, жду диалог")
@@ -1267,8 +1314,10 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
         now = time.monotonic()
         approach_status = approach.status
         with lock:
+            meeting_task = (APPROACH_TASK if slava_reg and spawn_queued and last_task_key is None
+                            else tutorial_task)
             if approach.ready:
-                prefix = f"Спавн {approach.route.number} · "
+                prefix = approach.prefix
                 if tutorial_npc:
                     approach_status = prefix + "Открыт диалог NPC"
                 elif not tutorial:
@@ -1276,11 +1325,11 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                 elif tutorial_interaction_attempted:
                     approach_status = prefix + ("Ошибка взаимодействия" if tutorial_walk_state == "interaction_failed"
                                                 else "Взаимодействие отправлено, жду диалог")
-                elif not tutorial_task:
+                elif not meeting_task:
                     approach_status = prefix + "У точки Дяди Славы, жду задание"
                 elif frozen is not False:
                     approach_status = prefix + "У точки Дяди Славы, жду разрешения на управление"
-                elif not slava_interaction_ready(tutorial_task, map_icons, nearby_labels,
+                elif not slava_interaction_ready(meeting_task, map_icons, nearby_labels,
                                                   (character or {}).get("position"), approach.goal):
                     approach_status = prefix + "У точки Дяди Славы, жду именную надпись NPC"
             spawned_here = spawn_queued and (approach.route or
@@ -1303,6 +1352,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
             last_interaction = interaction_reply.snapshot()
             story_progress = archive.progress() if archive else story_guard.snapshot()
             route = archive.snapshot() if archive else recording.snapshot((character or {}).get("position"))
+            if slava_reg and approach_status and not route:
+                route = approach.snapshot((character or {}).get("position"))
             progress = (approach_status, action_status, tutorial_task, kiosk_summary, last_interaction,
                         control_result, story_progress, route)
         summary = (state, in_world)
@@ -1347,7 +1398,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                        "tutorial_trace": list(tutorial_trace) if tutorial else [],
                        "tutorial_transport": transport_diagnostics.snapshot() if tutorial else None,
                        "tutorial_interaction_check": slava_interaction_diagnostics(
-                           tutorial_task, character, map_icons, nearby_labels, frozen, tutorial_walk_state,
+                           meeting_task, character, map_icons, nearby_labels, frozen, tutorial_walk_state,
                            tutorial_interaction_attempted, bool(npc_keys or tutorial_npc), approach
                        ) if tutorial else None,
                        "tutorial": ("completed" if story_progress["completed"] else
@@ -1561,7 +1612,10 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                 waiting_guide = story_mode and menus.shop_guide_pending
                 modal = waiting_guide or (prompt is not None and prompt.kind in ("guide", "call"))
                 if archive:
-                    if archive.state["paused"]:
+                    if slava_reg and approach.route and last_task_key not in (None, APPROACH_TASK):
+                        # Relinquish this route before the kiosk starts its own walk.
+                        approach.tick(bot.api, spawn=spawn_number, enabled=False)
+                    elif archive.state["paused"]:
                         approach.tick(bot.api, spawn=spawn_number, enabled=True, pause="Пауза сюжета")
 
                     archive.status = archive.tick(
@@ -1731,10 +1785,11 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                         intro = not story_started and spawn_queued and last_task_key is None
                         task = tutorial_task
                         signature = (npc[0], npc[1]) if npc else None
-                        key = npc_answer(task, npc[0], npc[2]) if tutorial and npc else None
+                        key = npc_answer(task, npc[0], npc[2], slava_reg=slava_reg) if tutorial and npc else None
                         if key is None and story_mode and npc:
                             key = foreman_answer(story_guard.snapshot()["stage_id"], npc)
-                        respond = ((not archive or archive.state["stage"] == 0)
+                        respond = ((not archive or archive.state["stage"] == 0
+                                    or (slava_reg and archive.state["stage"] == 1 and last_task_key == APPROACH_TASK))
                                    and key is not None and key in npc_keys and signature != tutorial_npc_answered
                                    and tutorial_walk_state != "manual_stage")
                         if respond:
@@ -1789,17 +1844,29 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                             tutorial_walk_state = "interaction_requested"
                     if respond:
                         try:
-                            if normalize(task) == APPROACH_TASK:
+                            if normalize(task) == APPROACH_TASK or (slava_reg and intro):
                                 slava_stand = bot.api.getbotposition()
                             bot.api.send_npc_dialog_response(key)
                             with lock:
-                                tutorial_trace.append("Ответ NPC передан движку; ждём новое задание")
+                                if slava_reg and (intro or normalize(task) == APPROACH_TASK):
+                                    choice = next(item["text"] for item in npc[2] if item["key"] == key)
+                                    tutorial_trace.append(f"Дядя Слава · выбрано «{clean(choice)}», жду задание")
+                                else:
+                                    tutorial_trace.append("Ответ NPC передан движку; ждём новое задание")
                         except Exception as exc:
                             with lock:
                                 tutorial_walk_state = "manual_stage"
                                 tutorial_trace.append("Ошибка ответа NPC: " + type(exc).__name__)
                     elif interact:
                         try:
+                            if slava_reg and approach.ready:
+                                # Send the stopped, facing player before the context button.
+                                # Sync can emit callbacks and must run outside the event lock.
+                                if approach.route.heading is not None:
+                                    bot.api.setbotrotation(approach.route.heading)
+                                if not sync_standing(bot.api, approach.goal, ARRIVAL, inside=False):
+                                    raise ValueError("Не удалось подтвердить остановку у Дяди Славы")
+                                approach.interactions += 1
                             transport_diagnostics.mark("interaction", "requested_at")
                             transport_diagnostics.mark("interaction", "connected_at_request", bot.session.connected)
                             send_interaction(bot.api, CONTEXT_INTERACTION, "Дядя Слава")

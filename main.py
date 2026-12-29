@@ -1733,7 +1733,8 @@ async def begin_mode(update, context, mode):
     if mode == "slava_reg":
         context.user_data.update(step="slava_reg_endpoint", mode=mode, accounts=[])
         await show_screen(update, "🔑 SLAVA REG\nВведите IP:порт сервера, где уже есть ваши аккаунты.\n"
-                          "Бот войдёт по ник-паролю, пройдёт квест Дяди Славы, откроет кейс и выйдет с сервера.",
+                          "После входа бот определит спавн, подойдёт к Дяде Славе и начнёт сюжет. "
+                          "После прохождения квеста он откроет кейс и выйдет с сервера.",
                           reply_markup=keyboard([[("↩ Отмена", "menu")]]))
         return
     if mode == "promo":
