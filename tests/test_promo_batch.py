@@ -1,7 +1,7 @@
-"""Партия «Промо-М67» / «♾ Безлимит» всегда ≤ 5 аккаунтов, даже при большом BOT_MAX.
+"""Партия «Промо-М67» / «♾ Безлимит» всегда ≤ 40 аккаунтов, даже при большом BOT_MAX.
 
 Регрессия: `promo_batch_limit()` возвращал сам `BOT_MAX`, поэтому на хостинге с
-`BOT_MAX=999` «♾ Безлимит» ставил в очередь 999 клиентов как «одну партию из пяти».
+`BOT_MAX=999` «♾ Безлимит» ставил в очередь 999 клиентов как «одну партию».
 Очередь никогда не доходила до игры (RAM-защита и кик сервера), а в статусе было
 `Запущено процессов: 0/999` / `В очереди: 999`.
 """
@@ -45,8 +45,8 @@ class Progress:
 
 
 with patch.dict("os.environ", {"BOT_MAX": "999"}):
-    check("BOT_MAX=999 still keeps a promo batch at five",
-          main.promo_batch_limit() == main.PROMO_BATCH_SIZE == 5, main.promo_batch_limit())
+    check("BOT_MAX=999 still keeps a promo batch at forty",
+          main.promo_batch_limit() == main.PROMO_BATCH_SIZE == 40, main.promo_batch_limit())
 
 with patch.dict("os.environ", {"BOT_MAX": "2"}):
     check("a smaller BOT_MAX narrows the promo batch",
@@ -55,12 +55,12 @@ with patch.dict("os.environ", {"BOT_MAX": "2"}):
 with patch.dict("os.environ", {}, clear=False):
     import os
     os.environ.pop("BOT_MAX", None)
-    check("without BOT_MAX a promo batch is five",
-          main.promo_batch_limit() == 5, main.promo_batch_limit())
+    check("without BOT_MAX a promo batch is forty",
+          main.promo_batch_limit() == 40, main.promo_batch_limit())
 
 
 async def unlimited_rounds():
-    """«Безлимит» на хостинге с BOT_MAX=999 запускает партии по пять аккаунтов."""
+    """«Безлимит» на хостинге с BOT_MAX=999 запускает партии по сорок аккаунтов."""
     batches = []
 
     async def fake_start(shared, chat, nicks, ip, port, progress):
@@ -95,8 +95,8 @@ async def unlimited_rounds():
 
 
 BATCHES = asyncio.run(unlimited_rounds())
-check("every «Безлимит» batch stays at five accounts with BOT_MAX=999",
-      [len(batch) for batch in BATCHES] == [5, 5], [len(batch) for batch in BATCHES])
+check("every «Безлимит» batch stays at forty accounts with BOT_MAX=999",
+      [len(batch) for batch in BATCHES] == [40, 40], [len(batch) for batch in BATCHES])
 check("the following batch takes fresh nicknames instead of the same ones",
       not set(BATCHES[0]) & set(BATCHES[1]), BATCHES)
 
