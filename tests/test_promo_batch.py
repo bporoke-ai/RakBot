@@ -1,11 +1,12 @@
-"""Партия «Промо-М67» / «♾ Безлимит» всегда ≤ 5 аккаунтов, даже при большом BOT_MAX.
+"""Размер партии «Промо-М67» / «♾ Безлимит» = BOT_MAX, как в первой версии системы.
 
-Регрессия: `promo_batch_limit()` возвращал сам `BOT_MAX`, поэтому на хостинге с
-`BOT_MAX=999` «♾ Безлимит» ставил в очередь 999 клиентов как «одну партию из пяти».
-Очередь никогда не доходила до игры (RAM-защита и кик сервера), а в статусе было
-`Запущено процессов: 0/999` / `В очереди: 999`.
+`promo_batch_limit()` берёт `BOT_MAX` (без него — `PROMO_BATCH_SIZE`): на хостинге с
+`BOT_MAX=999` мастер «♾ Безлимит» пишет «Каждая партия — 999 новых аккаунтов», боты
+заходят по одному с разрывом `BOT_LAUNCH_GAP_SEC`, а следующая партия стартует только
+после наград текущей. Ограничить партию можно тем же `BOT_MAX` в `.env`.
 """
 import asyncio
+import os
 import pathlib
 import sys
 from unittest.mock import patch
@@ -45,22 +46,23 @@ class Progress:
 
 
 with patch.dict("os.environ", {"BOT_MAX": "999"}):
-    check("BOT_MAX=999 still keeps a promo batch at five",
-          main.promo_batch_limit() == main.PROMO_BATCH_SIZE == 5, main.promo_batch_limit())
+    check("BOT_MAX=999 makes a promo batch of 999 accounts",
+          main.promo_batch_limit() == 999, main.promo_batch_limit())
+    check("BOT_MAX is not capped by PROMO_BATCH_SIZE any more",
+          main.promo_batch_limit() > main.PROMO_BATCH_SIZE, main.promo_batch_limit())
 
 with patch.dict("os.environ", {"BOT_MAX": "2"}):
     check("a smaller BOT_MAX narrows the promo batch",
           main.promo_batch_limit() == 2 and main.slava_limit() == 2, main.promo_batch_limit())
 
 with patch.dict("os.environ", {}, clear=False):
-    import os
     os.environ.pop("BOT_MAX", None)
-    check("without BOT_MAX a promo batch is five",
-          main.promo_batch_limit() == 5, main.promo_batch_limit())
+    check("without BOT_MAX a promo batch is PROMO_BATCH_SIZE",
+          main.promo_batch_limit() == main.PROMO_BATCH_SIZE == 5, main.promo_batch_limit())
 
 
 async def unlimited_rounds():
-    """«Безлимит» на хостинге с BOT_MAX=999 запускает партии по пять аккаунтов."""
+    """«Безлимит» на хостинге с BOT_MAX=999 гоняет партии по 999 аккаунтов подряд."""
     batches = []
 
     async def fake_start(shared, chat, nicks, ip, port, progress):
@@ -95,9 +97,9 @@ async def unlimited_rounds():
 
 
 BATCHES = asyncio.run(unlimited_rounds())
-check("every «Безлимит» batch stays at five accounts with BOT_MAX=999",
-      [len(batch) for batch in BATCHES] == [5, 5], [len(batch) for batch in BATCHES])
+check("every «Безлимит» batch is BOT_MAX accounts wide",
+      [len(batch) for batch in BATCHES] == [999, 999], [len(batch) for batch in BATCHES])
 check("the following batch takes fresh nicknames instead of the same ones",
-      not set(BATCHES[0]) & set(BATCHES[1]), BATCHES)
+      not set(BATCHES[0]) & set(BATCHES[1]), (BATCHES[0][0], BATCHES[1][0]))
 
 summary()

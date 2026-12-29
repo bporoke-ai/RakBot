@@ -110,6 +110,15 @@ with TemporaryDirectory() as folder:
         check("rp nick never reuses a registered profile or its surname",
               "Petr_Smirnov" not in local and "Smirnov" not in {nick.split("_")[1] for nick in local},
               local[:5])
+        # регрессия: списки занятых ников лежат в нижнем регистре, а фамилия в нике — с большой
+        wide = [rakbot.random_rp_nick("127.0.0.1", 5125, set()) for _ in range(300)]
+        clash = [nick for nick in wide if nick.endswith("_Smirnov")]
+        check("rp nick ignores the case of a registered surname", not clash, clash[:3])
+        drawn = []
+        for _ in range(20):
+            drawn.append(rakbot.random_rp_nick("127.0.0.1", 5125, set(drawn), busy={"Ivan_Petrov"}))
+        check("rp nick keeps the surname of every nickname in the batch unique",
+              len({nick.split("_")[1] for nick in drawn}) == len(drawn), drawn[:5])
         check("rp nick keeps the requested first name",
               all(nick.startswith("Ivan_") for nick in
                   [rakbot.random_rp_nick("127.0.0.1", 5125, set(), first_name="Ivan") for _ in range(5)]))

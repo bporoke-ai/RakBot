@@ -1365,7 +1365,7 @@ def random_rp_nick(ip, port, used, *, first_name=None, busy=None):
     batch = {nick.casefold() for nick in used}
     online = {nick.casefold() for nick in (busy or ()) if nick}
     saved = saved_rp_nicks(ip, port)
-    taken_surnames = {nick.partition("_")[2] for nick in saved | batch}
+    taken_surnames = {nick.partition("_")[2].casefold() for nick in saved | batch}
     total = len(firsts) * len(_SURNAMES)
     start = secrets.randbelow(total)
     # 1 — strictly free: nobody online, never registered here, even the surname is new;
@@ -1378,7 +1378,7 @@ def random_rp_nick(ip, port, used, *, first_name=None, busy=None):
             key = nick.casefold()
             if key in batch or key in saved:
                 continue
-            if stage == 1 and nick.partition("_")[2] in taken_surnames:
+            if stage == 1 and nick.partition("_")[2].casefold() in taken_surnames:
                 continue
             if stage <= 2 and key in online:
                 continue
