@@ -25,9 +25,9 @@ from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFAC
                          START as KIOSK_START, decode_food_rows)
 from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
 from story_mine_adapter import MineAdapter
-from slava_routes import APPROACH_TASK, ARRIVAL, SpawnApproach
+from slava_routes import APPROACH_TASK, ARRIVAL, SpawnApproach, station_spawn_choice
 from tutorial import (SLAVA_TASKS, normalize, npc_answer, walk_target,
-                      slava_map_target, slava_interaction_ready, is_slava_label, KIOSK_TASK)
+                      slava_map_target, slava_interaction_ready, slava_live_goal, is_slava_label, KIOSK_TASK)
 
 
 # Only the fixed version fields from the Dec 26 CLIENT_JOIN, before the nickname length.
@@ -1110,6 +1110,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
             elif frozen is True:
                 pause = "Управление заблокировано сервером"
             manual = manual or tutorial_walk_state == "manual_stage"
+            icons, labels = (dict(map_icons), list(nearby_labels)) if slava_reg else ({}, [])
         # A separate cinematic close event is optional. Actual server freezes
         # and dialogs still pause the route until control returns.
         if enabled and not pause and not slava_dialog_allows_interaction(api.GetDialog()):
@@ -1117,7 +1118,10 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
 
         # MoveToCoord and StopMoveToCoord can call on_move_end synchronously.
         arrived = approach.arrived
-        line = approach.tick(api, spawn=generation, enabled=enabled, manual=manual, pause=pause)
+        live_goal = (slava_live_goal(icons, labels, api.getbotposition())
+                     if slava_reg and enabled and not manual and not pause else None)
+        line = approach.tick(api, spawn=generation, enabled=enabled, manual=manual, pause=pause,
+                             live_goal=live_goal)
         with lock:
             if generation != spawn_number or task_at_start != normalize(tutorial_task):
                 # The event thread has already reset the new stage's flags.
@@ -1538,7 +1542,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                         server_queue_text = None
                 if story_mode and not spawn_sent and auth_state in ("authenticated", "submitted"):
                     with lock:
-                        option = next((v for v in (spawn_options or []) if type(v) is int and v >= 0), None)
+                        option = (station_spawn_choice(spawn_options) if slava_reg else
+                                  next((v for v in (spawn_options or []) if type(v) is int and v >= 0), None))
                     if option is not None:
                         spawn_sent = True
                         try:

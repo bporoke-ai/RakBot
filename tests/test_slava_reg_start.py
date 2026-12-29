@@ -10,9 +10,10 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rakbot
-from slava_routes import APPROACH_TASK, ARRIVAL, ALTERNATE_SPAWN, REG_ROUTES, ROUTES, locate_reg
+from slava_routes import (APPROACH_TASK, ARRIVAL, ALTERNATE_SPAWN, REG_ROUTES, ROUTES,
+                          SpawnApproach, locate_reg, station_spawn_choice, segment_distance)
 from stations import STATIONS, station_at
-from tutorial import KIOSK_TASK, npc_answer, slava_interaction_ready
+from tutorial import KIOSK_TASK, npc_answer, slava_interaction_ready, slava_live_goal
 
 ENGINE = Path(os.environ.get("RAKBOT_TEST_ENGINE", rakbot.ENGINE))
 # Standing coordinates and heading just before the interaction in the six clips.
@@ -46,6 +47,91 @@ class MeetingTests(unittest.TestCase):
         for pos in (None, (0, 0, 0), (float("nan"), 0, 0), (*route.spawn[:2], 1000)):
             self.assertIsNone(locate_reg(pos))
 
+    def test_off_path_landings_and_waterfront_levels(self):
+        for route in REG_ROUTES:
+            for dx, dy in ((12, 0), (0, 15), (-10, -5)):
+                position = (route.spawn[0]+dx, route.spawn[1]+dy, route.spawn[2])
+                with self.subTest(station=station_at(position), position=position):
+                    joined, i = locate_reg(position)
+                    self.assertEqual(joined.spawn, position)
+                    self.assertEqual(joined.goal, route.goal)
+                    self.assertEqual(i, 0)
+                    legs = tuple(zip((route.spawn,) + route.steps, route.steps))
+                    self.assertLessEqual(min(segment_distance(joined.steps[0], a, b)
+                                             for a, b in legs), 0.001)
+                    if route.number == 5:
+                        self.assertEqual(joined.steps[-len(route.steps):], route.steps)
+                    else:
+                        self.assertTrue(any(step in route.steps for step in joined.steps))
+        # Already on the lower promenade: skip the upper landing and stairs,
+        # but follow the recorded lower path towards the NPC.
+        route = REG_ROUTES[4]
+        joined, i = locate_reg((-2690, 2002.8, 9.56))
+        self.assertEqual(joined.goal, route.goal)
+        self.assertTrue(all(step[2] <= 10.15 for step in joined.steps))
+        self.assertNotIn(route.steps[0], joined.steps)
+        self.assertIsNone(locate_reg((route.spawn[0]+15, route.spawn[1]+15, 17)))
+
+    def test_station_menu_prefers_only_offered_station(self):
+        self.assertEqual(station_spawn_choice([0, 2, 1, 3]), 1)
+        self.assertEqual(station_spawn_choice([2, 3]), 2)
+        self.assertIsNone(station_spawn_choice([True, -1, "1"]))
+
+    def test_live_goal_requires_local_named_npc(self):
+        position = (100., 100., 10.)
+        destination = (112., 102., 10.)
+        label = dict(text="Дядя Слава", position=(112., 102., 11.))
+        icons = {5: dict(type=85, style=0, position=destination)}
+        self.assertEqual(slava_live_goal(icons, [label], position), destination)
+        self.assertEqual(slava_live_goal({}, [label], destination), destination)
+        self.assertIsNone(slava_live_goal({}, [label], position))
+        self.assertIsNone(slava_live_goal(icons, [], position))
+        self.assertIsNone(slava_live_goal(icons, [label, label], position))
+        self.assertIsNone(slava_live_goal(icons, [label], (100., 100., 13.)))
+        self.assertIsNone(slava_live_goal({5: icons[5], 6: icons[5]}, [label], position))
+
+    def test_long_route_correction_and_replan(self):
+        route = REG_ROUTES[1]
+        api = Mock()
+        api.getbotposition.return_value = (route.spawn[0]+35, route.spawn[1], route.spawn[2])
+        api.getbotinterior.return_value = 0
+        api.getbotsyncstate.return_value = "onfoot"
+        api.getbottargetposition.return_value = None
+        api.MoveToCoord.return_value = 1
+        approach = SpawnApproach(slava_reg=True)
+        approach.tick(api, spawn=1, enabled=True)
+        self.assertIsNotNone(approach.route)
+        self.assertGreater(math.dist(api.getbotposition.return_value, route.goal), 30)
+        self.assertFalse(approach.transferred(api.getbotposition.return_value))
+        self.assertTrue(approach.transferred(REG_ROUTES[3].spawn))
+        # A local sidestep off the connector recalculates without teleporting.
+        displaced = (api.getbotposition.return_value[0], api.getbotposition.return_value[1]+8, route.spawn[2])
+        api.getbotposition.return_value = displaced
+        approach.tick(api, spawn=1, enabled=True)
+        self.assertEqual(approach.replans, 1)
+        self.assertEqual(approach.route.spawn, displaced)
+        self.assertFalse(approach.ready)
+        self.assertFalse(approach.failed)
+        api.StopMoveToCoord.assert_called_once_with(movement_id=1)
+
+    def test_unknown_spawn_keeps_ownership_and_waits_for_live_evidence(self):
+        api = Mock()
+        api.getbotposition.return_value = (100, 100, 10)
+        api.getbotinterior.return_value = 0
+        api.getbotsyncstate.return_value = "onfoot"
+        api.getbottargetposition.return_value = None
+        api.MoveToCoord.return_value = 1
+        approach = SpawnApproach(slava_reg=True)
+        approach.tick(api, spawn=1, enabled=True)
+        self.assertFalse(approach.allow_fallback)
+        api.MoveToCoord.assert_not_called()
+        goal = (110, 100, 10)
+        approach.tick(api, spawn=1, enabled=True, pause="Диалог", live_goal=goal)
+        api.MoveToCoord.assert_not_called()
+        approach.tick(api, spawn=1, enabled=True, live_goal=goal)
+        api.MoveToCoord.assert_called_once()
+        self.assertEqual(api.MoveToCoord.call_args.args, goal)
+
     def test_require_named_npc_and_unambiguous_reply(self):
         goal = REG_ROUTES[0].goal
         label = dict(position=goal, text="Дядя Слава")
@@ -62,7 +148,7 @@ class MeetingTests(unittest.TestCase):
 
 @unittest.skipUnless((ENGINE / "bot.py").exists(), "cached PyRakBR required")
 class RegisteredStart(unittest.TestCase):
-    def play(self, clip, *, first="none", transfer=False, source=True, missed=0):
+    def play(self, clip, *, first="none", transfer=False, source=True, missed=0, live=False):
         from slava_worker import worker
         headless = rakbot.ensure_engine_runtime(ENGINE)
         from samp.api import BotAPI
@@ -95,6 +181,8 @@ class RegisteredStart(unittest.TestCase):
             player.set_onfoot()
             session._emit_callback("onSpawn")
             land(start, goal)
+            if live:
+                session._emit_callback("onSetMapIcon", 42, goal, 85, 0)
             if first in ("early", "hidden"):
                 ui(39, o=1, mq=APPROACH_TASK)
                 if first == "hidden":
@@ -158,8 +246,9 @@ class RegisteredStart(unittest.TestCase):
         self.assertEqual(final["tutorial_stage"], 2)
         for (point, heading), (_, _, end, angle) in zip(presses[missed:], [clip, CLIPS[3]]):
             self.assertLessEqual(math.dist(point, end), ARRIVAL)
-            self.assertAlmostEqual(heading, angle, places=2)
-        self.assertTrue(any(station_at(start) in (s.get("spawn_approach") or "") and
+            if angle is not None:
+                self.assertAlmostEqual(heading, angle, places=2)
+        self.assertTrue(any((station_at(start) or "Метка NPC") in (s.get("spawn_approach") or "") and
                             (s.get("story_route") or {}).get("leg") == "spawn.walk" for s in snapshots))
         self.assertIsNone(final["spawn_approach"])
 
@@ -167,6 +256,24 @@ class RegisteredStart(unittest.TestCase):
         for clip in CLIPS:
             with self.subTest(clip=clip[0]):
                 self.play(clip)
+
+    def test_additional_landings_without_initial_hud(self):
+        for number, start, end, heading in CLIPS:
+            for dx, dy in ((12, 4), (-6, -12)):
+                landing = (start[0]+dx, start[1]+dy, start[2])
+                with self.subTest(clip=number, landing=landing):
+                    self.play((number, landing, end, heading))
+        # The lower path is also a spawn landing, not only the upper platform.
+        number, _, end, heading = CLIPS[4]
+        self.play((number, (-2690, 2002.8, 9.56), end, heading))
+
+    def test_unknown_landing_with_live_npc_and_marker(self):
+        self.play((99, (100, 100, 10), (110, 105, 10), None), live=True)
+
+    def test_live_marker_updates_old_meeting_point(self):
+        number, start, end, _ = CLIPS[3]
+        # The old recording ends before the actual NPC on this map.
+        self.play((number, start, (end[0]+5, end[1]+4, end[2]), None), live=True)
 
     def test_first_task_and_npc_event_order(self):
         for first in ("early", "during", "empty", "hidden"):

@@ -99,6 +99,28 @@ def slava_marker(icons, labels, position=None):
     return candidates[0], matches[0]
 
 
+def slava_live_goal(icons, labels, position):
+    """Use a locally verified meeting point when a landing has no video path.
+
+    A label alone is enough only when already standing within interaction
+    range. Otherwise require a matching floor marker, not its floating text.
+    """
+    pos = xyz(position)
+    if pos is None:
+        return None
+    nearby = [p for p in slava_positions(labels) if math.dist(pos, p) <= 3.0]
+    if len(nearby) == 1 and math.dist(pos, nearby[0]) <= 2.5:
+        return pos
+    match = slava_marker(icons, labels, pos)
+    if match is None:
+        return None
+    marker, label = match
+    if (math.dist(pos, marker) <= 40 and abs(pos[2] - marker[2]) <= 1.25
+            and math.dist(marker, label) <= 2.5):
+        return tuple(marker)
+    return None
+
+
 def slava_map_target(task, icons, labels, position, sync_state, frozen):
     if normalize(task) not in SLAVA_TASKS:
         return None
