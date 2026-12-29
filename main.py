@@ -1657,6 +1657,7 @@ async def show_settings(update, context, toggle=False,
 def menu():
     return keyboard([
         [("👴 Квесты Дяди Славы", "mode:slava")],
+        [("🔑 SLAVA REG · свои аккаунты", "mode:slava_reg")],
         [("👤 Аккаунты", "section:accounts"), ("🧪 Тесты", "section:tests")],
         [("📊 Статус", "status"), ("⏹ Остановить всех", "stop")],
         [("Промо-М67", "promo"), ("♾ Безлимит", "unlimited")],
@@ -1707,6 +1708,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await show_screen(update, "🤖 Bbot\n\nВыберите раздел:\n"
                               "👤 Аккаунты — вход и новые аккаунты\n"
                               "👴 Квесты Дяди Славы — от 1 до 5 новых аккаунтов\n"
+                              "🔑 SLAVA REG — от 1 до 5 своих аккаунтов: IP:порт, Name_Surname и пароль\n"
                               "🧪 Тесты — проверочные запуски\n"
                               "Промо-М67 — награды по промокоду за одну партию\n"
                               "♾ Безлимит — те же награды партиями по 5, пока не нажмёшь «Стоп»\n"
@@ -1726,6 +1728,12 @@ async def begin_mode(update, context, mode):
         context.user_data.update(step="slava_endpoint", mode=mode)
         await show_screen(update, "👴 Квесты Дяди Славы\nОтправьте IPv4 и порт сервера одним сообщением "
                           "в формате IP:порт. Используйте сервер, где разрешены боты.",
+                          reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+        return
+    if mode == "slava_reg":
+        context.user_data.update(step="slava_reg_endpoint", mode=mode, accounts=[])
+        await show_screen(update, "🔑 SLAVA REG\nВведите IP:порт сервера, где уже есть ваши аккаунты.\n"
+                          "Бот войдёт по ник-паролю, пройдёт квест Дяди Славы, откроет кейс и выйдет с сервера.",
                           reply_markup=keyboard([[("↩ Отмена", "menu")]]))
         return
     if mode == "promo":
@@ -1855,6 +1863,75 @@ async def receive_slava(update, context, value):
     await advance_after_port(update, context)
 
 
+SLAVA_REG_STEPS = ("slava_reg_endpoint", "slava_reg_count", "slava_reg_nick", "slava_reg_password")
+
+
+async def receive_slava_reg(update, context, value, raw):
+    """SLAVA REG: the user types IP:port, then Nick_Surname and password for each existing account."""
+    data = context.user_data
+    back = keyboard([[("↩ Отмена", "menu")]])
+    limit = slava_limit()
+    step = data["step"]
+    if step == "slava_reg_endpoint":
+        try:
+            ip, port = parse_server_endpoint(value)
+        except AddressValueError:
+            await show_screen(update, "Нужен публичный IPv4 и порт в формате IP:порт (например, 80.66.82.19:7030).",
+                              reply_markup=back)
+            return
+        except ValueError:
+            await show_screen(update, "Порт должен быть от 1 до 65535. Формат: IP:порт.", reply_markup=back)
+            return
+        if port is None:
+            await show_screen(update, "Укажите IP и порт одним сообщением через двоеточие, например 80.66.82.19:7030.",
+                              reply_markup=back)
+            return
+        data.update(ip=ip, port=port, step="slava_reg_count", accounts=[])
+        await show_screen(update, f"🔑 SLAVA REG · сервер {ip}:{port}\n"
+                          f"Сколько аккаунтов запустить? Число от 1 до {limit}.", reply_markup=back)
+        return
+    if step == "slava_reg_count":
+        if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= limit:
+            await show_screen(update, f"Введите целое число от 1 до {limit}.", reply_markup=back)
+            return
+        data.update(count=int(value), step="slava_reg_nick")
+        await show_screen(update, f"🔑 SLAVA REG · аккаунт 1 из {data['count']}\n"
+                          "Введите ник в формате Name_Surname (ник существующего аккаунта).", reply_markup=back)
+        return
+    if step == "slava_reg_nick":
+        if len(value) > NICK_MAX_LEN or not re.fullmatch(NICK_PATTERN, value):
+            await show_screen(update, f"Введите ник в формате Name_Surname, до {NICK_MAX_LEN} символов:",
+                              reply_markup=back)
+            return
+        if value.casefold() in {nick.casefold() for nick, _ in data["accounts"]}:
+            await show_screen(update, "Этот ник уже добавлен. Введите другой ник:", reply_markup=back)
+            return
+        data.update(pending_nick=value, step="slava_reg_password")
+        index = len(data["accounts"]) + 1
+        await show_screen(update, f"🔑 SLAVA REG · аккаунт {index} из {data['count']} · {value}\n"
+                          "Введите игровой пароль этого аккаунта. Сообщение с паролем будет удалено по возможности. "
+                          "Регистрация здесь не выполняется.", reply_markup=back)
+        return
+    if step == "slava_reg_password":
+        password = raw
+        try:
+            await update.effective_message.delete()
+        except TelegramError:
+            pass
+        if not password.strip() or password.strip() == "-" or len(password) > 128:
+            await update.effective_chat.send_message(
+                "Введите непустой игровой пароль длиной не более 128 символов (минус здесь не подходит):")
+            return
+        data["accounts"].append((data.pop("pending_nick"), password))
+        if len(data["accounts"]) < data["count"]:
+            data["step"] = "slava_reg_nick"
+            index = len(data["accounts"]) + 1
+            await show_screen(update, f"🔑 SLAVA REG · аккаунт {index} из {data['count']}\n"
+                              "Введите ник в формате Name_Surname.", reply_markup=back)
+            return
+        await launch_accounts(update, context)
+
+
 def parse_server_endpoint(value):
     host_part, sep, port_part = str(value or "").strip().partition(":")
     ip = IPv4Address(host_part.strip())
@@ -1924,6 +2001,8 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     if data.get("step") in ("slava_endpoint", "slava_count"):
         await receive_slava(update, context, value)
+    elif data.get("step") in SLAVA_REG_STEPS:
+        await receive_slava_reg(update, context, value, update.effective_message.text)
     elif data.get("step") == "proxy_count":
         if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 200:
             await show_screen(update, "Введи целое число от 1 до 200:")
@@ -2029,7 +2108,8 @@ async def accept_password(update, context, password):
 
 async def launch_accounts(update, context):
     data = context.user_data
-    tutorial = data["mode"] == "slava"
+    slava_reg = data["mode"] == "slava_reg"
+    tutorial = data["mode"] in ("slava", "slava_reg")
     unlimited = data["mode"] == "unlimited"
     promo_batch = data["mode"] in ("promo", "unlimited")
     if (tutorial or promo_batch) and update.effective_chat.type != "private":
@@ -2057,7 +2137,10 @@ async def launch_accounts(update, context):
     count, ip, port, mode = data["count"], data["ip"], data["port"], data["mode"]
     if promo_batch:
         accounts = [(nick, PROMO_PASSWORD) for nick, _ in accounts]
-    if tutorial or promo_batch:
+    if slava_reg:
+        # Existing accounts log in with their own password; the quest never registers them.
+        mode = "existing"
+    elif tutorial or promo_batch:
         mode = "auto"
     data.clear()
     shared = context.bot_data
@@ -2070,7 +2153,10 @@ async def launch_accounts(update, context):
         stop_launch=False,
         auto_proxy_refreshes=0,
     )
-    if tutorial:
+    if slava_reg:
+        names = "\n".join(f"{i}. {nick}" for i, (nick, _) in enumerate(accounts, 1))
+        message = f"🔑 SLAVA REG · {ip}:{port}\nВ очереди {count} существующих аккаунтов\n{names}"
+    elif tutorial:
         names = "\n".join(f"{i}. {nick}" for i, (nick, _) in enumerate(accounts, 1))
         message = f"👴 Квесты Дяди Славы · {ip}:{port}\nВ очереди {count}\n{names}"
     elif unlimited:
@@ -4413,7 +4499,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif action in ("section:accounts", "section:tests"):
         await show_section(update, context, action.split(":")[1])
-    elif action in ("mode:existing", "mode:auto", "mode:slava"):
+    elif action in ("mode:existing", "mode:auto", "mode:slava", "mode:slava_reg"):
         await begin_mode(update, context, action.split(":")[1])
     elif action.startswith("count:"):
         await set_count(update, context, action.split(":", 1)[1])
