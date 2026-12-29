@@ -1,5 +1,6 @@
-"""Offline checks for SLAVA REG: manual IP:port, Nick_Surname + password per existing account, 1-5 bots.
+"""Offline checks for SLAVA REG: IP:port, then one list «Name_Surname: пароль» per existing account (1-5).
 
+Accounts run one after another: the next one starts only after the previous quest client has exited.
 No Telegram traffic and no game connections: the launcher, state reads and proxy picks are patched.
 """
 import asyncio
@@ -10,13 +11,31 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import main  # noqa: E402
 import rakbot  # noqa: E402
 
 SERVER = ("80.66.82.19", 7030)
+LIST = "Ivan_Petrov: first-pass\nOleg_Smirnov: second-pass"
+
+
+class FakeProc:
+    """Alive for `alive_polls` checks, then exits. Records the exit in the shared log."""
+
+    def __init__(self, nick, log, alive_polls=3):
+        self.nick, self.log, self.left, self.exited = nick, log, alive_polls, False
+
+    def poll(self):
+        if self.exited:
+            return 0
+        if self.left > 0:
+            self.left -= 1
+            return None
+        self.exited = True
+        self.log.append(("exit", self.nick))
+        return 0
 
 
 class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
@@ -28,13 +47,28 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
         self.send = self.enterContext(patch.object(main, "show_screen", new_callable=AsyncMock))
         self.enterContext(patch.object(main, "proxy_enabled", return_value=False))
         self.enterContext(patch.object(main, "resource_snapshot", return_value=None))
+        self.enterContext(patch.object(main, "pick_proxy", return_value={"address": None, "label": "своё IP"}))
+        self.enterContext(patch.object(main, "bot_launch_gap_sec", return_value=0))
+        self.enterContext(patch.object(main, "SLAVA_REG_POLL_SEC", 0))
         self.ctx = SimpleNamespace(user_data={}, bot_data={}, args=[])
         self.progress = SimpleNamespace(text="start", edit_text=AsyncMock())
-        chat = SimpleNamespace(type="private", send_message=AsyncMock(return_value=self.progress))
+        self.chat = SimpleNamespace(type="private", send_message=AsyncMock(return_value=self.progress))
         msg = SimpleNamespace(text="", delete=AsyncMock())
-        self.update = SimpleNamespace(effective_user=SimpleNamespace(id=41), effective_chat=chat,
+        self.update = SimpleNamespace(effective_user=SimpleNamespace(id=41), effective_chat=self.chat,
                                       effective_message=msg, message=msg, callback_query=None)
         self.data = self.ctx.user_data
+        self.log = []
+        self.procs = {}
+        self.alive_polls = 3
+
+    def fake_launch(self, ip, port, nick, mode, password, proxy, tutorial, **kwargs):
+        self.log.append(("launch", nick, mode, password, tutorial))
+        proc = FakeProc(nick, self.log, self.alive_polls)
+        self.procs[nick] = proc
+        return proc, rakbot.DATA / f"{nick}.status.json"
+
+    def read_state(self, entry):
+        return "stopped" if entry["process"].exited else "authenticated"
 
     async def button(self, action):
         query = SimpleNamespace(data=action, answer=AsyncMock())
@@ -47,65 +81,86 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
             self.update.message.text = value
             await main.receive_text(self.update, self.ctx)
 
-    def sent_text(self):
-        # Only the text payloads: the update object passed as the first argument holds the typed message.
-        texts = [str(c.args[1]) for c in self.send.call_args_list if len(c.args) > 1]
-        texts += [str(c.args[0]) for c in self.progress.edit_text.call_args_list if c.args]
-        texts += [str(c.args[0]) for c in self.update.effective_chat.send_message.call_args_list if c.args]
-        return "\n".join(texts)
+    def all_sent_text(self):
+        parts = [str(c.args[1]) for c in self.send.call_args_list if len(c.args) > 1]
+        parts += [str(c.args[0]) for c in self.progress.edit_text.call_args_list if c.args]
+        parts += [str(c.args[0]) for c in self.chat.send_message.call_args_list if c.args]
+        return "\n".join(parts)
+
+    async def run_flow(self, text):
+        with (patch.object(rakbot, "launch", side_effect=self.fake_launch),
+              patch.object(main, "read_state", side_effect=self.read_state)):
+            await self.button("mode:slava_reg")
+            await self.write("80.66.82.19:7030")
+            await self.write(text)
+            await self.ctx.bot_data["launch_task"]
 
     async def test_menu_offers_slava_reg(self):
         callbacks = [b.callback_data for row in main.menu().inline_keyboard for b in row]
         self.assertIn("mode:slava_reg", callbacks)
-        self.assertIn("mode:slava", callbacks)
 
-    async def test_manual_nick_and_password_for_each_account(self):
-        await self.button("mode:slava_reg")
-        self.assertEqual(self.data["step"], "slava_reg_endpoint")
-        await self.write("80.66.82.19:7030")
-        self.assertEqual(self.data["step"], "slava_reg_count")
-        await self.write("2")
-        self.assertEqual(self.data["step"], "slava_reg_nick")
-        await self.write("Ivan_Petrov")
-        self.assertEqual(self.data["step"], "slava_reg_password")
-        await self.write("first-pass")
-        self.assertEqual(self.data["step"], "slava_reg_nick")
-        await self.write("Oleg_Smirnov", "second-pass")
-        self.assertNotIn("step", self.data)
-        self.assertEqual(self.update.message.delete.await_count, 2)
-        self.assertNotIn("first-pass", self.sent_text())
-        self.assertNotIn("second-pass", self.sent_text())
+    def test_parse_accepts_colon_and_space_and_keeps_colons_in_password(self):
+        pairs, error = main.parse_slava_reg_list(
+            "Ivan_Petrov: first-pass\n\nOleg_Smirnov second:pass\nPavel_Ivanov:  a:b c  \n", 5)
+        self.assertIsNone(error)
+        self.assertEqual(pairs, [("Ivan_Petrov", "first-pass"), ("Oleg_Smirnov", "second:pass"),
+                                 ("Pavel_Ivanov", "a:b c")])
 
-    async def test_launch_uses_existing_login_with_typed_passwords(self):
-        proc = Mock()
-        proc.poll.return_value = 0
-        path = rakbot.DATA / "status.json"
-        with (patch.object(rakbot, "launch", return_value=(proc, path)) as launch,
-              patch.object(main, "read_state", return_value="stopped"),
-              patch.object(main, "bot_launch_gap_sec", return_value=0),
-              patch.object(main, "pick_proxy", return_value={"address": None, "label": "своё IP"})):
-            await self.button("mode:slava_reg")
-            await self.write("80.66.82.19:7030", "2", "Ivan_Petrov", "first-pass",
-                             "Oleg_Smirnov", "second-pass")
-            await self.ctx.bot_data["launch_task"]
-        self.assertEqual(launch.call_count, 2)
-        calls = [c.args for c in launch.call_args_list]
-        self.assertEqual(calls[0], (*SERVER, "Ivan_Petrov", "existing", "first-pass", None, True))
-        self.assertEqual(calls[1], (*SERVER, "Oleg_Smirnov", "existing", "second-pass", None, True))
-        self.assertTrue(all(args[3] != "auto" and args[4] != "444444" for args in calls))
+    def test_parse_rejects_with_messages_that_never_echo_a_password(self):
+        cases = {
+            "Ivan_Petrov: secret\nbadnick: secret-two": "Строка 2",
+            "Ivan_Petrov:\n": "Строка 1",
+            "Ivan_Petrov: s1\nIVAN_PETROV: s2": "Строка 2",
+            "Ivan_Petrov: s1\nOleg_Smirnov: s2\nPavel_Ivanov: s3": "не больше 2",
+            "  \n\n": "Список пуст",
+        }
+        for text, expected in cases.items():
+            pairs, error = main.parse_slava_reg_list(text, 2)
+            self.assertEqual(pairs, [], text)
+            self.assertIn(expected, error)
+            self.assertNotIn("secret", error)
+            self.assertNotIn("s1", error)
+
+    async def test_list_is_deleted_and_launch_is_sequential(self):
+        await self.run_flow(LIST)
+        self.assertEqual(self.update.message.delete.await_count, 1)  # only the list message
+        launches = [item for item in self.log if item[0] == "launch"]
+        self.assertEqual([(n, m, p, t) for _, n, m, p, t in launches],
+                         [("Ivan_Petrov", "existing", "first-pass", True),
+                          ("Oleg_Smirnov", "existing", "second-pass", True)])
+        # The second account must not log in until the first quest client has exited.
+        order = [item[:2] for item in self.log]
+        self.assertEqual(order, [("launch", "Ivan_Petrov"), ("exit", "Ivan_Petrov"), ("launch", "Oleg_Smirnov"),
+                                 ("exit", "Oleg_Smirnov")])
         self.assertEqual(self.ctx.bot_data["batch_total"], 2)
-        self.assertNotIn("first-pass", self.sent_text())
+        self.assertNotIn("first-pass", self.all_sent_text())
+        self.assertNotIn("second-pass", self.all_sent_text())
 
-    async def test_run_batch_gets_existing_mode_and_quest_flag(self):
-        with patch.object(main, "run_batch", new_callable=AsyncMock) as run:
+    async def test_stuck_account_is_stopped_after_timeout_and_not_requeued(self):
+        async def stop(entry):
+            entry["process"].left = 0  # the terminated client exits on the next check
+
+        self.alive_polls = 10 ** 6  # a stuck quest client that never exits on its own
+        with (patch.object(main, "SLAVA_REG_ACCOUNT_TIMEOUT_SEC", 0),
+              patch.object(main, "stop_process", new_callable=AsyncMock, side_effect=stop) as stop_mock):
+            await self.run_flow(LIST)
+        # Each stuck client is stopped at its own deadline, and the queue still moves on to the next one.
+        self.assertEqual([c.args[0]["nick"] for c in stop_mock.await_args_list], ["Ivan_Petrov", "Oleg_Smirnov"])
+        launched = [item[1] for item in self.log if item[0] == "launch"]
+        self.assertEqual(launched, ["Ivan_Petrov", "Oleg_Smirnov"])
+        self.assertTrue(self.procs["Ivan_Petrov"].exited)
+
+    async def test_invalid_list_never_launches_and_message_is_removed(self):
+        with patch.object(rakbot, "launch", side_effect=self.fake_launch) as launch:
             await self.button("mode:slava_reg")
-            await self.write("80.66.82.19:7030", "1", "Ivan_Petrov", "only-pass")
-            await self.ctx.bot_data["launch_task"]
-        run.assert_awaited_once()
-        args = run.await_args.args
-        self.assertEqual(args[1], [("Ivan_Petrov", "only-pass")])
-        self.assertEqual(args[2:5], ("80.66.82.19", 7030, "existing"))
-        self.assertIs(args[6], True)
+            await self.write("80.66.82.19:7030")
+            await self.write("Ivan_Petrov secret-one\nBad-Nick: secret-two")
+            self.assertEqual(self.data["step"], "slava_reg_list")
+            self.assertNotIn("launch_task", self.ctx.bot_data)
+            launch.assert_not_called()
+        self.assertEqual(self.update.message.delete.await_count, 1)
+        self.assertIn("Строка 2", str(self.chat.send_message.call_args))
+        self.assertNotIn("secret", str(self.chat.send_message.call_args))
 
     async def test_endpoint_needs_public_ip_and_port(self):
         await self.button("mode:slava_reg")
@@ -113,48 +168,26 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
             await self.write(bad)
             self.assertEqual(self.data["step"], "slava_reg_endpoint", bad)
 
-    async def test_count_is_limited_to_five_or_bot_max(self):
-        await self.button("mode:slava_reg")
-        await self.write("80.66.82.19:7030")
-        for bad in ("0", "6", "-1", "two"):
-            await self.write(bad)
-            self.assertEqual(self.data["step"], "slava_reg_count", bad)
+    async def test_bot_max_limits_the_list(self):
         with patch.dict(os.environ, {"BOT_MAX": "2"}):
-            await self.write("3")
-            self.assertEqual(self.data["step"], "slava_reg_count")
-            await self.write("2")
-            self.assertEqual(self.data["step"], "slava_reg_nick")
+            await self.button("mode:slava_reg")
+            await self.write("80.66.82.19:7030")
+            await self.write("A_One: p1\nA_Two: p2\nA_Three: p3")
+            self.assertEqual(self.data["step"], "slava_reg_list")
+            self.assertNotIn("launch_task", self.ctx.bot_data)
 
-    async def test_nick_format_and_duplicates_rejected(self):
-        await self.button("mode:slava_reg")
-        await self.write("80.66.82.19:7030", "2")
-        for bad in ("BadNick", "Ivan-Petrov", "Aaa_Bbb_Ccc", "Ivan_", "A" * 33):
-            await self.write(bad)
-            self.assertEqual(self.data["step"], "slava_reg_nick", bad)
-        await self.write("Ivan_Petrov", "pass-one")
-        await self.write("ivan_petrov")
-        self.assertEqual(self.data["step"], "slava_reg_nick")
-        self.assertEqual(self.data["accounts"], [("Ivan_Petrov", "pass-one")])
+    async def test_five_is_the_maximum(self):
+        names = "Alpha Beta Gamma Delta Epsilon Zeta".split()
+        six = "\n".join(f"Test_{name}: pass{i}" for i, name in enumerate(names))
+        pairs, error = main.parse_slava_reg_list(six, main.slava_limit())
+        self.assertEqual(pairs, [])
+        self.assertIn("не больше 5", error)
 
-    async def test_password_rules(self):
-        await self.button("mode:slava_reg")
-        await self.write("80.66.82.19:7030", "1", "Ivan_Petrov")
-        for bad in ("-", "   ", "x" * 129):
-            await self.write(bad)
-            self.assertEqual(self.data["step"], "slava_reg_password", bad[:5])
-            self.assertEqual(self.data["accounts"], [])
-        self.assertGreaterEqual(self.update.message.delete.await_count, 3)
-
-    async def test_incomplete_form_never_launches(self):
-        await self.button("mode:slava_reg")
-        await self.write("80.66.82.19:7030", "2", "Ivan_Petrov", "pw")
-        self.assertNotIn("launch_task", self.ctx.bot_data)
-        self.assertEqual(self.data["accounts"], [("Ivan_Petrov", "pw")])
-        self.assertEqual(self.data["step"], "slava_reg_nick")
-
-    def test_menu_text_is_not_random_generation(self):
-        self.assertNotIn("random_story_nick", Path(main.__file__).read_text(encoding="utf-8")
-                         .split("async def receive_slava_reg", 1)[1].split("def parse_server_endpoint", 1)[0])
+    def test_no_random_generation_in_slava_reg(self):
+        source = Path(main.__file__).read_text(encoding="utf-8")
+        block = source.split("async def receive_slava_reg", 1)[1].split("def parse_server_endpoint", 1)[0]
+        self.assertNotIn("random_story_nick", block)
+        self.assertNotIn("random_nick", block)
 
 
 if __name__ == "__main__":

@@ -1708,7 +1708,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await show_screen(update, "🤖 Bbot\n\nВыберите раздел:\n"
                               "👤 Аккаунты — вход и новые аккаунты\n"
                               "👴 Квесты Дяди Славы — от 1 до 5 новых аккаунтов\n"
-                              "🔑 SLAVA REG — от 1 до 5 своих аккаунтов: IP:порт, Name_Surname и пароль\n"
+                              "🔑 SLAVA REG — список своих аккаунтов (до 5) одним сообщением: Name_Surname: пароль\n"
                               "🧪 Тесты — проверочные запуски\n"
                               "Промо-М67 — награды по промокоду за одну партию\n"
                               "♾ Безлимит — те же награды партиями по 5, пока не нажмёшь «Стоп»\n"
@@ -1863,16 +1863,49 @@ async def receive_slava(update, context, value):
     await advance_after_port(update, context)
 
 
-SLAVA_REG_STEPS = ("slava_reg_endpoint", "slava_reg_count", "slava_reg_nick", "slava_reg_password")
+SLAVA_REG_STEPS = ("slava_reg_endpoint", "slava_reg_list")
+SLAVA_REG_ACCOUNT_TIMEOUT_SEC = 90 * 60  # one account's quest; a stuck client is stopped and the queue moves on
+SLAVA_REG_POLL_SEC = 2
+
+
+SLAVA_REG_LINE = re.compile(r"([^:\s]+)\s*(?::|\s)\s*(.*)")
+
+
+def parse_slava_reg_list(text, limit):
+    """Parse «Name_Surname: пароль» lines. Returns (pairs, error); errors never echo a password.
+
+    The nick ends at the first ':' or space; everything after it is the password, so passwords may contain ':'.
+    """
+    pairs, seen = [], set()
+    for number, raw_line in enumerate(str(text or "").splitlines(), 1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = SLAVA_REG_LINE.fullmatch(line)
+        if match is None:
+            return [], f"Строка {number}: нужен формат Name_Surname: пароль."
+        nick, password = match.group(1), match.group(2).strip()
+        if len(nick) > NICK_MAX_LEN or not re.fullmatch(NICK_PATTERN, nick):
+            return [], f"Строка {number}: ник должен быть в формате Name_Surname (до {NICK_MAX_LEN} символов)."
+        if not password or len(password) > 128:
+            return [], f"Строка {number}: после ника укажите пароль (до 128 символов), через «:» или пробел."
+        if nick.casefold() in seen:
+            return [], f"Строка {number}: ник {nick} уже есть в списке."
+        seen.add(nick.casefold())
+        pairs.append((nick, password))
+    if not pairs:
+        return [], "Список пуст. Отправьте строки вида Name_Surname: пароль."
+    if len(pairs) > limit:
+        return [], f"В списке {len(pairs)} аккаунтов, а за один запуск можно не больше {limit}. Разбейте на части."
+    return pairs, None
 
 
 async def receive_slava_reg(update, context, value, raw):
-    """SLAVA REG: the user types IP:port, then Nick_Surname and password for each existing account."""
+    """SLAVA REG: IP:port, then one message with «Name_Surname: пароль» per existing account."""
     data = context.user_data
     back = keyboard([[("↩ Отмена", "menu")]])
     limit = slava_limit()
-    step = data["step"]
-    if step == "slava_reg_endpoint":
+    if data["step"] == "slava_reg_endpoint":
         try:
             ip, port = parse_server_endpoint(value)
         except AddressValueError:
@@ -1886,50 +1919,24 @@ async def receive_slava_reg(update, context, value, raw):
             await show_screen(update, "Укажите IP и порт одним сообщением через двоеточие, например 80.66.82.19:7030.",
                               reply_markup=back)
             return
-        data.update(ip=ip, port=port, step="slava_reg_count", accounts=[])
+        data.update(ip=ip, port=port, step="slava_reg_list", accounts=[])
         await show_screen(update, f"🔑 SLAVA REG · сервер {ip}:{port}\n"
-                          f"Сколько аккаунтов запустить? Число от 1 до {limit}.", reply_markup=back)
+                          f"Отправьте список аккаунтов одним сообщением, по одному в строке:\n"
+                          f"Name_Surname: пароль\n"
+                          f"Можно до {limit} аккаунтов. Боты зайдут по очереди: следующий начнёт, "
+                          f"когда предыдущий пройдёт квест и выйдет.", reply_markup=back)
         return
-    if step == "slava_reg_count":
-        if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= limit:
-            await show_screen(update, f"Введите целое число от 1 до {limit}.", reply_markup=back)
-            return
-        data.update(count=int(value), step="slava_reg_nick")
-        await show_screen(update, f"🔑 SLAVA REG · аккаунт 1 из {data['count']}\n"
-                          "Введите ник в формате Name_Surname (ник существующего аккаунта).", reply_markup=back)
+    # The list contains passwords: remove the message whatever the outcome.
+    try:
+        await update.effective_message.delete()
+    except TelegramError:
+        pass
+    pairs, error = parse_slava_reg_list(raw, limit)
+    if error:
+        await update.effective_chat.send_message(error + "\nОтправьте список заново.")
         return
-    if step == "slava_reg_nick":
-        if len(value) > NICK_MAX_LEN or not re.fullmatch(NICK_PATTERN, value):
-            await show_screen(update, f"Введите ник в формате Name_Surname, до {NICK_MAX_LEN} символов:",
-                              reply_markup=back)
-            return
-        if value.casefold() in {nick.casefold() for nick, _ in data["accounts"]}:
-            await show_screen(update, "Этот ник уже добавлен. Введите другой ник:", reply_markup=back)
-            return
-        data.update(pending_nick=value, step="slava_reg_password")
-        index = len(data["accounts"]) + 1
-        await show_screen(update, f"🔑 SLAVA REG · аккаунт {index} из {data['count']} · {value}\n"
-                          "Введите игровой пароль этого аккаунта. Сообщение с паролем будет удалено по возможности. "
-                          "Регистрация здесь не выполняется.", reply_markup=back)
-        return
-    if step == "slava_reg_password":
-        password = raw
-        try:
-            await update.effective_message.delete()
-        except TelegramError:
-            pass
-        if not password.strip() or password.strip() == "-" or len(password) > 128:
-            await update.effective_chat.send_message(
-                "Введите непустой игровой пароль длиной не более 128 символов (минус здесь не подходит):")
-            return
-        data["accounts"].append((data.pop("pending_nick"), password))
-        if len(data["accounts"]) < data["count"]:
-            data["step"] = "slava_reg_nick"
-            index = len(data["accounts"]) + 1
-            await show_screen(update, f"🔑 SLAVA REG · аккаунт {index} из {data['count']}\n"
-                              "Введите ник в формате Name_Surname.", reply_markup=back)
-            return
-        await launch_accounts(update, context)
+    data.update(accounts=pairs, count=len(pairs))
+    await launch_accounts(update, context)
 
 
 def parse_server_endpoint(value):
@@ -2182,6 +2189,8 @@ async def launch_accounts(update, context):
         )
         return
     launch_options = {"promo_batch": True} if promo_batch else {}
+    if slava_reg:
+        launch_options["sequential_finish"] = True
     shared["launch_task"] = asyncio.create_task(
         run_batch(shared, accounts, ip, port, mode, progress, tutorial, **launch_options)
     )
@@ -3266,7 +3275,9 @@ async def send_story_batch_report(progress, entries, ip, port):
         logging.getLogger(__name__).error("Slava report delivery failed: %s", type(exc).__name__)
 
 
-async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, *, promo_batch=False, unlimited=False):
+async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, *, promo_batch=False, unlimited=False,
+                    sequential_finish=False):
+    # sequential_finish (SLAVA REG): the next account starts only after this one's quest client has exited.
     launch_options = {"auto_upgrade": False, "skip_prologue": False} if promo_batch else {}
     if tutorial and not 1 <= len(accounts) <= slava_limit():
         raise ValueError("Invalid tutorial batch size")
@@ -3751,6 +3762,17 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
                             break
                         await asyncio.sleep(1)
                     entry.pop("launch_pending", None)
+                    if sequential_finish and entry.get("entered") and not shared["stop_launch"]:
+                        finish_deadline = asyncio.get_running_loop().time() + SLAVA_REG_ACCOUNT_TIMEOUT_SEC
+                        while not shared["stop_launch"] and process.poll() is None:
+                            if asyncio.get_running_loop().time() >= finish_deadline:
+                                entry["stop_requested"] = True
+                                entry["quest_timeout"] = True
+                                await stop_process(entry)
+                                break
+                            await publish(f"🔑 SLAVA REG · аккаунт {number} из {len(accounts)} — {nick} проходит квест. "
+                                          "Следующий зайдёт после его выхода.", force=False)
+                            await asyncio.sleep(SLAVA_REG_POLL_SEC)
                     end_state = terminal_state or read_state(entry)
                     replacement = replacement_registration_nick(entry, nick_retries, end_state)
                     if replacement is None:
