@@ -740,12 +740,12 @@ PROMO_BATCH_SIZE = 5
 def promo_batch_limit():
     """How many accounts one promo batch («Промо-М67» / «♾ Безлимит») takes at a time.
 
-    A promo batch is always at most five accounts, exactly like «Квесты Дяди Славы».
-    `BOT_MAX` may only make the batch smaller: when it was taken as the batch size,
-    a host with `BOT_MAX=999` queued 999 clients as "one batch of five" — the RAM
-    guard and the server kick them one by one, so nothing ever stays in the game.
+    The batch size is the owner's `BOT_MAX`, exactly as in the first «♾ Безлимит»:
+    a host with `BOT_MAX=999` runs a batch of 999 accounts, one join every
+    `bot_launch_gap_sec()` seconds, and the next batch starts only after this one
+    collected its rewards. Without `BOT_MAX` the batch is `PROMO_BATCH_SIZE`.
     """
-    return min(PROMO_BATCH_SIZE, max_bots(default=PROMO_BATCH_SIZE))
+    return max_bots(default=PROMO_BATCH_SIZE)
 
 
 ONLINE_NICKS_TTL = 30.0
@@ -1080,8 +1080,9 @@ async def run_promo_unlimited(chat, shared, ip, port, nicks, progress, *, pause_
                               failed_rounds_limit=UNLIMITED_FAILED_ROUNDS):
     """«♾ Безлимит» — same scenario as «Промо-М67», but the loop never ends on its own.
 
-    A batch of `promo_batch_limit()` new accounts gets the promo code and the rewards are
-    collected; the next batch of accounts with other random nicknames starts right away.
+    A batch of `promo_batch_limit()` (the host's `BOT_MAX`) new accounts gets the promo
+    code and the rewards are collected; the next batch of accounts with other random
+    nicknames starts once this one is off the server.
     Every report carries all accounts that collected a reward since the run started (not
     only the last five) with the money and the weapons gathered so far. Nothing has to be
     typed: the loop keeps going until «⏹ Остановить всех» (or /stop) is pressed.
@@ -1113,7 +1114,7 @@ async def run_promo_unlimited(chat, shared, ip, port, nicks, progress, *, pause_
             accounts, report = await collect_promo_batch(shared, shared["launch_task"], nicks, ip, port)
             totals["accounts"] += len(accounts)
             seen.extend(accounts)
-            # Награда после каждых пяти ботов, но в JSON — все аккаунты с наградами за весь запуск.
+            # Награда после каждой партии, но в JSON — все аккаунты с наградами за весь запуск.
             fresh = 0
             for account, row in zip(accounts, report):
                 nick = str(row.get("nick") or account.get("nick") or "").casefold()
@@ -1861,7 +1862,7 @@ def parse_server_endpoint(value):
 async def advance_after_port(update, context):
     data = context.user_data
     if data["mode"] == "unlimited":
-        # «Безлимит» никогда не спрашивает количество: партия всегда из пяти аккаунтов.
+        # «Безлимит» никогда не спрашивает количество: размер партии берётся из BOT_MAX.
         data["count"] = promo_batch_limit()
         data["accounts"] = []
     if data["mode"] == "promo" and "count" not in data:
