@@ -734,9 +734,18 @@ UNLIMITED_ROUND_PAUSE = float(BOT_LAUNCH_GAP_SEC)
 UNLIMITED_FAILED_ROUNDS = 3
 
 
+PROMO_BATCH_SIZE = 5
+
+
 def promo_batch_limit():
-    """How many accounts one promo batch («Промо-М67» / «♾ Безлимит») takes at a time."""
-    return max_bots(default=5)
+    """How many accounts one promo batch («Промо-М67» / «♾ Безлимит») takes at a time.
+
+    A promo batch is always at most five accounts, exactly like «Квесты Дяди Славы».
+    `BOT_MAX` may only make the batch smaller: when it was taken as the batch size,
+    a host with `BOT_MAX=999` queued 999 clients as "one batch of five" — the RAM
+    guard and the server kick them one by one, so nothing ever stays in the game.
+    """
+    return min(PROMO_BATCH_SIZE, max_bots(default=PROMO_BATCH_SIZE))
 
 
 ONLINE_NICKS_TTL = 30.0
@@ -1744,7 +1753,7 @@ async def set_count(update, context, value):
     mode = data.get("mode")
     if (mode, data.get("step")) not in (("auto", "count"), ("promo", "promo_count")):
         return
-    limit = max_bots(default=5) if mode == "promo" else max_bots()
+    limit = promo_batch_limit() if mode == "promo" else max_bots()
     if not value.isascii() or not value.isdecimal() or len(value) > len(str(limit)) or not 1 <= int(value) <= limit:
         await show_screen(update, f"Введите целое число от 1 до {limit}:")
         return
@@ -1852,12 +1861,12 @@ def parse_server_endpoint(value):
 async def advance_after_port(update, context):
     data = context.user_data
     if data["mode"] == "unlimited":
-        # «Безлимит» никогда не спрашивает количество: партия всегда из лимита аккаунтов.
+        # «Безлимит» никогда не спрашивает количество: партия всегда из пяти аккаунтов.
         data["count"] = promo_batch_limit()
         data["accounts"] = []
     if data["mode"] == "promo" and "count" not in data:
         data["step"] = "promo_count"
-        limit = max_bots(default=5)
+        limit = promo_batch_limit()
         await show_screen(
             update, f"Сервер {data['ip']}:{data['port']}\nВведите количество аккаунтов от 1 до {limit}.",
             reply_markup=keyboard([[("↩ Отмена", "menu")]]),
@@ -2015,7 +2024,7 @@ async def launch_accounts(update, context):
     promo_batch = data["mode"] in ("promo", "unlimited")
     if (tutorial or promo_batch) and update.effective_chat.type != "private":
         return
-    limit = slava_limit() if tutorial else max_bots(default=5 if promo_batch else 1)
+    limit = slava_limit() if tutorial else (promo_batch_limit() if promo_batch else max_bots())
     if unlimited and data["count"] != limit:
         data["count"] = limit
     if running(context) or not 1 <= data["count"] <= limit or len(data["accounts"]) != data["count"]:
