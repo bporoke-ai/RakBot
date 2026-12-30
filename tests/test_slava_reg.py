@@ -195,12 +195,55 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.data["step"], "slava_reg_list")
             self.assertNotIn("launch_task", self.ctx.bot_data)
 
-    def test_no_fixed_thirty_account_cap(self):
-        names = [f"Test_Name{chr(65 + i // 26)}{chr(65 + i % 26)}" for i in range(31)]
-        text = "\n".join(f"{nick}: pass{i}" for i, nick in enumerate(names))
-        pairs, error = main.parse_slava_reg_list(text, main.slava_limit())
+    @staticmethod
+    def reg_names(count):
+        return [f"Test_Name{chr(65 + i // 26)}{chr(65 + i % 26)}" for i in range(count)]
+
+    def test_thirty_nick_cap_in_parties_of_five(self):
+        # One SLAVA REG run takes up to 30 nicks, launched in parties of 5
+        # (30 nicks = 6 parties); a smaller BOT_MAX still narrows the cap.
+        self.assertEqual(main.SLAVA_REG_MAX_ACCOUNTS, 30)
+        self.assertEqual(main.SLAVA_REG_WAVE_SIZE, 5)
+        self.assertEqual(main.STORY_WAVE_SIZE, 5)
+        self.assertEqual(main.slava_reg_limit(), 30)
+        with patch.dict(os.environ, {"BOT_MAX": "2"}):
+            self.assertEqual(main.slava_reg_limit(), 2)
+        with patch.dict(os.environ, {"BOT_MAX": "999"}):
+            self.assertEqual(main.slava_reg_limit(), 30)
+
+        thirty = "\n".join(f"{nick}: pass{i}" for i, nick in enumerate(self.reg_names(30)))
+        pairs, error = main.parse_slava_reg_list(thirty, main.slava_reg_limit())
         self.assertIsNone(error)
-        self.assertEqual(len(pairs), 31)
+        self.assertEqual(len(pairs), 30)
+
+        thirty_one = thirty + f"\n{self.reg_names(31)[30]}: pass30"
+        pairs, error = main.parse_slava_reg_list(thirty_one, main.slava_reg_limit())
+        self.assertEqual(pairs, [])
+        self.assertIn("не больше 30", error)
+
+    async def test_thirty_nicks_launch_in_six_parties_of_five(self):
+        names = self.reg_names(30)
+        text = "\n".join(f"{nick}: pass{i}" for i, nick in enumerate(names))
+        await self.run_flow(text)
+        launched = [item[1] for item in self.log if item[0] == "launch"]
+        self.assertEqual(launched, names)
+        self.assertEqual(self.ctx.bot_data["batch_total"], 30)
+        self.assertTrue(self.ctx.bot_data["batch_queue_settled"])
+        # The first party is five members launched before any of them exits.
+        order = [item[:2] for item in self.log]
+        self.assertEqual(order[:5], [("launch", nick) for nick in names[:5]])
+        self.assertNotIn(("exit", names[0]), order[:5])
+
+    async def test_thirty_one_nicks_never_launch(self):
+        text = "\n".join(f"{nick}: pass{i}" for i, nick in enumerate(self.reg_names(31)))
+        with patch.object(rakbot, "launch", side_effect=self.fake_launch) as launch:
+            await self.button("mode:slava_reg")
+            await self.write("80.66.82.19:7030")
+            await self.write(text)
+            self.assertEqual(self.data["step"], "slava_reg_list")
+            self.assertNotIn("launch_task", self.ctx.bot_data)
+            launch.assert_not_called()
+        self.assertIn("не больше 30", str(self.chat.send_message.call_args))
 
     def test_no_random_generation_in_slava_reg(self):
         source = Path(main.__file__).read_text(encoding="utf-8")

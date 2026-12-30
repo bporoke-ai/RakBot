@@ -1712,7 +1712,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await show_screen(update, "🤖 Bbot\n\nВыберите раздел:\n"
                               "👤 Аккаунты — вход и новые аккаунты\n"
                               "👴 Квесты Дяди Славы — новые аккаунты волнами по 5 после сюжета\n"
-                              "🔑 SLAVA REG — список своих аккаунтов одним сообщением: Name_Surname: пароль\n"
+                              "🔑 SLAVA REG — до 30 своих аккаунтов одним сообщением: Name_Surname: пароль, партиями по 5\n"
                               "🧪 Тесты — проверочные запуски\n"
                               "Промо-М67 — награды по промокоду за одну партию\n"
                               "♾ Безлимит — те же награды партиями по 5, пока не нажмёшь «Стоп»\n"
@@ -1722,6 +1722,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 def slava_limit():
     """Return the optional host cap; ``None`` means no fixed account limit."""
     return max_bots() if "BOT_MAX" in os.environ else None
+
+
+# SLAVA REG runs one pasted list of existing accounts: at most 30 nicks per
+# launch, launched in parties of 5 (30 nicks = 6 parties). The next party
+# starts only after every member of the previous one has confirmed the full
+# story chain and exited with code 0 (see STORY_WAVE_SIZE below).
+SLAVA_REG_MAX_ACCOUNTS = 30
+SLAVA_REG_WAVE_SIZE = 5
+
+
+def slava_reg_limit():
+    """Cap for one SLAVA REG run: 30 accounts, narrowed by a smaller BOT_MAX."""
+    return min(SLAVA_REG_MAX_ACCOUNTS, max_bots()) if "BOT_MAX" in os.environ else SLAVA_REG_MAX_ACCOUNTS
 
 
 def count_within_limit(count, limit):
@@ -1741,9 +1754,10 @@ async def begin_mode(update, context, mode):
         return
     if mode == "slava_reg":
         context.user_data.update(step="slava_reg_endpoint", mode=mode, accounts=[])
-        await show_screen(update, "🔑 SLAVA REG\nВведите IP:порт сервера, где уже есть ваши аккаунты.\n"
+        await show_screen(update, f"🔑 SLAVA REG\nВведите IP:порт сервера, где уже есть ваши аккаунты.\n"
                           "После входа бот определит спавн, подойдёт к Дяде Славе и начнёт сюжет. "
-                          "Аккаунты заходят волнами до 5 в порядке списка: следующая волна начнётся только "
+                          f"За один запуск даётся до {SLAVA_REG_MAX_ACCOUNTS} ников, они заходят партиями по "
+                          f"{SLAVA_REG_WAVE_SIZE} в порядке списка (30 ников — 6 партий): следующая партия начнётся только "
                           "после полной цепочки и завершения с кодом 0 каждого участника предыдущей.",
                           reply_markup=keyboard([[("↩ Отмена", "menu")]]))
         return
@@ -1925,7 +1939,7 @@ async def receive_slava_reg(update, context, value, raw):
     """SLAVA REG: IP:port, then one message with «Name_Surname: пароль» per existing account."""
     data = context.user_data
     back = keyboard([[("↩ Отмена", "menu")]])
-    limit = slava_limit()
+    limit = slava_reg_limit()
     if data["step"] == "slava_reg_endpoint":
         try:
             ip, port = parse_server_endpoint(value)
@@ -1941,11 +1955,12 @@ async def receive_slava_reg(update, context, value, raw):
                               reply_markup=back)
             return
         data.update(ip=ip, port=port, step="slava_reg_list", accounts=[])
-        limit_hint = f"Можно до {limit} аккаунтов." if limit is not None else "Фиксированного лимита на число аккаунтов нет."
+        parties = (limit + SLAVA_REG_WAVE_SIZE - 1) // SLAVA_REG_WAVE_SIZE
         await show_screen(update, f"🔑 SLAVA REG · сервер {ip}:{port}\n"
                           f"Отправьте список аккаунтов одним сообщением, по одному в строке:\n"
                           f"Name_Surname: пароль\n"
-                          f"{limit_hint} Боты зайдут волнами до 5 в порядке списка: следующая волна начнётся "
+                          f"Можно до {limit} аккаунтов за запуск. Боты зайдут партиями по {SLAVA_REG_WAVE_SIZE} "
+                          f"в порядке списка ({limit} ников — {parties} партий): следующая партия начнётся "
                           f"только после полной цепочки и завершения с кодом 0 каждого участника предыдущей.", reply_markup=back)
         return
     # The list contains passwords: remove the message whatever the outcome.
@@ -2143,7 +2158,7 @@ async def launch_accounts(update, context):
     promo_batch = data["mode"] in ("promo", "unlimited")
     if (tutorial or promo_batch) and update.effective_chat.type != "private":
         return
-    limit = slava_limit() if tutorial else (promo_batch_limit() if promo_batch else max_bots())
+    limit = slava_reg_limit() if slava_reg else (slava_limit() if tutorial else (promo_batch_limit() if promo_batch else max_bots()))
     if unlimited and data["count"] != limit:
         data["count"] = limit
     if (running(context) or not count_within_limit(data["count"], limit)
@@ -2185,8 +2200,10 @@ async def launch_accounts(update, context):
     )
     if slava_reg:
         names = "\n".join(f"{i}. {nick}" for i, (nick, _) in enumerate(accounts, 1))
-        message = (f"🔑 SLAVA REG · {ip}:{port}\nВ очереди {count} существующих аккаунтов\n"
-                   "Заходят волнами до 5; следующая волна ждёт полную цепочку и завершение с кодом 0 каждого участника\n"
+        parties = (count + SLAVA_REG_WAVE_SIZE - 1) // SLAVA_REG_WAVE_SIZE
+        message = (f"🔑 SLAVA REG · {ip}:{port}\nВ очереди {count} существующих аккаунтов — "
+                   f"партиями по {SLAVA_REG_WAVE_SIZE} ({parties} партий)\n"
+                   "Следующая партия ждёт полную цепочку и завершение с кодом 0 каждого участника предыдущей\n"
                    f"{names}")
     elif tutorial:
         names = "\n".join(f"{i}. {nick}" for i, (nick, _) in enumerate(accounts, 1))
@@ -2753,7 +2770,7 @@ CBT2_WAVE_STAGGER_SEC = 0.025
 CBT2_WAVE_MAX_BACKOFF_SEC = 10.0
 CBT2_TRANSIENT_RETRY_LIMIT = 3
 STORY_NICK_RETRY_LIMIT = 3
-STORY_WAVE_SIZE = 5
+STORY_WAVE_SIZE = SLAVA_REG_WAVE_SIZE  # parties of 5; SLAVA REG: 30 nicks = 6 parties
 LAUNCH_TERMINAL_STATES = (
     "timeout", "closed", "error", "registration_required", "nickname_taken",
     "connection_failed", "disconnected", "stopped", "handshake_timeout",
@@ -3386,7 +3403,10 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
     sequential_finish = bool(sequential_finish)
     shared["story_wave_mode"] = story_waves
     launch_options = {"auto_upgrade": False, "skip_prologue": False} if promo_batch else {}
-    story_limit = slava_limit()
+    # SLAVA REG (tutorial + existing accounts) is capped at 30 nicks per run,
+    # in parties of STORY_WAVE_SIZE == 5; the new-account story mode keeps
+    # the optional BOT_MAX-only cap from slava_limit().
+    story_limit = slava_reg_limit() if (tutorial and mode == "existing") else slava_limit()
     if tutorial and (not accounts or not count_within_limit(len(accounts), story_limit)):
         raise ValueError("Invalid tutorial batch size")
     entries = shared["bots"]
