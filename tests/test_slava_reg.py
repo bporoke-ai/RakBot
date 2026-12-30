@@ -1,9 +1,4 @@
-"""Offline checks for SLAVA REG: IP:port, then one list «Name_Surname: пароль» (1-30).
-
-Accounts run in waves of five.  The next wave starts only after every account
-in the current wave has completed the quest.  No Telegram traffic or game
-connections are used: the launcher, state reads and proxy picks are patched.
-"""
+"""Offline checks for SLAVA REG and its strictly ordered existing accounts."""
 import asyncio
 import os
 import pathlib
@@ -23,10 +18,11 @@ LIST = "Ivan_Petrov: first-pass\nOleg_Smirnov: second-pass"
 
 
 class FakeProc:
-    """Alive for `alive_polls` checks, then exits. Records the exit in the shared log."""
+    """Alive for a few polls, then exits and records the exit in the shared log."""
 
     def __init__(self, nick, log, alive_polls=3):
         self.nick, self.log, self.left, self.exited = nick, log, alive_polls, False
+        self.status_snapshot = None
 
     def poll(self):
         if self.exited:
@@ -35,8 +31,10 @@ class FakeProc:
             self.left -= 1
             return None
         self.exited = True
-        if hasattr(self, "status_snapshot"):
+        if self.status_snapshot is not None and getattr(self, "complete_on_exit", True):
+            # This is an explicit worker confirmation, not merely process exit.
             self.status_snapshot["tutorial"] = "completed"
+            self.status_snapshot["story_progress"] = {"completed": True}
         self.log.append(("exit", self.nick))
         return 0
 
@@ -52,7 +50,7 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(main, "resource_snapshot", return_value=None))
         self.enterContext(patch.object(main, "pick_proxy", return_value={"address": None, "label": "своё IP"}))
         self.enterContext(patch.object(main, "bot_launch_gap_sec", return_value=0))
-        self.enterContext(patch.object(main, "STORY_WAVE_POLL_SEC", 0))
+        self.enterContext(patch.object(main, "SLAVA_REG_POLL_SEC", 0))
         self.ctx = SimpleNamespace(user_data={}, bot_data={}, args=[])
         self.progress = SimpleNamespace(text="start", edit_text=AsyncMock())
         self.chat = SimpleNamespace(type="private", send_message=AsyncMock(return_value=self.progress))
@@ -63,11 +61,12 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
         self.log = []
         self.procs = {}
         self.alive_polls = 3
+        self.complete_on_exit = True
 
     def fake_launch(self, ip, port, nick, mode, password, proxy, tutorial, **kwargs):
         self.log.append(("launch", nick, mode, password, tutorial))
         proc = FakeProc(nick, self.log, self.alive_polls)
-        proc.state_snapshot = {"state": "authenticated", "in_world": True}
+        proc.complete_on_exit = self.complete_on_exit
         proc.status_snapshot = {"state": "authenticated", "in_world": True, "tutorial": "running"}
         self.procs[nick] = proc
         return proc, rakbot.DATA / f"{nick}.status.json"
@@ -106,7 +105,7 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
 
     def test_parse_accepts_colon_and_space_and_keeps_colons_in_password(self):
         pairs, error = main.parse_slava_reg_list(
-            "Ivan_Petrov: first-pass\n\nOleg_Smirnov second:pass\nPavel_Ivanov:  a:b c  \n", 5)
+            "Ivan_Petrov: first-pass\n\nOleg_Smirnov second:pass\nPavel_Ivanov:  a:b c  \n", None)
         self.assertIsNone(error)
         self.assertEqual(pairs, [("Ivan_Petrov", "first-pass"), ("Oleg_Smirnov", "second:pass"),
                                  ("Pavel_Ivanov", "a:b c")])
@@ -126,37 +125,43 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("secret", error)
             self.assertNotIn("s1", error)
 
-    async def test_list_is_deleted_and_accounts_start_together(self):
+    async def test_list_is_deleted_and_launch_is_sequential(self):
         await self.run_flow(LIST)
         self.assertEqual(self.update.message.delete.await_count, 1)  # only the list message
         launches = [item for item in self.log if item[0] == "launch"]
         self.assertEqual([(n, m, p, t) for _, n, m, p, t in launches],
                          [("Ivan_Petrov", "existing", "first-pass", True),
                           ("Oleg_Smirnov", "existing", "second-pass", True)])
-        # A small group is not serialized: both clients are started before
-        # either one is allowed to finish and release the queue.
+        # Each exit is preceded by an explicit completed story status in FakeProc.
         order = [item[:2] for item in self.log]
-        self.assertEqual(order[:2], [("launch", "Ivan_Petrov"), ("launch", "Oleg_Smirnov")])
+        self.assertEqual(order, [("launch", "Ivan_Petrov"), ("exit", "Ivan_Petrov"),
+                                 ("launch", "Oleg_Smirnov"), ("exit", "Oleg_Smirnov")])
         self.assertEqual(self.ctx.bot_data["batch_total"], 2)
         self.assertNotIn("first-pass", self.all_sent_text())
         self.assertNotIn("second-pass", self.all_sent_text())
 
-    async def test_stuck_wave_is_stopped_and_next_wave_is_blocked(self):
+    async def test_exit_without_confirmed_story_stops_queue(self):
+        self.complete_on_exit = False
+        await self.run_flow(LIST)
+        launched = [item[1] for item in self.log if item[0] == "launch"]
+        self.assertEqual(launched, ["Ivan_Petrov"])
+        self.assertNotIn("Oleg_Smirnov", self.procs)
+        self.assertTrue(self.ctx.bot_data["batch_queue_settled"])
+
+    async def test_stuck_account_stops_queue_without_starting_next(self):
         async def stop(entry):
             entry["process"].left = 0  # the terminated client exits on the next check
 
-        self.alive_polls = 10 ** 6  # a stuck quest client that never exits on its own
-        six = "\n".join(f"Test_{name}: pass{i}" for i, name in enumerate(
-            "Alpha Beta Gamma Delta Epsilon Zeta".split(), 1))
-        with (patch.object(main, "STORY_WAVE_TIMEOUT_SEC", 0),
+        self.alive_polls = 10 ** 6
+        self.complete_on_exit = False
+        with (patch.object(main, "SLAVA_REG_ACCOUNT_TIMEOUT_SEC", 0),
               patch.object(main, "stop_process", new_callable=AsyncMock, side_effect=stop) as stop_mock):
-            await self.run_flow(six)
-        # The whole current wave is stopped at its deadline.  The sixth
-        # account must not be released merely because the first five failed.
-        self.assertEqual(len(stop_mock.await_args_list), 5)
+            await self.run_flow(LIST)
+        self.assertEqual([c.args[0]["nick"] for c in stop_mock.await_args_list], ["Ivan_Petrov"])
         launched = [item[1] for item in self.log if item[0] == "launch"]
-        self.assertEqual(launched, ["Test_Alpha", "Test_Beta", "Test_Gamma", "Test_Delta", "Test_Epsilon"])
-        self.assertNotIn("Test_Zeta", self.procs)
+        self.assertEqual(launched, ["Ivan_Petrov"])
+        self.assertNotIn("Oleg_Smirnov", self.procs)
+        self.assertTrue(self.ctx.bot_data["batch_queue_settled"])
 
     async def test_invalid_list_never_launches_and_message_is_removed(self):
         with patch.object(rakbot, "launch", side_effect=self.fake_launch) as launch:
@@ -184,15 +189,12 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.data["step"], "slava_reg_list")
             self.assertNotIn("launch_task", self.ctx.bot_data)
 
-    async def test_thirty_is_the_maximum(self):
-        names = [f"Name{chr(65 + i // 26)}{chr(65 + i % 26)}" for i in range(31)]
-        text = "\n".join(f"Test_{name}: pass{i}" for i, name in enumerate(names))
+    def test_no_fixed_thirty_account_cap(self):
+        names = [f"Test_Name{chr(65 + i // 26)}{chr(65 + i % 26)}" for i in range(31)]
+        text = "\n".join(f"{nick}: pass{i}" for i, nick in enumerate(names))
         pairs, error = main.parse_slava_reg_list(text, main.slava_limit())
-        self.assertEqual(pairs, [])
-        self.assertIn("не больше 30", error)
-        pairs, error = main.parse_slava_reg_list("\n".join(text.splitlines()[:30]), main.slava_limit())
         self.assertIsNone(error)
-        self.assertEqual(len(pairs), 30)
+        self.assertEqual(len(pairs), 31)
 
     def test_no_random_generation_in_slava_reg(self):
         source = Path(main.__file__).read_text(encoding="utf-8")
