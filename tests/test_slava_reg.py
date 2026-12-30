@@ -1,4 +1,4 @@
-"""Offline checks for SLAVA REG and its strictly ordered existing accounts."""
+"""Offline checks for SLAVA REG and its five-account wave barrier."""
 import asyncio
 import os
 import pathlib
@@ -15,6 +15,8 @@ import rakbot  # noqa: E402
 
 SERVER = ("80.66.82.19", 7030)
 LIST = "Ivan_Petrov: first-pass\nOleg_Smirnov: second-pass"
+SIX_LIST = LIST + ("\nPavel_Ivanov: third-pass\nDelta_Test: fourth-pass"
+                   "\nEcho_Test: fifth-pass\nFoxtrot_Test: sixth-pass")
 
 
 class FakeProc:
@@ -127,27 +129,27 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("secret", error)
             self.assertNotIn("s1", error)
 
-    async def test_list_is_deleted_and_launch_is_sequential(self):
+    async def test_list_is_deleted_and_launch_is_wave(self):
         await self.run_flow(LIST)
         self.assertEqual(self.update.message.delete.await_count, 1)  # only the list message
         launches = [item for item in self.log if item[0] == "launch"]
         self.assertEqual([(n, m, p, t) for _, n, m, p, t in launches],
                          [("Ivan_Petrov", "existing", "first-pass", True),
                           ("Oleg_Smirnov", "existing", "second-pass", True)])
-        # Each exit is preceded by an explicit full-chain status in FakeProc.
+        # Both members of the first wave are launched before either exit.
         order = [item[:2] for item in self.log]
-        self.assertEqual(order, [("launch", "Ivan_Petrov"), ("exit", "Ivan_Petrov"),
-                                 ("launch", "Oleg_Smirnov"), ("exit", "Oleg_Smirnov")])
+        self.assertEqual(order[:2], [("launch", "Ivan_Petrov"), ("launch", "Oleg_Smirnov")])
+        self.assertEqual(set(order[2:]), {("exit", "Ivan_Petrov"), ("exit", "Oleg_Smirnov")})
         self.assertEqual(self.ctx.bot_data["batch_total"], 2)
         self.assertNotIn("first-pass", self.all_sent_text())
         self.assertNotIn("second-pass", self.all_sent_text())
 
     async def test_exit_without_confirmed_story_stops_queue(self):
         self.complete_on_exit = False
-        await self.run_flow(LIST)
+        await self.run_flow(SIX_LIST)
         launched = [item[1] for item in self.log if item[0] == "launch"]
-        self.assertEqual(launched, ["Ivan_Petrov"])
-        self.assertNotIn("Oleg_Smirnov", self.procs)
+        self.assertEqual(launched, ["Ivan_Petrov", "Oleg_Smirnov", "Pavel_Ivanov", "Delta_Test", "Echo_Test"])
+        self.assertNotIn("Foxtrot_Test", self.procs)
         self.assertTrue(self.ctx.bot_data["batch_queue_settled"])
 
     async def test_stuck_account_stops_queue_without_starting_next(self):
@@ -158,11 +160,13 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
         self.complete_on_exit = False
         with (patch.object(main, "SLAVA_REG_ACCOUNT_TIMEOUT_SEC", 0),
               patch.object(main, "stop_process", new_callable=AsyncMock, side_effect=stop) as stop_mock):
-            await self.run_flow(LIST)
-        self.assertEqual([c.args[0]["nick"] for c in stop_mock.await_args_list], ["Ivan_Petrov"])
+            await self.run_flow(SIX_LIST)
+        stopped = {c.args[0]["nick"] for c in stop_mock.await_args_list}
+        self.assertTrue(stopped)
+        self.assertTrue(stopped <= {"Ivan_Petrov", "Oleg_Smirnov", "Pavel_Ivanov", "Delta_Test", "Echo_Test"})
         launched = [item[1] for item in self.log if item[0] == "launch"]
-        self.assertEqual(launched, ["Ivan_Petrov"])
-        self.assertNotIn("Oleg_Smirnov", self.procs)
+        self.assertEqual(launched, ["Ivan_Petrov", "Oleg_Smirnov", "Pavel_Ivanov", "Delta_Test", "Echo_Test"])
+        self.assertNotIn("Foxtrot_Test", self.procs)
         self.assertTrue(self.ctx.bot_data["batch_queue_settled"])
 
     async def test_invalid_list_never_launches_and_message_is_removed(self):

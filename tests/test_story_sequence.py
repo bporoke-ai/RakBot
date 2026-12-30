@@ -1,4 +1,4 @@
-"""Offline regression tests for strictly sequential Uncle Slav story accounts."""
+"""Offline regressions for the explicit sequential Story compatibility mode."""
 import asyncio
 import json
 import os
@@ -99,7 +99,8 @@ class StorySequenceTests(unittest.IsolatedAsyncioTestCase):
         accounts = [(f"Bot{i}_Test", f"pass{i}") for i in range(1, count + 1)]
         shared = {"bots": {}, "stop_launch": False, "batch_total": count, "batch_attempted": 0}
         task = asyncio.create_task(
-            main.run_batch(shared, accounts, "80.66.82.51", 5125, "existing", self.progress, True)
+            main.run_batch(shared, accounts, "80.66.82.51", 5125, "existing", self.progress, True,
+                           sequential_finish=True)
         )
         return shared, task
 
