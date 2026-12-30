@@ -27,6 +27,7 @@
 - [autopumping/](autopumping/) — автопрокачка ЗБТ, переводы и локальный отчёт по наградам. Отчёт запускается через `python -m autopumping.legendary_report`.
 - [proxies/](proxies/) — списки прокси, поиск и проверка.
 - [assets/](assets/) — справочный архив интерфейсов клиента.
+- [rip_quest/](rip_quest/) — перенесённый архив `rip_quest (1).zip` из rakbbot: relay BlackRussia-Bypass и клиент RakSAMP (C++). Пост-сюжетная цепочка «дядя Слава рек» (`slava/post_story.py`) запускается после выплаты этапа 30 и работает только на Windows. Подробности — в [rip_quest/README.md](rip_quest/README.md).
 - [tests/](tests/) — общие тесты. Тесты автопрокачки лежат в [autopumping/tests/](autopumping/tests/) и запускаются через `python -B -m unittest discover -s autopumping/tests -t .`.
 - `main.py` и `rakbot.py` в корне — точки запуска Telegram-бота и клиентского процесса. Общие модули и локальные данные `.bbot/` используют прежние пути.
 

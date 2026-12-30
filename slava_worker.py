@@ -26,6 +26,7 @@ from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFAC
 from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
 from story_mine_adapter import MineAdapter
 from slava_routes import APPROACH_TASK, ARRIVAL, SpawnApproach
+from slava.post_story import dyadya_slava_rek
 from tutorial import (SLAVA_TASKS, normalize, npc_answer, walk_target,
                       slava_map_target, slava_interaction_ready, is_slava_label, KIOSK_TASK)
 
@@ -1041,6 +1042,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
             note("Соединение закрыто")
 
     bot = None
+    post_story_due = False
 
     def stop(signum=None, frame=None):
         nonlocal stopping
@@ -2225,6 +2227,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                             pickup_scan = {"state": "error", "error": type(exc).__name__}
                 if archive and archive.verified_reward():
                     tutorial_trace.append("Дядя Слава · сервер подтвердил выплату 20 000 ₽, завершаю работу")
+                    post_story_due = True
                     report("stopped")
                     return 0
                 report(auth_state)
@@ -2268,6 +2271,13 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                     transport.stop_return(bot.api)
             finally:
                 bot.close()
+        if post_story_due:
+            # Сюжет завершён и сессия закрыта: дальше работает пост-сюжетная цепочка.
+            try:
+                dyadya_slava_rek(nick=account["nick"], password=account["password"],
+                                 host=str(account["ip"]), port=int(account["port"]), proxy=proxy, log=note)
+            except Exception as exc:
+                note(f"[POST] дядя Слава рек: ошибка {type(exc).__name__}")
 
 
 if __name__ == "__main__":
