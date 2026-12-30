@@ -1,4 +1,4 @@
-"""Offline regressions for parallel five-account Story waves."""
+"""Offline regressions for the revolving five-account Story pool (SLAVA REG)."""
 import asyncio
 import json
 import os
@@ -120,31 +120,35 @@ class StoryWaveTests(unittest.IsolatedAsyncioTestCase):
         proc.returncode = returncode
         proc.state_snapshot = {"state": "stopped"}
 
-    async def test_next_wave_waits_for_all_five_full_chain_and_clean_exit(self):
+    async def test_replacement_launches_as_each_bot_finishes(self):
         shared, task = self.start(6)
         await self.wait_until(lambda: len(self.launched()) == 5)
         await asyncio.sleep(0.05)
         self.assertEqual(self.launched(), [f"Bot{i}_Test" for i in range(1, 6)])
 
-        # The intro reward is not enough to release the wave.
+        # The intro reward is not a completion: no replacement yet.
         self.complete("Bot1_Test", kind="intro")
         await asyncio.sleep(0.05)
         self.assertEqual(len(self.launched()), 5)
 
-        # Full chain is not enough while a process is still alive.
-        for i in range(1, 6):
-            self.complete(f"Bot{i}_Test")
+        # A full chain alone is not a completion while the client is alive.
+        self.complete("Bot1_Test")
         await asyncio.sleep(0.05)
         self.assertEqual(len(self.launched()), 5)
-        self.assertTrue(all(self.procs[f"Bot{i}_Test"].alive for i in range(1, 6)))
+        self.assertTrue(self.procs["Bot1_Test"].alive)
 
-        for i in range(1, 5):
-            self.finish(f"Bot{i}_Test")
-        await asyncio.sleep(0.05)
-        self.assertEqual(len(self.launched()), 5, "one live member must hold the barrier")
-
-        self.finish("Bot5_Test")
+        # Clean exit after the full chain: the next account enters immediately,
+        # while the other four are still on the server.
+        self.finish("Bot1_Test")
         await self.wait_until(lambda: len(self.launched()) == 6)
+        self.assertIn("Bot6_Test", self.launched())
+        self.assertTrue(all(self.procs[f"Bot{i}_Test"].alive for i in range(2, 6)),
+                        "replacement must not wait for the rest of the pool")
+
+        # Finish the remaining members one by one.
+        for i in range(2, 6):
+            self.complete(f"Bot{i}_Test")
+            self.finish(f"Bot{i}_Test")
         self.complete("Bot6_Test")
         self.finish("Bot6_Test")
         result = await asyncio.wait_for(task, 2)
@@ -164,7 +168,7 @@ class StoryWaveTests(unittest.IsolatedAsyncioTestCase):
         for payload in payloads:
             self.assertEqual(set(payload), {"ip", "port", "nick", "password"})
 
-    async def test_failed_member_never_releases_next_wave(self):
+    async def test_failed_member_stops_queue(self):
         shared, task = self.start(6)
         await self.wait_until(lambda: len(self.launched()) == 5)
         self.finish("Bot1_Test", returncode=1)
@@ -176,7 +180,7 @@ class StoryWaveTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(shared["batch_queue_settled"])
         self.assertTrue(all(not self.procs[f"Bot{i}_Test"].alive for i in range(1, 6)))
 
-    async def test_clean_exit_without_full_chain_never_releases_next_wave(self):
+    async def test_clean_exit_without_chain_stops_queue(self):
         shared, task = self.start(6)
         await self.wait_until(lambda: len(self.launched()) == 5)
         for i in range(1, 6):
