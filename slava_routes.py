@@ -6,9 +6,10 @@ numbers, never server spawn IDs. Only the worker loop calls SpawnApproach.
 """
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from story_gps import point
+from stations import STATIONS, station_at
+from story_gps import point, route_snapshot
 
 APPROACH_TASK = "подойти к дяде славе"
 ARRIVAL = 0.35
@@ -22,6 +23,7 @@ class SpawnRoute:
     clip: str
     spawn: tuple
     steps: tuple
+    heading: float | None = None
 
     @property
     def goal(self):
@@ -67,6 +69,24 @@ ALTERNATE_SPAWN = SpawnRoute(3, "1000164969.mp4", (-2432.52, 191.57, 26.13), (
 ))
 
 
+# Existing characters meet Slava before the training HUD appears. Keep the
+# original training routes intact and share their recorded intermediate steps.
+REG_ROUTES = (
+    replace(ROUTES[0], steps=(*ROUTES[0].steps[:-1], (-2169.75, 1549.91, 9.88)), heading=158.48),
+    replace(ROUTES[1], steps=(*ROUTES[1].steps[:-1], (1795.52, 2526.45, 14.54), ROUTES[1].goal),
+            heading=36.86),
+    replace(ROUTES[2], steps=((-2427.05, 188.30, 26.13),), heading=93.91),
+    SpawnRoute(4, "1000163730.mp4", (2742.67, -2445.37, 21.81), (
+        (2744.92, -2444.47, 21.81), (2747.75, -2443.20, 21.81),
+        (2749.16, -2442.65, 21.81),
+    ), heading=263.38),
+    # At the waterfront the player takes one more step after the stairs,
+    # turns and presses the interaction button beside the table (00:08.6).
+    replace(ROUTES[4], steps=(*ROUTES[4].steps, (-2684.33, 1989.00, 9.99)), heading=78.90),
+    replace(ROUTES[5], heading=63.13),
+)
+
+
 def segment_projection(p, start, end):
     delta = [b - a for a, b in zip(start, end)]
     projection = sum((x - a) * d for x, a, d in zip(p, start, delta))
@@ -79,7 +99,7 @@ def segment_distance(p, start, end):
     return math.dist(p, segment_projection(p, start, end))
 
 
-def locate(position):
+def locate(position, *, routes=ROUTES):
     """Match one local path in 3D, including a late task midway along it."""
     pos = point(position)
     if pos is None:
@@ -87,7 +107,7 @@ def locate(position):
     if math.dist(pos, ALTERNATE_SPAWN.spawn) < 2.0:
         return ALTERNATE_SPAWN, 0
     matches = []
-    for route in ROUTES:
+    for route in routes:
         distance = math.dist(pos, route.spawn)
         if distance > 30:
             continue
@@ -100,11 +120,32 @@ def locate(position):
     return matches[0] if len(matches) == 1 else None
 
 
+def locate_reg(position):
+    """Prefer a clip, then join its start from the station's other landing."""
+    pos = point(position)
+    if pos is None:
+        return None
+    match = locate(pos, routes=REG_ROUTES)
+    if match:
+        return match
+    # The station reporting radius is 500 m. Only use the immediate spawn
+    # area on the same floor, and don't cut across the waterfront railing.
+    station = station_at(pos, radius=3)
+    if station:
+        anchor = STATIONS[station]
+        for route in REG_ROUTES:
+            if station_at(route.spawn, radius=15) == station and abs(pos[2] - route.spawn[2]) <= 1.25:
+                return replace(route, spawn=anchor, steps=(route.spawn, *route.steps)), 0
+    return None
+
+
 class SpawnApproach:
     """One movement at a time. Never cancel a manual or another stage's move."""
 
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, *, slava_reg=False):
         self.clock = clock
+        self.slava_reg = slava_reg
+        self.locate = locate_reg if slava_reg else locate
         self._reset(None)
 
     def _reset(self, spawn):
@@ -113,6 +154,7 @@ class SpawnApproach:
         self.index = 0
         self.move_id = None
         self.retries = 0
+        self.interactions = 0
         self.retry_at = 0.0
         self.manual = self.failed = False
         self.ready = False
@@ -127,13 +169,35 @@ class SpawnApproach:
     def goal(self):
         return self.route.goal if self.arrived else None
 
+    def snapshot(self, position):
+        if self.route is not None:
+            return route_snapshot("spawn.walk", self.route.steps, self.index, self.route.goal, position)
+
+    def transferred(self, position):
+        """A new landing can also be at the same station after a cutscene."""
+        route = self.route
+        if route is None or point(position) is None:
+            return False
+        distance = math.dist(position, route.goal)
+        if distance > 30 or (self.slava_reg and self.arrived and distance > 1.5):
+            return self.locate(position) is not None
+        return False
+
     def _stop(self, api):
         if self.move_id is not None:
             api.StopMoveToCoord(movement_id=self.move_id)
             self.move_id = None
 
+    @property
+    def prefix(self):
+        if not self.route:
+            return ""
+        if self.slava_reg:
+            return f"{station_at(self.route.spawn)} · "
+        return f"Спавн {self.route.number} · "
+
     def _report(self, message):
-        self.status = f"Спавн {self.route.number} · {message}" if self.route else message
+        self.status = self.prefix + message
 
     def _retry(self, api, reason, now):
         self._stop(api)
@@ -178,10 +242,10 @@ class SpawnApproach:
             self._report(pause or "Жду выхода из транспорта")
             return
         if self.route is None:
-            match = locate(pos)
+            match = self.locate(pos)
             if not match:
                 self.allow_fallback = True
-                self.status = None
+                self.status = "Спавн не распознан, жду координаты" if self.slava_reg else None
                 return
             self.route, self.index = match
         if self.arrived:

@@ -28,25 +28,22 @@ WALK_TASKS = SLAVA_TASKS | {
 }
 
 
-def npc_answer(task, name, choices):
-    if not normalize(task) and normalize(name) == "дядя слава":
-        if not isinstance(choices, (tuple, list)) or len(choices) != 2:
-            return None
-        if not all(isinstance(c, dict) and type(c.get("key")) is int and c["key"] >= 0 for c in choices):
-            return None
-        if choices[0]["key"] == choices[1]["key"]:
-            return None
-        buttons = {normalize(c.get("text")): c["key"] for c in choices}
-        if "отказаться" in buttons:
+def npc_answer(task, name, choices, *, slava_reg=False):
+    task, name = normalize(task), normalize(name)
+    # SLAVA REG can receive the first objective before the two-button
+    # greeting. The server chooses button IDs and may reverse their order.
+    if not isinstance(choices, (tuple, list)) or len(choices) not in (1, 2):
+        return None
+    if not all(isinstance(c, dict) and type(c.get("key")) is int and c["key"] >= 0 for c in choices):
+        return None
+    meeting = slava_reg and task in ("", APPROACH_TASK) and name in ("дядя слава", "дядя слава | обучение")
+    buttons = {normalize(c.get("text")): c["key"] for c in choices}
+    if len(choices) == 1:
+        if meeting or (task in SLAVA_TASKS and name == "дядя слава | обучение"):
+            return buttons.get("хорошо")
+    elif meeting or (not task and name == "дядя слава"):
+        if "отказаться" in buttons and choices[0]["key"] != choices[1]["key"]:
             return next((buttons[s] for s in ("продолжить", "согласиться") if s in buttons), None)
-        return None
-    if normalize(task) not in SLAVA_TASKS or normalize(name) != "дядя слава | обучение":
-        return None
-    if not isinstance(choices, (list, tuple)) or len(choices) != 1:
-        return None
-    button = choices[0]
-    if isinstance(button, dict) and normalize(button.get("text")) == "хорошо" and type(button.get("key")) is int and button["key"] >= 0:
-        return button["key"]
     return None
 
 
