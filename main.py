@@ -3277,47 +3277,101 @@ def batch_launch_concurrency(ip, port, mode, *, batched=False):
     return 1
 
 
-async def send_story_batch_report(progress, entries, ip, port):
+def _story_account_document(entry, ip, port):
+    """Build the same small, credential-only profile as the legacy receipt.
+
+    ``device_seed`` and unrelated local diagnostics are deliberately not
+    exported.  The endpoint is checked when the profile contains it; the
+    launch arguments are a safe fallback for in-process handles that only
+    keep a nick/password snapshot.
+    """
+    account = read_bot_account(entry)
+    nick = entry.get("nick")
+    password = account.get("password")
+    if account.get("nick") != nick or not isinstance(password, str) or not password:
+        return None
+    if account.get("ip") not in (None, ip) or account.get("port") not in (None, port):
+        return None
+    return {"ip": ip, "port": port, "nick": nick, "password": password}
+
+
+async def send_story_account_report(progress, entry, ip, port):
+    """Send one completed account's profile, never a batch reward report."""
+    if entry.get("account_delivery") == "failed":
+        # The request may already have reached Telegram; never blindly retry it.
+        return False
     if getattr(getattr(progress, "chat", None), "type", None) != "private":
-        return
-    accounts = []
+        entry["account_delivery"] = "invalid"
+        return False
+    if entry.get("account_delivery") == "sent":
+        return True
+    account = _story_account_document(entry, ip, port)
+    if account is None:
+        entry["account_delivery"] = "invalid"
+        logging.getLogger(__name__).warning("Story account profile is missing or does not match the launch")
+        return False
+    payload = json.dumps(account, ensure_ascii=False, indent=2).encode("utf-8")
+    try:
+        await progress.reply_document(
+            document=BytesIO(payload), filename="account.json",
+            caption=(f"Дядя Слава · {entry['nick']} · {ip}:{port}\n"
+                     "Файл account.json содержит пароль. Храните его в тайне."),
+            protect_content=True,
+        )
+    except Exception as exc:
+        # A failed request may already have reached Telegram.  Do not retry
+        # blindly or log the profile/password.
+        entry["account_delivery"] = "failed"
+        logging.getLogger(__name__).warning("Story account delivery failed: %s", type(exc).__name__)
+        return False
+    entry["account_delivery"] = "sent"
+    return True
+
+
+def story_account_delivery_ready(entry):
+    """Do not publish credentials from the batch fallback before a clean exit.
+
+    Snapshot-only callers without a process handle retain the old test/API
+    behaviour.  Real worker handles expose ``poll``; a live or failed process
+    must not be treated as a completed server session.
+    """
+    poll = getattr(entry.get("process"), "poll", None)
+    if not callable(poll):
+        return True
+    try:
+        return poll() == 0
+    except Exception:
+        return False
+
+
+async def send_story_batch_report(progress, entries, ip, port):
+    """Compatibility wrapper: deliver individual files, never slava_completed.json."""
     seen = set()
     for entry in entries.values():
-        reward = read_status(entry).get("story_reward")
-        nick = entry["nick"]
-        if not reward or nick.casefold() in seen:
+        nick = str(entry.get("nick") or "")
+        key = nick.casefold()
+        if key in seen or entry.get("account_delivery") in {"sent", "failed"}:
             continue
-        account = read_bot_account(entry)
-        password = account.get("password")
-        if account.get("nick") != nick or not isinstance(password, str) or not password:
-            continue
-        seen.add(nick.casefold())
-        accounts.append({"ip": ip, "port": port, "nick": nick, "password": password, **reward})
-    document = BytesIO(json.dumps(accounts, ensure_ascii=False, indent=2).encode("utf-8"))
-    try:
-        await progress.reply_document(document=document, filename="slava_completed.json",
-                                      caption=f"Дядя Слава · завершено аккаунтов: {len(accounts)}",
-                                      protect_content=True)
-    except TelegramError as exc:
-        logging.getLogger(__name__).error("Slava report delivery failed: %s", type(exc).__name__)
+        if story_account_completed(entry) and story_account_delivery_ready(entry):
+            seen.add(key)
+            await send_story_account_report(progress, entry, ip, port)
 
 
 def story_account_completed(entry):
-    """Return true only for an explicit worker confirmation of quest completion.
+    """Return true only for confirmation of the *full* post-story chain.
 
-    Process exit, ``authenticated`` and ``in_world`` are connection states, not
-    proof that the storyline finished.  The worker publishes completion in its
-    tutorial status, story progress, or verified story reward.
+    The 20 000₽ Uncle Slav gift, ``authenticated``, ``in_world`` and an
+    ordinary process exit are not sufficient.  The source worker publishes a
+    separate ``story_chain`` snapshot after the bank/skin/shop/reward/case/
+    vehicle operations have all been acknowledged.
     """
     if entry.get("story_completed"):
         return True
     details = read_status(entry) or {}
-    progress = details.get("story_progress")
-    reward = details.get("story_reward")
+    chain = details.get("story_chain")
     completed = (
-        details.get("tutorial") == "completed"
-        or (isinstance(reward, dict) and bool(reward))
-        or (isinstance(progress, dict) and progress.get("completed") is True)
+        details.get("story_chain_completed") is True
+        or (isinstance(chain, dict) and chain.get("completed") is True)
     )
     if completed:
         entry["story_completed"] = True
@@ -3397,14 +3451,23 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
             # status in the same transition that makes poll() return an exit code.
             returncode = entry["process"].poll()
             if story_account_completed(entry):
-                entry["stop_requested"] = True
                 if returncode is None:
-                    try:
-                        await stop_process(entry)
-                    except Exception as exc:
-                        logging.getLogger(__name__).warning("Failed to stop completed story client: %s", type(exc).__name__)
-                        await publish(f"Очередь остановлена: не удалось завершить клиент {number} — {nick}.", force=True)
-                        return False
+                    # The worker has confirmed the chain but is still closing
+                    # its socket.  Never kill it here: the next account must
+                    # wait for the real process exit and the final status.
+                    await publish(f"Аккаунт {number} — {nick} завершает постсюжетную цепочку; ждём выход клиента.",
+                                  force=False)
+                    await asyncio.sleep(SLAVA_REG_POLL_SEC)
+                    continue
+                if returncode != 0:
+                    await publish(f"Очередь остановлена: клиент {number} — {nick} завершился с ошибкой "
+                                  f"({returncode}) после подтверждения цепочки.", force=True)
+                    return False
+                entry["stop_requested"] = True
+                delivered = await send_story_account_report(progress, entry, ip, port)
+                if not delivered and entry.get("account_delivery") != "sent":
+                    await publish(f"Аккаунт {number} — {nick}: account.json не отправлен; "
+                                  "файл профиля сохранён на хостинге.", force=True)
                 return True
             details = read_status(entry) or {}
             if returncode is not None:

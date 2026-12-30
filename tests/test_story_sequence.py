@@ -1,5 +1,6 @@
 """Offline regression tests for strictly sequential Uncle Slav story accounts."""
 import asyncio
+import json
 import os
 from pathlib import Path
 import sys
@@ -34,6 +35,8 @@ class Progress:
     def __init__(self):
         self.text = "start"
         self.edits = []
+        self.chat = SimpleNamespace(type="private")
+        self.reply_document = AsyncMock()
 
     async def edit_text(self, text):
         self.text = text
@@ -56,10 +59,12 @@ class StorySequenceTests(unittest.IsolatedAsyncioTestCase):
         self.launches = []
         self.events = []
         self.procs = {}
+        self.progress = Progress()
         self.lock = threading.Lock()
 
         def launch(ip, port, nick, mode, password, proxy, tutorial, **kwargs):
             proc = SequenceProc(nick)
+            proc.account_snapshot = {"ip": ip, "port": port, "nick": nick, "password": password}
             with self.lock:
                 self.launches.append(nick)
                 self.events.append(("launch", nick))
@@ -94,11 +99,12 @@ class StorySequenceTests(unittest.IsolatedAsyncioTestCase):
         accounts = [(f"Bot{i}_Test", f"pass{i}") for i in range(1, count + 1)]
         shared = {"bots": {}, "stop_launch": False, "batch_total": count, "batch_attempted": 0}
         task = asyncio.create_task(
-            main.run_batch(shared, accounts, "80.66.82.51", 5125, "existing", Progress(), True)
+            main.run_batch(shared, accounts, "80.66.82.51", 5125, "existing", self.progress, True)
         )
         return shared, task
 
-    def complete(self, nick, kind="tutorial"):
+    def complete(self, nick, kind="chain"):
+        """Publish either the intro markers or the explicit full-chain marker."""
         proc = self.procs[nick]
         if kind == "tutorial":
             proc.status_snapshot["tutorial"] = "completed"
@@ -106,10 +112,19 @@ class StorySequenceTests(unittest.IsolatedAsyncioTestCase):
             proc.status_snapshot["story_progress"] = {"completed": True}
         elif kind == "reward":
             proc.status_snapshot["story_reward"] = {"amount": 20000}
+        elif kind == "chain":
+            proc.status_snapshot["story_chain"] = {"completed": True, "completed_at": 123.0}
+            proc.status_snapshot["story_chain_completed"] = True
+            proc.status_snapshot["tutorial"] = "completed"
         else:
             raise ValueError(kind)
 
-    async def test_next_nick_waits_for_confirmed_story_completion(self):
+    def finish(self, nick):
+        """Exit only after the worker has published its final status."""
+        self.procs[nick].alive = False
+        self.procs[nick].returncode = 0
+
+    async def test_next_nick_waits_for_full_chain_and_actual_process_exit(self):
         shared, task = self.start(3)
         await self.wait_until(lambda: len(self.launched()) == 1)
         await self.wait_until(lambda: shared["bots"].get(1, {}).get("entered") is True)
@@ -117,30 +132,49 @@ class StorySequenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.launched(), ["Bot1_Test"])
         self.assertTrue(self.procs["Bot1_Test"].alive)
 
-        # Confirmation while the client is still alive is sufficient.  The
-        # runner stops that client, then releases the next nick in list order.
+        # Intro/reward markers are deliberately not a full-chain confirmation.
         self.complete("Bot1_Test", kind="progress")
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.launched(), ["Bot1_Test"])
+
+        # The full chain can be confirmed while the socket is still closing,
+        # but the next account must wait for the real process exit.
+        self.complete("Bot1_Test", kind="chain")
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.launched(), ["Bot1_Test"])
+        self.assertTrue(self.procs["Bot1_Test"].alive)
+        self.assertNotIn(("stop", "Bot1_Test"), self.events_list())
+        self.finish("Bot1_Test")
         await self.wait_until(lambda: len(self.launched()) == 2)
         self.assertEqual(self.launched(), ["Bot1_Test", "Bot2_Test"])
         self.assertFalse(self.procs["Bot1_Test"].alive)
-        self.assertLess(self.events_list().index(("stop", "Bot1_Test")),
-                        self.events_list().index(("launch", "Bot2_Test")))
 
-        self.complete("Bot2_Test", kind="reward")
+        self.complete("Bot2_Test", kind="chain")
+        self.finish("Bot2_Test")
         await self.wait_until(lambda: len(self.launched()) == 3)
-        self.complete("Bot3_Test")
+        self.complete("Bot3_Test", kind="chain")
+        self.finish("Bot3_Test")
         await asyncio.wait_for(task, 2)
         self.assertEqual(self.launched(), ["Bot1_Test", "Bot2_Test", "Bot3_Test"])
         self.assertEqual(shared["batch_total"], 3)
+        documents = [call.kwargs for call in self.progress.reply_document.await_args_list]
+        self.assertEqual(len(documents), 3)
+        self.assertEqual([item["filename"] for item in documents], ["account.json"] * 3)
+        self.assertTrue(all(item["protect_content"] for item in documents))
+        self.assertEqual([json.load(item["document"])["nick"] for item in documents],
+                         ["Bot1_Test", "Bot2_Test", "Bot3_Test"])
 
-    async def test_last_completion_does_not_wait_for_process_exit(self):
-        with patch.object(main, "stop_process", new_callable=AsyncMock):
-            shared, task = self.start(1)
-            await self.wait_until(lambda: shared["bots"].get(1, {}).get("entered") is True)
-            self.complete("Bot1_Test")
-            await asyncio.wait_for(task, 2)
-        self.assertTrue(shared["batch_queue_settled"])
+    async def test_last_completion_waits_for_process_exit(self):
+        shared, task = self.start(1)
+        await self.wait_until(lambda: shared["bots"].get(1, {}).get("entered") is True)
+        self.complete("Bot1_Test", kind="chain")
+        await asyncio.sleep(0.05)
+        self.assertFalse(task.done())
         self.assertTrue(self.procs["Bot1_Test"].alive)
+        self.finish("Bot1_Test")
+        await asyncio.wait_for(task, 2)
+        self.assertTrue(shared["batch_queue_settled"])
+        self.assertFalse(self.procs["Bot1_Test"].alive)
 
     async def test_normal_exit_without_completion_never_releases_next_nick(self):
         shared, task = self.start()
@@ -183,6 +217,8 @@ class StorySequenceTests(unittest.IsolatedAsyncioTestCase):
         proc.status_snapshot["story_reward"] = {}
         self.assertFalse(main.story_account_completed(entry))
         proc.status_snapshot["story_progress"] = {"completed": True}
+        self.assertFalse(main.story_account_completed(entry))
+        proc.status_snapshot["story_chain"] = {"completed": True}
         self.assertTrue(main.story_account_completed(entry))
 
     async def test_pre_entry_failure_stops_queue(self):

@@ -32,9 +32,11 @@ class FakeProc:
             return None
         self.exited = True
         if self.status_snapshot is not None and getattr(self, "complete_on_exit", True):
-            # This is an explicit worker confirmation, not merely process exit.
+            # This is an explicit full-chain confirmation, not merely process
+            # exit or the intro reward.
+            self.status_snapshot["story_chain"] = {"completed": True}
+            self.status_snapshot["story_chain_completed"] = True
             self.status_snapshot["tutorial"] = "completed"
-            self.status_snapshot["story_progress"] = {"completed": True}
         self.log.append(("exit", self.nick))
         return 0
 
@@ -132,7 +134,7 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(n, m, p, t) for _, n, m, p, t in launches],
                          [("Ivan_Petrov", "existing", "first-pass", True),
                           ("Oleg_Smirnov", "existing", "second-pass", True)])
-        # Each exit is preceded by an explicit completed story status in FakeProc.
+        # Each exit is preceded by an explicit full-chain status in FakeProc.
         order = [item[:2] for item in self.log]
         self.assertEqual(order, [("launch", "Ivan_Petrov"), ("exit", "Ivan_Petrov"),
                                  ("launch", "Oleg_Smirnov"), ("exit", "Oleg_Smirnov")])
