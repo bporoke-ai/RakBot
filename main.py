@@ -1424,6 +1424,10 @@ def active_slot_counts(shared):
         process = entry.get("process")
         if process is None or process.poll() is not None:
             continue
+        # Sequential callers may release a confirmed client's slot while it is
+        # stopping.  Wave callers keep it until the clean-exit barrier passes.
+        if entry.get("story_completed") and not shared.get("story_wave_mode"):
+            continue
         ep_ip, _, ep_port = str(entry.get("endpoint") or "").partition(":")
         if ep_ip and ep_port.isdecimal() and brversion.is_direct_only_endpoint(ep_ip, int(ep_port)):
             continue
@@ -1707,8 +1711,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.clear()
     await show_screen(update, "🤖 Bbot\n\nВыберите раздел:\n"
                               "👤 Аккаунты — вход и новые аккаунты\n"
-                              "👴 Квесты Дяди Славы — от 1 до 5 новых аккаунтов\n"
-                              "🔑 SLAVA REG — список своих аккаунтов (до 5) одним сообщением: Name_Surname: пароль\n"
+                              "👴 Квесты Дяди Славы — новые аккаунты волнами по 5 после сюжета\n"
+                              "🔑 SLAVA REG — список своих аккаунтов одним сообщением: Name_Surname: пароль\n"
                               "🧪 Тесты — проверочные запуски\n"
                               "Промо-М67 — награды по промокоду за одну партию\n"
                               "♾ Безлимит — те же награды партиями по 5, пока не нажмёшь «Стоп»\n"
@@ -1716,7 +1720,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def slava_limit():
-    return min(5, max_bots()) if "BOT_MAX" in os.environ else 5
+    """Return the optional host cap; ``None`` means no fixed account limit."""
+    return max_bots() if "BOT_MAX" in os.environ else None
+
+
+def count_within_limit(count, limit):
+    return isinstance(count, int) and count >= 1 and (limit is None or count <= limit)
 
 
 async def begin_mode(update, context, mode):
@@ -1734,7 +1743,8 @@ async def begin_mode(update, context, mode):
         context.user_data.update(step="slava_reg_endpoint", mode=mode, accounts=[])
         await show_screen(update, "🔑 SLAVA REG\nВведите IP:порт сервера, где уже есть ваши аккаунты.\n"
                           "После входа бот определит спавн, подойдёт к Дяде Славе и начнёт сюжет. "
-                          "После прохождения квеста он откроет кейс и выйдет с сервера.",
+                          "Аккаунты заходят волнами до 5 в порядке списка: следующая волна начнётся только "
+                          "после полной цепочки и завершения с кодом 0 каждого участника предыдущей.",
                           reply_markup=keyboard([[("↩ Отмена", "menu")]]))
         return
     if mode == "promo":
@@ -1854,19 +1864,29 @@ async def receive_slava(update, context, value):
                               reply_markup=back)
             return
         data.update(ip=ip, port=port, step="slava_count")
-        await show_screen(update, f"Сервер {ip}:{port}\nВведите количество аккаунтов от 1 до {limit}. "
-                          "Ники будут случайными.", reply_markup=back)
+        count_hint = f"от 1 до {limit}" if limit is not None else "положительное целое число"
+        await show_screen(update, f"Сервер {ip}:{port}\nВведите количество аккаунтов: {count_hint}. "
+                          "Ники будут случайными. Аккаунты зайдут волнами до 5: следующая волна начнётся "
+                          "только после полной цепочки и завершения с кодом 0 каждого участника предыдущей.", reply_markup=back)
         return
-    if len(value) != 1 or value not in "12345" or int(value) > limit:
-        await show_screen(update, f"Введите целое число от 1 до {limit}.", reply_markup=back)
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        count = 0
+    if (not str(value or "").isascii() or not str(value or "").isdecimal()
+            or not count_within_limit(count, limit)):
+        if limit is None:
+            await show_screen(update, "Введите положительное целое число аккаунтов.", reply_markup=back)
+        else:
+            await show_screen(update, f"Введите целое число от 1 до {limit}.", reply_markup=back)
         return
-    data.update(count=int(value), accounts=[])
+    data.update(count=count, accounts=[])
     await advance_after_port(update, context)
 
 
 SLAVA_REG_STEPS = ("slava_reg_endpoint", "slava_reg_list")
-SLAVA_REG_ACCOUNT_TIMEOUT_SEC = 90 * 60  # one account's quest; a stuck client is stopped and the queue moves on
-SLAVA_REG_POLL_SEC = 2
+SLAVA_REG_ACCOUNT_TIMEOUT_SEC = 90 * 60  # per account; unconfirmed completion stops the whole queue
+SLAVA_REG_POLL_SEC = 1
 
 
 SLAVA_REG_LINE = re.compile(r"([^:\s]+)\s*(?::|\s)\s*(.*)")
@@ -1896,7 +1916,7 @@ def parse_slava_reg_list(text, limit):
         pairs.append((nick, password))
     if not pairs:
         return [], "Список пуст. Отправьте строки вида Name_Surname: пароль."
-    if len(pairs) > limit:
+    if limit is not None and len(pairs) > limit:
         return [], f"В списке {len(pairs)} аккаунтов, а за один запуск можно не больше {limit}. Разбейте на части."
     return pairs, None
 
@@ -1921,11 +1941,12 @@ async def receive_slava_reg(update, context, value, raw):
                               reply_markup=back)
             return
         data.update(ip=ip, port=port, step="slava_reg_list", accounts=[])
+        limit_hint = f"Можно до {limit} аккаунтов." if limit is not None else "Фиксированного лимита на число аккаунтов нет."
         await show_screen(update, f"🔑 SLAVA REG · сервер {ip}:{port}\n"
                           f"Отправьте список аккаунтов одним сообщением, по одному в строке:\n"
                           f"Name_Surname: пароль\n"
-                          f"Можно до {limit} аккаунтов. Боты зайдут по очереди: следующий начнёт, "
-                          f"когда предыдущий пройдёт квест и выйдет.", reply_markup=back)
+                          f"{limit_hint} Боты зайдут волнами до 5 в порядке списка: следующая волна начнётся "
+                          f"только после полной цепочки и завершения с кодом 0 каждого участника предыдущей.", reply_markup=back)
         return
     # The list contains passwords: remove the message whatever the outcome.
     try:
@@ -2125,7 +2146,8 @@ async def launch_accounts(update, context):
     limit = slava_limit() if tutorial else (promo_batch_limit() if promo_batch else max_bots())
     if unlimited and data["count"] != limit:
         data["count"] = limit
-    if running(context) or not 1 <= data["count"] <= limit or len(data["accounts"]) != data["count"]:
+    if (running(context) or not count_within_limit(data["count"], limit)
+            or len(data["accounts"]) != data["count"]):
         data.clear()
         await show_screen(update, "Запуск недоступен. Проверьте лимит и остановите текущие процессы.", reply_markup=menu())
         return
@@ -2163,10 +2185,14 @@ async def launch_accounts(update, context):
     )
     if slava_reg:
         names = "\n".join(f"{i}. {nick}" for i, (nick, _) in enumerate(accounts, 1))
-        message = f"🔑 SLAVA REG · {ip}:{port}\nВ очереди {count} существующих аккаунтов\n{names}"
+        message = (f"🔑 SLAVA REG · {ip}:{port}\nВ очереди {count} существующих аккаунтов\n"
+                   "Заходят волнами до 5; следующая волна ждёт полную цепочку и завершение с кодом 0 каждого участника\n"
+                   f"{names}")
     elif tutorial:
         names = "\n".join(f"{i}. {nick}" for i, (nick, _) in enumerate(accounts, 1))
-        message = f"👴 Квесты Дяди Славы · {ip}:{port}\nВ очереди {count}\n{names}"
+        message = (f"👴 Квесты Дяди Славы · {ip}:{port}\nВ очереди {count}\n"
+                   "Заходят волнами до 5; следующая волна ждёт полную цепочку и завершение с кодом 0 каждого участника\n"
+                   f"{names}")
     elif unlimited:
         message = (f"♾ Безлимит · Промо-М67 · {ip}:{port}\nПартия 1: {count} новых аккаунтов "
                    f"заходят по одному с разрывом {bot_launch_gap_sec()} сек. "
@@ -2190,8 +2216,6 @@ async def launch_accounts(update, context):
         )
         return
     launch_options = {"promo_batch": True} if promo_batch else {}
-    if slava_reg:
-        launch_options["sequential_finish"] = True
     shared["launch_task"] = asyncio.create_task(
         run_batch(shared, accounts, ip, port, mode, progress, tutorial, **launch_options)
     )
@@ -2729,6 +2753,7 @@ CBT2_WAVE_STAGGER_SEC = 0.025
 CBT2_WAVE_MAX_BACKOFF_SEC = 10.0
 CBT2_TRANSIENT_RETRY_LIMIT = 3
 STORY_NICK_RETRY_LIMIT = 3
+STORY_WAVE_SIZE = 5
 LAUNCH_TERMINAL_STATES = (
     "timeout", "closed", "error", "registration_required", "nickname_taken",
     "connection_failed", "disconnected", "stopped", "handshake_timeout",
@@ -3251,42 +3276,126 @@ def batch_launch_concurrency(ip, port, mode, *, batched=False):
     return 1
 
 
-async def send_story_batch_report(progress, entries, ip, port):
+def _story_account_document(entry, ip, port):
+    """Build the same small, credential-only profile as the legacy receipt.
+
+    ``device_seed`` and unrelated local diagnostics are deliberately not
+    exported.  The endpoint is checked when the profile contains it; the
+    launch arguments are a safe fallback for in-process handles that only
+    keep a nick/password snapshot.
+    """
+    account = read_bot_account(entry)
+    nick = entry.get("nick")
+    password = account.get("password")
+    if account.get("nick") != nick or not isinstance(password, str) or not password:
+        return None
+    if account.get("ip") not in (None, ip) or account.get("port") not in (None, port):
+        return None
+    return {"ip": ip, "port": port, "nick": nick, "password": password}
+
+
+async def send_story_account_report(progress, entry, ip, port):
+    """Send one completed account's profile, never a batch reward report."""
+    if entry.get("account_delivery") == "failed":
+        # The request may already have reached Telegram; never blindly retry it.
+        return False
     if getattr(getattr(progress, "chat", None), "type", None) != "private":
-        return
-    accounts = []
+        entry["account_delivery"] = "invalid"
+        return False
+    if entry.get("account_delivery") == "sent":
+        return True
+    account = _story_account_document(entry, ip, port)
+    if account is None:
+        entry["account_delivery"] = "invalid"
+        logging.getLogger(__name__).warning("Story account profile is missing or does not match the launch")
+        return False
+    payload = json.dumps(account, ensure_ascii=False, indent=2).encode("utf-8")
+    try:
+        await progress.reply_document(
+            document=BytesIO(payload), filename="account.json",
+            caption=(f"Дядя Слава · {entry['nick']} · {ip}:{port}\n"
+                     "Файл account.json содержит пароль. Храните его в тайне."),
+            protect_content=True,
+        )
+    except Exception as exc:
+        # A failed request may already have reached Telegram.  Do not retry
+        # blindly or log the profile/password.
+        entry["account_delivery"] = "failed"
+        logging.getLogger(__name__).warning("Story account delivery failed: %s", type(exc).__name__)
+        return False
+    entry["account_delivery"] = "sent"
+    return True
+
+
+def story_account_delivery_ready(entry):
+    """Do not publish credentials from the batch fallback before a clean exit.
+
+    Snapshot-only callers without a process handle retain the old test/API
+    behaviour.  Real worker handles expose ``poll``; a live or failed process
+    must not be treated as a completed server session.
+    """
+    poll = getattr(entry.get("process"), "poll", None)
+    if not callable(poll):
+        return True
+    try:
+        return poll() == 0
+    except Exception:
+        return False
+
+
+async def send_story_batch_report(progress, entries, ip, port):
+    """Compatibility wrapper: deliver individual files, never slava_completed.json."""
     seen = set()
     for entry in entries.values():
-        reward = read_status(entry).get("story_reward")
-        nick = entry["nick"]
-        if not reward or nick.casefold() in seen:
+        nick = str(entry.get("nick") or "")
+        key = nick.casefold()
+        if key in seen or entry.get("account_delivery") in {"sent", "failed"}:
             continue
-        account = read_bot_account(entry)
-        password = account.get("password")
-        if account.get("nick") != nick or not isinstance(password, str) or not password:
-            continue
-        seen.add(nick.casefold())
-        accounts.append({"ip": ip, "port": port, "nick": nick, "password": password, **reward})
-    document = BytesIO(json.dumps(accounts, ensure_ascii=False, indent=2).encode("utf-8"))
-    try:
-        await progress.reply_document(document=document, filename="slava_completed.json",
-                                      caption=f"Дядя Слава · завершено аккаунтов: {len(accounts)}",
-                                      protect_content=True)
-    except TelegramError as exc:
-        logging.getLogger(__name__).error("Slava report delivery failed: %s", type(exc).__name__)
+        if story_account_completed(entry) and story_account_delivery_ready(entry):
+            seen.add(key)
+            await send_story_account_report(progress, entry, ip, port)
+
+
+def story_account_completed(entry):
+    """Return true only for confirmation of the *full* post-story chain.
+
+    The 20 000₽ Uncle Slav gift, ``authenticated``, ``in_world`` and an
+    ordinary process exit are not sufficient.  The source worker publishes a
+    separate ``story_chain`` snapshot after the bank/skin/shop/reward/case/
+    vehicle operations have all been acknowledged.
+    """
+    if entry.get("story_completed"):
+        return True
+    details = read_status(entry) or {}
+    chain = details.get("story_chain")
+    completed = (
+        details.get("story_chain_completed") is True
+        or (isinstance(chain, dict) and chain.get("completed") is True)
+    )
+    if completed:
+        entry["story_completed"] = True
+    return bool(completed)
 
 
 async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, *, promo_batch=False, unlimited=False,
                     sequential_finish=False):
-    # sequential_finish (SLAVA REG): the next account starts only after this one's quest client has exited.
+    # Tutorial runs use parallel waves by default.  ``sequential_finish`` is
+    # kept as an explicit compatibility mode for callers that need one-at-a-
+    # time processing; it is no longer forced merely because tutorial=True.
+    story_waves = bool(tutorial) and not sequential_finish
+    sequential_finish = bool(sequential_finish)
+    shared["story_wave_mode"] = story_waves
     launch_options = {"auto_upgrade": False, "skip_prologue": False} if promo_batch else {}
-    if tutorial and not 1 <= len(accounts) <= slava_limit():
+    story_limit = slava_limit()
+    if tutorial and (not accounts or not count_within_limit(len(accounts), story_limit)):
         raise ValueError("Invalid tutorial batch size")
     entries = shared["bots"]
     used_story_nicks = {nick.casefold() for nick, _ in accounts} if tutorial or promo_batch else set()
     promo_origins = {}
     previous = progress.text
-    concurrency = batch_launch_concurrency(ip, port, mode, batched=promo_batch)
+    concurrency = (STORY_WAVE_SIZE if story_waves else
+                   1 if sequential_finish else
+                   batch_launch_concurrency(ip, port, mode, batched=promo_batch))
     last_publish_at = 0.0
     publish_backoff_until = 0.0
     publish_busy = False
@@ -3338,12 +3447,304 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
             finally:
                 publish_busy = False
 
+    async def wait_for_story_completion(entry, number, nick, *, wave_no=None):
+        """Wait for full-chain confirmation and a clean exit before release."""
+        next_wave = wave_no is not None
+        stop_message = ("Следующая волна не запущена." if next_wave
+                        else "Следующий аккаунт не запущен.")
+        progress_message = (f"Партия #{wave_no} ждёт всех аккаунтов." if next_wave
+                            else "Следующий зайдёт после подтверждения прохождения.")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + SLAVA_REG_ACCOUNT_TIMEOUT_SEC
+        while not shared["stop_launch"]:
+            # Poll first, then read status: a fast worker can publish its final
+            # status in the same transition that makes poll() return an exit code.
+            returncode = entry["process"].poll()
+            if story_account_completed(entry):
+                if returncode is None:
+                    # The worker has confirmed the chain but is still closing
+                    # its socket.  Never kill it here: the next account must
+                    # wait for the real process exit and the final status.
+                    await publish(f"Аккаунт {number} — {nick} завершает постсюжетную цепочку; ждём выход клиента.",
+                                  force=False)
+                    await asyncio.sleep(SLAVA_REG_POLL_SEC)
+                    continue
+                if returncode != 0:
+                    await publish(f"Очередь остановлена: клиент {number} — {nick} завершился с ошибкой "
+                                  f"({returncode}) после подтверждения цепочки. {stop_message}", force=True)
+                    return False
+                entry["stop_requested"] = True
+                delivered = await send_story_account_report(progress, entry, ip, port)
+                if not delivered and entry.get("account_delivery") != "sent":
+                    await publish(f"Аккаунт {number} — {nick}: account.json не отправлен; "
+                                  "файл профиля сохранён на хостинге.", force=True)
+                return True
+            details = read_status(entry) or {}
+            if returncode is not None:
+                await publish(f"Очередь остановлена: аккаунт {number} — {nick} завершил работу без подтверждения "
+                              f"прохождения сюжета. {stop_message}", force=True)
+                return False
+            if details.get("tutorial") == "failed":
+                entry["stop_requested"] = True
+                try:
+                    await stop_process(entry)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Failed to stop failed story client: %s", type(exc).__name__)
+                await publish(f"Очередь остановлена: аккаунт {number} — {nick} не подтвердил прохождение сюжета. "
+                              f"{stop_message}", force=True)
+                return False
+            if loop.time() >= deadline:
+                entry["stop_requested"] = True
+                entry["quest_timeout"] = True
+                try:
+                    await stop_process(entry)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Failed to stop timed-out story client: %s", type(exc).__name__)
+                await publish(f"Очередь остановлена: аккаунт {number} — {nick} не прошёл сюжет за отведённое время. "
+                              f"{stop_message}", force=True)
+                return False
+            await publish(f"Аккаунт {number} — {nick} проходит сюжет. {progress_message}", force=False)
+            await asyncio.sleep(SLAVA_REG_POLL_SEC)
+        return False
+
+    async def _run_story_waves(pending):
+        """Run tutorial accounts in parallel waves with an all-or-nothing barrier."""
+        nonlocal number
+        launch_lock = asyncio.Lock()
+        wave_no = 0
+
+        class WaveFailed(Exception):
+            pass
+
+        async def stop_entries(items):
+            async def stop_one(entry):
+                if entry is None:
+                    return
+                try:
+                    if entry["process"].poll() is not None:
+                        return
+                except Exception:
+                    pass
+                entry["stop_requested"] = True
+                try:
+                    await stop_process(entry)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "Failed to stop story wave client: %s", type(exc).__name__)
+
+            await asyncio.gather(*(stop_one(entry) for entry in items if entry is not None))
+
+        async def select_proxy():
+            """Select and validate a slot without racing other wave members."""
+            if brversion.is_direct_only_endpoint(ip, port):
+                return {"index": 0, "address": None, "used": 0, "label": "напрямую"}
+            tried = set()
+            while not shared["stop_launch"]:
+                slot = pick_proxy(shared, exclude=tried)
+                if slot is not None:
+                    if slot["address"] is None:
+                        return slot
+                    results = None
+                    for attempt in (1, 2):
+                        await publish(f"Проверка SOCKS5 перед ботом #{slot['label']}"
+                                      + (" (повтор)" if attempt == 2 else ""))
+                        results = await asyncio.to_thread(configured_test, slot["address"])
+                        if len(results) == 4 and all(line.startswith("✅") for line in results):
+                            break
+                    if len(results) == 4 and all(line.startswith("✅") for line in results):
+                        return slot
+                    tried.add(slot["address"])
+                    await publish(f"Прокси {slot['label']} не прошёл UDP-проверку — пробую следующий")
+                    continue
+                if proxy_enabled() and shared.get("auto_proxy_refreshes", 0) < 2:
+                    shared["auto_proxy_refreshes"] = shared.get("auto_proxy_refreshes", 0) + 1
+                    await publish("🔄 Пул прокси исчерпался — автоматически ищу рабочий SOCKS5…")
+                    try:
+                        await refresh_free_proxies(shared, progress, 25)
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning(
+                            "Story proxy refresh failed: %s", type(exc).__name__)
+                    tried.clear()
+                    continue
+                return None
+            return None
+
+        async def launch_member(head, slot, wave_number, stagger_idx=0, nick_retry=0):
+            """Launch one member, retrying only its own nickname conflict."""
+            nonlocal number
+            nick, password = head[0], head[1]
+            use_existing = bool(len(head) > 2 and head[2])
+            launch_mode = "existing" if use_existing else mode
+            entry = None
+            try:
+                if stagger_idx and CBT2_WAVE_STAGGER_SEC > 0:
+                    await asyncio.sleep(stagger_idx * CBT2_WAVE_STAGGER_SEC)
+                for attempt in range(nick_retry, STORY_NICK_RETRY_LIMIT + 1):
+                    if shared["stop_launch"]:
+                        return entry
+                    # Process creation and slot selection are serialized; the
+                    # game session itself runs concurrently after this block.
+                    async with launch_lock:
+                        if shared["stop_launch"]:
+                            return entry
+                        snapshot = resource_snapshot(shared)
+                        if snapshot is not None and snapshot[-1] == 0:
+                            await publish("Очередь остановлена: недостаточно свободной RAM с учётом резерва",
+                                          force=True)
+                            return None
+                        proxy_slot = await select_proxy()
+                        if proxy_slot is None:
+                            await publish("Очередь остановлена: нет свободного IP-слота для текущей волны. "
+                                          "Следующая волна не запущена.", force=True)
+                            return None
+                        proxy = proxy_slot["address"]
+                        try:
+                            process, status = await asyncio.to_thread(
+                                rakbot.launch, ip, port, nick, launch_mode, password, proxy,
+                                tutorial, **launch_options)
+                        except Exception as exc:
+                            logging.getLogger(__name__).error("RakBot launch failed: %s", type(exc).__name__)
+                            await publish(f"Очередь остановлена: не удалось запустить аккаунт {slot} — {nick}. "
+                                          "Следующая волна не запущена.", force=True)
+                            return None
+                        entry = {
+                            "process": process, "status": status, "nick": nick,
+                            "endpoint": f"{ip}:{port}", "proxy": bool(proxy),
+                            "proxy_slot": proxy, "proxy_label": proxy_slot.get("label", "напрямую"),
+                            "mode": launch_mode, "password": password, "tutorial_enabled": tutorial,
+                            "launch_pending": True, "requeued": False,
+                        }
+                        entries[slot] = entry
+                        number = max(number, slot)
+                        shared["batch_attempted"] = max(shared.get("batch_attempted", 0), slot)
+
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + 60
+                    terminal_state = None
+                    while not shared["stop_launch"] and process.poll() is None:
+                        state = read_state(entry)
+                        if state in ("authenticated", "submitted"):
+                            entry["entered"] = True
+                            entry["account_ready"] = True
+                            break
+                        if state in LAUNCH_TERMINAL_STATES:
+                            terminal_state = state
+                            await stop_process(entry)
+                            break
+                        if loop.time() >= deadline:
+                            entry["launch_timeout"] = True
+                            await stop_process(entry)
+                            break
+                        await asyncio.sleep(0.25)
+                    entry.pop("launch_pending", None)
+                    if shared["stop_launch"]:
+                        return entry
+                    confirmed = story_account_completed(entry)
+                    if not entry.get("entered") and not confirmed:
+                        end_state = terminal_state or read_state(entry)
+                        replacement = replacement_registration_nick(entry, attempt, end_state)
+                        if replacement is not None:
+                            entry["stop_requested"] = True
+                            await stop_process(entry)
+                            await publish(f"Ник {nick} занят на сервере. Бот #{slot} пробует RP-ник {replacement}.")
+                            nick = replacement
+                            continue
+                        await publish(f"Очередь остановлена: аккаунт {slot} — {nick} не вошёл в игру. "
+                                      "Следующая волна не запущена.", force=True)
+                        return None
+                    return entry
+                return None
+            except Exception as exc:
+                logging.getLogger(__name__).error("Story wave member failed: %s", type(exc).__name__)
+                await publish(f"Ошибка запуска волны: {type(exc).__name__}", force=True)
+                return None
+            finally:
+                if entry is not None:
+                    entry.pop("launch_pending", None)
+
+        while pending and not shared["stop_launch"]:
+            wave_batch = pending[:STORY_WAVE_SIZE]
+            del pending[:len(wave_batch)]
+            wave_no += 1
+            slots = list(range(number + 1, number + len(wave_batch) + 1))
+            number += len(wave_batch)
+            shared["batch_pending_count"] = len(pending)
+            shared["batch_connecting_count"] = len(wave_batch)
+            shared["batch_queue_settled"] = False
+            tasks = [
+                asyncio.create_task(launch_member(head, slot, wave_no, idx))
+                for idx, (head, slot) in enumerate(zip(wave_batch, slots))
+            ]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            shared["batch_connecting_count"] = 0
+            wave_entries = [entries.get(slot) for slot in slots]
+            if shared["stop_launch"]:
+                await stop_entries(wave_entries)
+                return False
+            if any(not isinstance(result, dict) for result in results):
+                for result in results:
+                    if isinstance(result, Exception):
+                        logging.getLogger(__name__).error(
+                            "Story wave launch task failed: %s", type(result).__name__)
+                await stop_entries(wave_entries)
+                await publish("Очередь остановлена: не все аккаунты партии запущены. "
+                              "Следующая волна не запущена.", force=True)
+                return False
+
+            async def wait_one(entry, slot):
+                if not await wait_for_story_completion(entry, slot, entry["nick"], wave_no=wave_no):
+                    raise WaveFailed
+
+            completion_tasks = [
+                asyncio.create_task(wait_one(entry, slot))
+                for entry, slot in zip(wave_entries, slots)
+            ]
+            try:
+                await asyncio.gather(*completion_tasks)
+            except WaveFailed:
+                for task in completion_tasks:
+                    task.cancel()
+                await asyncio.gather(*completion_tasks, return_exceptions=True)
+                await stop_entries(wave_entries)
+                return False
+            except asyncio.CancelledError:
+                for task in completion_tasks:
+                    task.cancel()
+                await asyncio.gather(*completion_tasks, return_exceptions=True)
+                await stop_entries(wave_entries)
+                return False
+            except Exception as exc:
+                logging.getLogger(__name__).error("Story wave completion failed: %s", type(exc).__name__)
+                for task in completion_tasks:
+                    task.cancel()
+                await asyncio.gather(*completion_tasks, return_exceptions=True)
+                await stop_entries(wave_entries)
+                await publish("Ошибка очереди запуска", force=True)
+                return False
+            if shared["stop_launch"]:
+                await stop_entries(wave_entries)
+                return False
+            await publish(f"✅ Партия #{wave_no}: все {len(slots)} аккаунтов прошли полную цепочку "
+                          "и завершились с кодом 0.", force=True)
+
+        if shared["stop_launch"]:
+            await publish("Запуск остановлен", force=True)
+            return False
+        shared["batch_pending_count"] = 0
+        shared["batch_connecting_count"] = 0
+        shared["batch_queue_settled"] = True
+        await publish(f"Очередь запуска завершена (партиями по {STORY_WAVE_SIZE})", force=True)
+        return True
+
     try:
         pending = list(accounts)
         number = 0
         shared["batch_pending_count"] = len(pending)
         shared["batch_connecting_count"] = 0
         shared["batch_queue_settled"] = (len(pending) == 0)
+
+        if story_waves:
+            return await _run_story_waves(pending)
 
         if concurrency > 1:
             active_connects = {}
@@ -3608,7 +4009,9 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
             return
 
         while True:
-            if mode in ("existing", "auto"):
+            # A story account that dies without confirmation must stop the
+            # queue, never be requeued behind other accounts.
+            if mode in ("existing", "auto") and not sequential_finish:
                 for item in list(entries.values()):
                     target = shared.get("spawn_target")
                     if (item.get("stop_requested") or item.get("spawn_relogging")
@@ -3632,8 +4035,10 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
                 shared["batch_pending_count"] = 0
                 shared["batch_connecting_count"] = 0
                 shared["batch_queue_settled"] = True
-                if mode not in ("existing", "auto") or not any(
+                if sequential_finish or mode not in ("existing", "auto") or not any(
                         item["process"].poll() is None for item in entries.values()):
+                    # For story accounts, confirmed completion is the finish
+                    # condition; never wait for an ordinary process exit here.
                     break
                 await asyncio.sleep(2)
                 continue
@@ -3732,6 +4137,10 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
                     )
                 except Exception as exc:
                     logging.getLogger(__name__).error("RakBot launch failed: %s", type(exc).__name__)
+                    if sequential_finish:
+                        await publish(f"Очередь остановлена: не удалось запустить аккаунт {number} — {nick}. "
+                                      "Следующий аккаунт не запущен.", force=True)
+                        return
                     break
                 else:
                     entry = {"process": process, "status": status, "nick": nick,
@@ -3763,17 +4172,37 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
                             break
                         await asyncio.sleep(1)
                     entry.pop("launch_pending", None)
-                    if sequential_finish and entry.get("entered") and not shared["stop_launch"]:
-                        finish_deadline = asyncio.get_running_loop().time() + SLAVA_REG_ACCOUNT_TIMEOUT_SEC
-                        while not shared["stop_launch"] and process.poll() is None:
-                            if asyncio.get_running_loop().time() >= finish_deadline:
-                                entry["stop_requested"] = True
-                                entry["quest_timeout"] = True
-                                await stop_process(entry)
-                                break
-                            await publish(f"🔑 SLAVA REG · аккаунт {number} из {len(accounts)} — {nick} проходит квест. "
-                                          "Следующий зайдёт после его выхода.", force=False)
-                            await asyncio.sleep(SLAVA_REG_POLL_SEC)
+                    if sequential_finish:
+                        if shared["stop_launch"]:
+                            break
+                        confirmed = story_account_completed(entry)
+                        replacement = None
+                        if not entry.get("entered") and not confirmed:
+                            end_state = terminal_state or read_state(entry)
+                            # A generated story nick may be retried, but only
+                            # for this same account; never skip to the next nick.
+                            replacement = replacement_registration_nick(entry, nick_retries, end_state)
+                        if replacement is not None:
+                            entry["stop_requested"] = True
+                            await stop_process(entry)
+                            await publish(f"Ник {nick} занят на сервере. Бот #{number} пробует RP-ник {replacement}.")
+                            nick = replacement
+                            await asyncio.sleep(bot_launch_gap_sec())
+                            continue
+                        if not entry.get("entered") and not confirmed:
+                            entry["stop_requested"] = True
+                            if process.poll() is None:
+                                try:
+                                    await stop_process(entry)
+                                except Exception as exc:
+                                    logging.getLogger(__name__).warning(
+                                        "Failed to stop unconfirmed story client: %s", type(exc).__name__)
+                            await publish(f"Очередь остановлена: аккаунт {number} — {nick} не прошёл сюжет до входа. "
+                                          "Следующий аккаунт не запущен.", force=True)
+                            return
+                        if not await wait_for_story_completion(entry, number, nick):
+                            return
+                        break
                     end_state = terminal_state or read_state(entry)
                     replacement = replacement_registration_nick(entry, nick_retries, end_state)
                     if replacement is None:

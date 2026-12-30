@@ -25,9 +25,9 @@ from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFAC
                          START as KIOSK_START, decode_food_rows)
 from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
 from story_mine_adapter import MineAdapter
-from slava_routes import APPROACH_TASK, ARRIVAL, SpawnApproach
+from slava_routes import APPROACH_TASK, ARRIVAL, SpawnApproach, station_spawn_choice
 from tutorial import (SLAVA_TASKS, normalize, npc_answer, walk_target,
-                      slava_map_target, slava_interaction_ready, is_slava_label, KIOSK_TASK)
+                      slava_map_target, slava_interaction_ready, slava_live_goal, is_slava_label, KIOSK_TASK)
 
 
 # Only the fixed version fields from the Dec 26 CLIENT_JOIN, before the nickname length.
@@ -136,6 +136,13 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
         source_story = os.environ.get("RAKBOT_SLAVA_ENGINE", "source") != "legacy"
     source_story = story_mode and source_story
     archive = None
+    # ``archive`` describes only the 30-stage Uncle Slav intro.  Once its
+    # reward is verified, a separate controller owns the remaining quests;
+    # its completion is the only completion signal published to main.py.
+    post_quests = None
+    post_paused = False
+    post_finishing = False
+    post_exit_started = None
     story_started = False
     # Only the dedicated quest client with an existing profile is SLAVA REG.
     slava_reg = mode == "existing"
@@ -255,6 +262,65 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
         if story_mode and story_guard.confirm_completion(text):
             tutorial_trace.append("Игра подтвердила завершение стартового обучения")
 
+    def activate_post_quests():
+        """Hand over from either intro driver without mixing action queues."""
+        nonlocal post_quests, kiosk_run, slava_stand, tutorial_npc
+        if post_quests is not None or bot is None:
+            return post_quests
+        if archive is not None:
+            # SourceStory requires its verified final reward.  The legacy
+            # StoryGuard path has a separate, explicit final-game confirmation.
+            if not archive.verified_reward():
+                return None
+        elif story_guard is None or not story_guard.completed:
+            return None
+        from post_quests import PostQuestController
+
+        post_quests = PostQuestController(
+            trace=lambda message: tutorial_trace.append(clean(message)),
+        )
+        post_quests.start(bot.api)
+        # The intro drivers otherwise keep their own final-reward state and can
+        # queue more actions.  The post controller has a 20 s grace period for
+        # the final notifications, just like the ZIP GUI.
+        for action in (
+            lambda: archive.command("tutorial_pause") if archive is not None else None,
+            lambda: recording.stop(bot.api),
+            lambda: drive.stop(bot.api),
+            lambda: transport.stop_return(bot.api),
+        ):
+            try:
+                action()
+            except Exception as exc:
+                tutorial_trace.append("Дядя Слава · остановка Intro: " + type(exc).__name__)
+        kiosk_run = slava_stand = tutorial_npc = None
+        npc_keys.clear()
+        menus.enter(None)
+        story_gps_feed.enter(None)
+        tutorial_trace.append("Дядя Слава · вводное обучение завершено; запущена полная постсюжетная цепочка")
+        return post_quests
+
+    def tick_post_quests(api, *, ready):
+        """Tick the post controller with a fresh, non-sensitive snapshot."""
+        if post_quests is None:
+            return None
+        position = interior = sync_state = None
+        try:
+            position = world_point(api.getbotposition())
+        except Exception:
+            pass
+        try:
+            interior = api.getbotinterior()
+        except Exception:
+            pass
+        try:
+            sync_state = api.getbotsyncstate()
+        except Exception:
+            pass
+        return post_quests.tick(
+            api, ready=ready, position=position, interior=interior, sync=sync_state,
+        )
+
     def set_screen(key, text, choices=()):
         with lock:
             if key in {"Уведомление", "Боковое уведомление", "Реплика NPC"}:
@@ -289,6 +355,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
     @emitter.on("onShowChat", sync=True)
     def on_chat(api, message):
         nonlocal server_queue, server_queue_text
+        if post_quests is not None:
+            post_quests.observe_chat(message)
         with lock:
             if looks_like_server_queue(message):
                 server_queue = True
@@ -312,6 +380,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
 
     @emitter.on("OnGameText", sync=True)
     def on_game_text(api, style, duration, text):
+        if post_quests is not None:
+            post_quests.observe_chat(text)
         with lock:
             check_completion(text)
             recent_text.append("GameText: " + clean(text))
@@ -321,6 +391,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
 
     @emitter.on("onShowDialog", sync=True)
     def on_dialog(api, dialog_id, style, title, info, button1, button2):
+        if post_quests is not None:
+            post_quests.observe_dialog(title, info, button1, button2)
         set_screen("Диалог", f"{title or ''}\n{info or ''}", (button1, button2))
         with lock:
             if dialog_id not in (None, -1, 65535) and (title or info or button1 or button2):
@@ -331,6 +403,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
 
     @emitter.on("OnShowTextDraw", sync=True)
     def on_textdraw(api, textdraw_id, info):
+        if post_quests is not None:
+            post_quests.observe_textdraw(textdraw_id, info.get("text", ""), info.get("selectable", False))
         with lock:
             textdraws[textdraw_id] = (clean(info.get("text")), bool(info.get("selectable")))
             if story_mode:
@@ -341,6 +415,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
 
     @emitter.on("OnTextDrawSetString", sync=True)
     def on_textdraw_update(api, textdraw_id, text):
+        if post_quests is not None:
+            post_quests.observe_textdraw(textdraw_id, text, textdraws.get(textdraw_id, ("", False))[1])
         with lock:
             if textdraw_id in textdraws:
                 textdraws[textdraw_id] = (clean(text), textdraws[textdraw_id][1])
@@ -349,12 +425,16 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
 
     @emitter.on("onHideTextDraw", sync=True)
     def on_textdraw_hide(api, textdraw_id):
+        if post_quests is not None:
+            post_quests.observe_textdraw_hide(textdraw_id)
         with lock:
             textdraws.pop(textdraw_id, None)
 
     @emitter.on("onNpcDialog", sync=True)
     def on_npc(api, name, text, model, choices):
         nonlocal tutorial_npc
+        if post_quests is not None:
+            post_quests.observe_npc(name, text, choices)
         labels = [f"{item.get('text') or '(без названия)'} (ID {item.get('key')})"
                   for item in choices if isinstance(item, dict)]
         set_screen("NPC", f"{name}\n{text}", labels)
@@ -375,6 +455,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
 
     @emitter.on("onNotification", sync=True)
     def on_notification(api, text, button, has_button):
+        if post_quests is not None:
+            post_quests.observe_notification(text)
         set_screen("Уведомление", text, (button,) if has_button else ())
         if (shop_visit and menus.stage == "drive_shop" and not shop_visit.inside
                 and normalize(text).replace("ё", "е").rstrip(".") == "прогресс сохранен"):
@@ -384,6 +466,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
 
     @emitter.on("onCallNotification", sync=True)
     def on_call_notification(api, header, text, button, notification_type):
+        if post_quests is not None:
+            post_quests.observe_notification(f"{header or ''}\n{text or ''}")
         set_screen("Боковое уведомление", f"{header}\n{text}", (button,))
 
     @emitter.on("OnFreeze", sync=True)
@@ -432,6 +516,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
 
     @emitter.on("onSetMapIcon", sync=True)
     def on_map_icon(api, icon_id, xyz, marker_type, style):
+        if post_quests is not None:
+            post_quests.observe_map_icon(icon_id, xyz, marker_type, style)
         with lock:
             marker = {"position": list(xyz), "type": marker_type, "style": style}
             if tutorial and map_icons.get(icon_id) != marker:
@@ -545,6 +631,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
         set_screen("Задание", text)
         with lock:
             task = clean(text)
+            if post_quests is not None:
+                post_quests.observe_quest(task)
             task_key = normalize(task)
             if slava_reg and not task_key and last_task_key in (None, APPROACH_TASK):
                 # An empty HUD refresh is not a new task. In particular it must
@@ -611,7 +699,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                 tutorial_seen = True
 
             tutorial_task = task
-            if archive and task_key:
+            if archive and task_key and post_quests is None:
                 archive.quest(task, menus.stage)
 
     def safe_interface_value(value, depth=0):
@@ -639,7 +727,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
     def on_vehicle_position(api, rpc_id, payload):
         # PyRakBR does not emit OnSetPosition for a vehicle-only correction.
         # This callback precedes the position update and the next sync step.
-        if (not story_mode or not drive.mine_landed or drive.move_id is None
+        if (post_quests is not None or not story_mode or not drive.mine_landed or drive.move_id is None
                 or len(payload) < 14 or not transport.driving_assigned(api)):
             return
         vehicle = RPCParser.set_vehicle_pos(BitStream(payload))
@@ -648,7 +736,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
 
     @emitter.on("onReceiveRPC", sync=True)
     def on_unknown_rpc(api, rpc_id, payload):
-        if archive:
+        if archive and post_quests is None:
             archive.rpc(rpc_id, payload)
         if not tutorial or type(rpc_id) is not int or rpc_id in RPC_PARSERS:
             return
@@ -706,14 +794,16 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
             data = {"items": data}
         if interface_id == InterfaceID.AUTH or not isinstance(data, dict):
             return
-        if archive:
+        if post_quests is not None:
+            post_quests.observe_ui(interface_id, data)
+        if archive and post_quests is None:
             # The worker owns the initial meeting in both engines. Do not let
             # the relay independently schedule a reply to the first button.
             meeting = (slava_reg and interface_id == InterfaceID.NPC_DIALOG
                        and last_task_key in (None, APPROACH_TASK))
             if interface_id != InterfaceID.QUEST_TASK and not meeting:
                 archive.screen(interface_id, data)
-        elif story_mode:
+        elif story_mode and post_quests is None:
             mine_adapter.receive(api, interface_id, data)
         if tutorial and interface_id == InterfaceID.CINEMATIC:
             transport_diagnostics.cinematic_update({"o": data.get("o"), "c": data.get("c"),
@@ -728,7 +818,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
             if story_mode:
                 if menus.stage == "drive_style" and interface_id == InterfaceID.NOTIFICATION:
                     menus.garage.progress(data, api.getbotposition(), transport.driving_assigned(api))
-                if not archive:
+                if not archive and post_quests is None:
                     menus.receive(interface_id, data, InterfaceID)
                 if interface_id == InterfaceID.DONATE_MENU and data.get("c") == 1:
                     menus.free_prize_seconds = None
@@ -994,6 +1084,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
         nonlocal race_checkpoint, nearby_labels, nearby_pickups, pickup_scan, next_label_scan, world_seen
         nonlocal story_disconnected, last_task_key, kiosk_run, slava_stand, arrival_interaction
         with lock:
+            if post_quests is not None:
+                post_quests.disconnect()
             kiosk_run = slava_stand = None
             interaction_reply.reset()
             arrival_interaction = None
@@ -1026,7 +1118,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
             transport_diagnostics.clear()
             tutorial_walk_state = "waiting_checkpoint"
             tutorial_last_point = tutorial_npc = tutorial_npc_answered = None
-            if network_failure is None:
+            if network_failure is None and not (post_quests is not None and post_quests.completed):
                 network_failure = "disconnected"
                 last_failure = {"code": "disconnected", "stage": "receive",
                                 "reason": "Получено уведомление сервера об отключении"}
@@ -1110,6 +1202,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
             elif frozen is True:
                 pause = "Управление заблокировано сервером"
             manual = manual or tutorial_walk_state == "manual_stage"
+            icons, labels = (dict(map_icons), list(nearby_labels)) if slava_reg else ({}, [])
         # A separate cinematic close event is optional. Actual server freezes
         # and dialogs still pause the route until control returns.
         if enabled and not pause and not slava_dialog_allows_interaction(api.GetDialog()):
@@ -1117,7 +1210,10 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
 
         # MoveToCoord and StopMoveToCoord can call on_move_end synchronously.
         arrived = approach.arrived
-        line = approach.tick(api, spawn=generation, enabled=enabled, manual=manual, pause=pause)
+        live_goal = (slava_live_goal(icons, labels, api.getbotposition())
+                     if slava_reg and enabled and not manual and not pause else None)
+        line = approach.tick(api, spawn=generation, enabled=enabled, manual=manual, pause=pause,
+                             live_goal=live_goal)
         with lock:
             if generation != spawn_number or task_at_start != normalize(tutorial_task):
                 # The event thread has already reset the new stage's flags.
@@ -1141,7 +1237,7 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
         return enabled and not approach.allow_fallback
 
     def execute_control(api, auth_state):
-        nonlocal control_result, players_view, arrival_interaction
+        nonlocal control_result, players_view, arrival_interaction, post_paused
         job = handle.pop_control() if handle is not None else None
         if job is None:
             if not control_request.exists():
@@ -1162,7 +1258,23 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                 raise ValueError("Авторизация ещё не завершена")
             action = job["action"]
             value = job.get("value")
-            if archive and action in COMMANDS:
+            if post_quests is not None:
+                # Manual controls retain priority after the intro handoff.
+                # Keep automation paused until the existing resume control is
+                # used, so a manual walk cannot be overwritten by a new route.
+                if action == "tutorial_resume":
+                    post_paused = False
+                elif action != "scheduled_chat":
+                    post_paused = True
+            if post_quests is not None and action in (
+                    "tutorial_pause", "tutorial_resume", "tutorial_pickup", "tutorial_interact"):
+                if action == "tutorial_pause":
+                    result = "Сюжет · постсюжетная цепочка на паузе"
+                elif action == "tutorial_resume":
+                    result = "Сюжет · постсюжетная цепочка продолжается"
+                else:
+                    result = "Сюжет · команда недоступна после вводного обучения"
+            elif archive and action in COMMANDS:
                 result = ("Сюжет · команда выполнена" if archive.command(action)
                           else "Сюжет · команда недоступна на текущем этапе")
             elif action in ("chat", "scheduled_chat"):
@@ -1340,17 +1452,37 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
             in_world = state in ("authenticated", "submitted") and world_seen
             if last_task_key and last_task_key != APPROACH_TASK:
                 approach_status = None
+            post_snapshot = post_quests.snapshot() if post_quests is not None else None
+            initial_reward = archive.verified_reward() if archive else None
+            full_completed = bool(post_snapshot and post_snapshot.get("completed"))
+            full_failed = bool(post_snapshot and post_snapshot.get("failed"))
             action_status = ((approach_status or story_actions.status) if story_mode else
                              story_actions.status if kiosk_run is not None else None)
             if kiosk_run is not None and story_actions.stage != "kiosk":
                 action_status = kiosk_run.status
-            if archive and (archive.state["stage"] > 1 or archive.state["paused"]):
+            if post_snapshot is not None:
+                action_status = post_snapshot.get("status")
+            elif archive and (archive.state["stage"] > 1 or archive.state["paused"]):
                 action_status = archive.status
             elif story_mode and story_guard.completed:
                 action_status = "Игра подтвердила завершение стартового обучения"
             kiosk_summary = kiosk_run.describe() if kiosk_run is not None else None
             last_interaction = interaction_reply.snapshot()
             story_progress = archive.progress() if archive else story_guard.snapshot()
+            if initial_reward and post_snapshot is None:
+                # The intro reward is not the end of the requested chain.
+                story_progress = dict(story_progress)
+                story_progress["completed"] = False
+                story_progress["next_task"] = "Постсюжетные задания"
+            if post_snapshot is not None:
+                story_progress = dict(post_snapshot)
+                story_progress.update({
+                    "stage": 30, "total": 30, "stage_id": post_snapshot.get("step"),
+                    "next_task": post_snapshot.get("goal"),
+                    "completed": full_completed,
+                    "blocked": post_snapshot.get("error") if full_failed else None,
+                    "allowed": not full_completed and not full_failed,
+                })
             route = archive.snapshot() if archive else recording.snapshot((character or {}).get("position"))
             if slava_reg and approach_status and not route:
                 route = approach.snapshot((character or {}).get("position"))
@@ -1373,8 +1505,13 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                        "failure": last_failure, "spawn_options": spawn_options,
                        "tutorial_task": tutorial_task if tutorial or normalize(tutorial_task) == APPROACH_TASK else None,
                        "story_progress": story_progress,
+                       "story_chain": post_snapshot,
+                       "story_chain_completed": full_completed,
                        "story_source": bool(archive),
-                       "story_reward": archive.verified_reward() if archive else None,
+                       # Keep the intro reward as diagnostics, but never use
+                       # it as the full-chain completion signal.
+                       "story_initial_reward": initial_reward,
+                       "story_reward": initial_reward if full_completed else None,
                        "spawn_approach": approach_status,
                        "story_action_status": action_status,
                        "story_medkit": (story_actions.medkit.describe()
@@ -1401,12 +1538,16 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                            meeting_task, character, map_icons, nearby_labels, frozen, tutorial_walk_state,
                            tutorial_interaction_attempted, bool(npc_keys or tutorial_npc), approach
                        ) if tutorial else None,
-                       "tutorial": ("completed" if story_progress["completed"] else
+                       "tutorial": ("completed" if full_completed else
+                                    "failed" if full_failed else
+                                    "running" if post_snapshot is not None or initial_reward else
+                                    "completed" if story_progress["completed"] else
                                     "failed" if story_progress["blocked"] else
                                     "manual_stage" if tutorial_walk_state == "manual_stage" else
                                     "waiting_quest" if not tutorial_task else "running"),
                        "tutorial_stage": story_progress["stage"],
-                       "story_paused": bool(archive and archive.state["paused"]),
+                       "story_paused": (post_paused if post_snapshot is not None
+                                        else bool(archive and archive.state["paused"])),
                        "route_progress": (dict(name=tutorial_task or "Маршрут",
                                                point=route["index"], total=route["total"])
                                           if route else None),
@@ -1498,6 +1639,9 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                 return 1
         while not stopping:
             if story_disconnected:
+                if post_quests is not None and post_quests.completed:
+                    report("stopped")
+                    return 0
                 report(network_failure or "closed")
                 return 1
             if auth_block is not None:
@@ -1505,10 +1649,16 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                 return 1
             if bot.session.is_reconnecting():
                 if story_mode and story_started:
+                    if post_quests is not None and post_quests.completed:
+                        report("stopped")
+                        return 0
                     report("closed")
                     return 1
                 report("connecting")
             elif network_failure is not None:
+                if post_quests is not None and post_quests.completed:
+                    report("stopped")
+                    return 0
                 report(network_failure)
                 return 1
             elif bot.api.is_connected():
@@ -1538,7 +1688,8 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                         server_queue_text = None
                 if story_mode and not spawn_sent and auth_state in ("authenticated", "submitted"):
                     with lock:
-                        option = next((v for v in (spawn_options or []) if type(v) is int and v >= 0), None)
+                        option = (station_spawn_choice(spawn_options) if slava_reg else
+                                  next((v for v in (spawn_options or []) if type(v) is int and v >= 0), None))
                     if option is not None:
                         spawn_sent = True
                         try:
@@ -1611,7 +1762,52 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                                 shop_visit.note(line)
                 waiting_guide = story_mode and menus.shop_guide_pending
                 modal = waiting_guide or (prompt is not None and prompt.kind in ("guide", "call"))
-                if archive:
+                # Do not run two action schedulers on the same bot session.
+                # Once the intro reward exists, the post controller is the only
+                # owner of movement, dialogs and local commands.
+                if post_quests is not None:
+                    # The post branch continues past the intro-only scheduler
+                    # below, so process manual controls here as well.  They
+                    # set post_paused and cannot be overwritten by auto-route.
+                    execute_control(bot.api, auth_state)
+                    press_on_arrival(bot.api, auth_state)
+                    ready = (bot.session.connected and not story_disconnected and not manual
+                             and not post_paused and auth_state in ("authenticated", "submitted"))
+                    tick_post_quests(bot.api, ready=ready)
+                    if post_quests.failed:
+                        report(auth_state)
+                        return 1
+                    if post_quests.completed:
+                        now = time.monotonic()
+                        if not post_finishing:
+                            post_finishing = True
+                            post_exit_started = now
+                            # Ask the server to close the session first.  The
+                            # local socket is closed as a fallback below; the
+                            # worker must never wait on its own process handle.
+                            try:
+                                bot.api.sendchat("/exit")
+                            except Exception:
+                                pass
+                        elif now - post_exit_started >= 3.0:
+                            try:
+                                bot.api.disconnect()
+                            except Exception:
+                                pass
+                            stopping = True
+                            report("stopped")
+                            return 0
+                    # Skip every intro-only action in the rest of this loop.
+                    # report() publishes the post controller's chain status;
+                    # the next account is released by main.py only after the
+                    # actual process exit, not after this confirmation.
+                    report(auth_state)
+                    if handle is None:
+                        time.sleep(0.05)
+                    else:
+                        handle.wait_loop(0.05)
+                    continue
+                elif archive:
                     if slava_reg and approach.route and last_task_key not in (None, APPROACH_TASK):
                         # Relinquish this route before the kiosk starts its own walk.
                         approach.tick(bot.api, spawn=spawn_number, enabled=False)
@@ -2223,10 +2419,11 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                         with lock:
                             nearby_pickups = []
                             pickup_scan = {"state": "error", "error": type(exc).__name__}
-                if archive and archive.verified_reward():
-                    tutorial_trace.append("Дядя Слава · сервер подтвердил выплату 20 000 ₽, завершаю работу")
-                    report("stopped")
-                    return 0
+                intro_complete = ((archive is not None and archive.verified_reward())
+                                  or (archive is None and story_guard is not None and story_guard.completed))
+                if intro_complete and post_quests is None:
+                    tutorial_trace.append("Дядя Слава · вводное обучение завершено; продолжаем постсюжетные задания")
+                    activate_post_quests()
                 report(auth_state)
             elif bot.session.is_handshake_recovery_pending():
                 report("connecting")

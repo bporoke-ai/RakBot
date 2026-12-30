@@ -1,8 +1,4 @@
-"""Offline checks for SLAVA REG: IP:port, then one list «Name_Surname: пароль» per existing account (1-5).
-
-Accounts run one after another: the next one starts only after the previous quest client has exited.
-No Telegram traffic and no game connections: the launcher, state reads and proxy picks are patched.
-"""
+"""Offline checks for SLAVA REG and its five-account wave barrier."""
 import asyncio
 import os
 import pathlib
@@ -19,13 +15,16 @@ import rakbot  # noqa: E402
 
 SERVER = ("80.66.82.19", 7030)
 LIST = "Ivan_Petrov: first-pass\nOleg_Smirnov: second-pass"
+SIX_LIST = LIST + ("\nPavel_Ivanov: third-pass\nDelta_Test: fourth-pass"
+                   "\nEcho_Test: fifth-pass\nFoxtrot_Test: sixth-pass")
 
 
 class FakeProc:
-    """Alive for `alive_polls` checks, then exits. Records the exit in the shared log."""
+    """Alive for a few polls, then exits and records the exit in the shared log."""
 
     def __init__(self, nick, log, alive_polls=3):
         self.nick, self.log, self.left, self.exited = nick, log, alive_polls, False
+        self.status_snapshot = None
 
     def poll(self):
         if self.exited:
@@ -34,6 +33,12 @@ class FakeProc:
             self.left -= 1
             return None
         self.exited = True
+        if self.status_snapshot is not None and getattr(self, "complete_on_exit", True):
+            # This is an explicit full-chain confirmation, not merely process
+            # exit or the intro reward.
+            self.status_snapshot["story_chain"] = {"completed": True}
+            self.status_snapshot["story_chain_completed"] = True
+            self.status_snapshot["tutorial"] = "completed"
         self.log.append(("exit", self.nick))
         return 0
 
@@ -60,10 +65,13 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
         self.log = []
         self.procs = {}
         self.alive_polls = 3
+        self.complete_on_exit = True
 
     def fake_launch(self, ip, port, nick, mode, password, proxy, tutorial, **kwargs):
         self.log.append(("launch", nick, mode, password, tutorial))
         proc = FakeProc(nick, self.log, self.alive_polls)
+        proc.complete_on_exit = self.complete_on_exit
+        proc.status_snapshot = {"state": "authenticated", "in_world": True, "tutorial": "running"}
         self.procs[nick] = proc
         return proc, rakbot.DATA / f"{nick}.status.json"
 
@@ -101,7 +109,7 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
 
     def test_parse_accepts_colon_and_space_and_keeps_colons_in_password(self):
         pairs, error = main.parse_slava_reg_list(
-            "Ivan_Petrov: first-pass\n\nOleg_Smirnov second:pass\nPavel_Ivanov:  a:b c  \n", 5)
+            "Ivan_Petrov: first-pass\n\nOleg_Smirnov second:pass\nPavel_Ivanov:  a:b c  \n", None)
         self.assertIsNone(error)
         self.assertEqual(pairs, [("Ivan_Petrov", "first-pass"), ("Oleg_Smirnov", "second:pass"),
                                  ("Pavel_Ivanov", "a:b c")])
@@ -121,34 +129,45 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("secret", error)
             self.assertNotIn("s1", error)
 
-    async def test_list_is_deleted_and_launch_is_sequential(self):
+    async def test_list_is_deleted_and_launch_is_wave(self):
         await self.run_flow(LIST)
         self.assertEqual(self.update.message.delete.await_count, 1)  # only the list message
         launches = [item for item in self.log if item[0] == "launch"]
         self.assertEqual([(n, m, p, t) for _, n, m, p, t in launches],
                          [("Ivan_Petrov", "existing", "first-pass", True),
                           ("Oleg_Smirnov", "existing", "second-pass", True)])
-        # The second account must not log in until the first quest client has exited.
+        # Both members of the first wave are launched before either exit.
         order = [item[:2] for item in self.log]
-        self.assertEqual(order, [("launch", "Ivan_Petrov"), ("exit", "Ivan_Petrov"), ("launch", "Oleg_Smirnov"),
-                                 ("exit", "Oleg_Smirnov")])
+        self.assertEqual(order[:2], [("launch", "Ivan_Petrov"), ("launch", "Oleg_Smirnov")])
+        self.assertEqual(set(order[2:]), {("exit", "Ivan_Petrov"), ("exit", "Oleg_Smirnov")})
         self.assertEqual(self.ctx.bot_data["batch_total"], 2)
         self.assertNotIn("first-pass", self.all_sent_text())
         self.assertNotIn("second-pass", self.all_sent_text())
 
-    async def test_stuck_account_is_stopped_after_timeout_and_not_requeued(self):
+    async def test_exit_without_confirmed_story_stops_queue(self):
+        self.complete_on_exit = False
+        await self.run_flow(SIX_LIST)
+        launched = [item[1] for item in self.log if item[0] == "launch"]
+        self.assertEqual(launched, ["Ivan_Petrov", "Oleg_Smirnov", "Pavel_Ivanov", "Delta_Test", "Echo_Test"])
+        self.assertNotIn("Foxtrot_Test", self.procs)
+        self.assertTrue(self.ctx.bot_data["batch_queue_settled"])
+
+    async def test_stuck_account_stops_queue_without_starting_next(self):
         async def stop(entry):
             entry["process"].left = 0  # the terminated client exits on the next check
 
-        self.alive_polls = 10 ** 6  # a stuck quest client that never exits on its own
+        self.alive_polls = 10 ** 6
+        self.complete_on_exit = False
         with (patch.object(main, "SLAVA_REG_ACCOUNT_TIMEOUT_SEC", 0),
               patch.object(main, "stop_process", new_callable=AsyncMock, side_effect=stop) as stop_mock):
-            await self.run_flow(LIST)
-        # Each stuck client is stopped at its own deadline, and the queue still moves on to the next one.
-        self.assertEqual([c.args[0]["nick"] for c in stop_mock.await_args_list], ["Ivan_Petrov", "Oleg_Smirnov"])
+            await self.run_flow(SIX_LIST)
+        stopped = {c.args[0]["nick"] for c in stop_mock.await_args_list}
+        self.assertTrue(stopped)
+        self.assertTrue(stopped <= {"Ivan_Petrov", "Oleg_Smirnov", "Pavel_Ivanov", "Delta_Test", "Echo_Test"})
         launched = [item[1] for item in self.log if item[0] == "launch"]
-        self.assertEqual(launched, ["Ivan_Petrov", "Oleg_Smirnov"])
-        self.assertTrue(self.procs["Ivan_Petrov"].exited)
+        self.assertEqual(launched, ["Ivan_Petrov", "Oleg_Smirnov", "Pavel_Ivanov", "Delta_Test", "Echo_Test"])
+        self.assertNotIn("Foxtrot_Test", self.procs)
+        self.assertTrue(self.ctx.bot_data["batch_queue_settled"])
 
     async def test_invalid_list_never_launches_and_message_is_removed(self):
         with patch.object(rakbot, "launch", side_effect=self.fake_launch) as launch:
@@ -176,12 +195,12 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.data["step"], "slava_reg_list")
             self.assertNotIn("launch_task", self.ctx.bot_data)
 
-    async def test_five_is_the_maximum(self):
-        names = "Alpha Beta Gamma Delta Epsilon Zeta".split()
-        six = "\n".join(f"Test_{name}: pass{i}" for i, name in enumerate(names))
-        pairs, error = main.parse_slava_reg_list(six, main.slava_limit())
-        self.assertEqual(pairs, [])
-        self.assertIn("не больше 5", error)
+    def test_no_fixed_thirty_account_cap(self):
+        names = [f"Test_Name{chr(65 + i // 26)}{chr(65 + i % 26)}" for i in range(31)]
+        text = "\n".join(f"{nick}: pass{i}" for i, nick in enumerate(names))
+        pairs, error = main.parse_slava_reg_list(text, main.slava_limit())
+        self.assertIsNone(error)
+        self.assertEqual(len(pairs), 31)
 
     def test_no_random_generation_in_slava_reg(self):
         source = Path(main.__file__).read_text(encoding="utf-8")
