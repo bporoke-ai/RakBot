@@ -129,7 +129,7 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("secret", error)
             self.assertNotIn("s1", error)
 
-    async def test_list_is_deleted_and_launch_is_wave(self):
+    async def test_list_is_deleted_and_launch_is_rolling(self):
         await self.run_flow(LIST)
         self.assertEqual(self.update.message.delete.await_count, 1)  # only the list message
         launches = [item for item in self.log if item[0] == "launch"]
