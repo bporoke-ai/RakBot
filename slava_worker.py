@@ -136,9 +136,10 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
         source_story = os.environ.get("RAKBOT_SLAVA_ENGINE", "source") != "legacy"
     source_story = story_mode and source_story
     archive = None
-    # ``archive`` describes only the 30-stage Uncle Slav intro.  Once its
-    # reward is verified, a separate controller owns the remaining quests;
-    # its completion is the only completion signal published to main.py.
+    # ``archive`` describes only the 30-stage Uncle Slav intro.  For new
+    # accounts a separate controller owns the remaining quests after its
+    # reward is verified.  SLAVA REG (existing accounts) instead exits right
+    # after that verified reward — see intro_complete in the main loop.
     post_quests = None
     post_paused = False
     post_finishing = False
@@ -1454,13 +1455,20 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                 approach_status = None
             post_snapshot = post_quests.snapshot() if post_quests is not None else None
             initial_reward = archive.verified_reward() if archive else None
-            full_completed = bool(post_snapshot and post_snapshot.get("completed"))
+            # SLAVA REG is terminal at the verified intro reward: there is no
+            # bank/post-story trip for existing accounts.  New accounts keep
+            # the full post-story chain as their only completion signal.
+            reg_completed = bool(slava_reg and (initial_reward is not None
+                                                or (story_guard is not None and story_guard.completed)))
+            full_completed = bool(post_snapshot and post_snapshot.get("completed")) or reg_completed
             full_failed = bool(post_snapshot and post_snapshot.get("failed"))
             action_status = ((approach_status or story_actions.status) if story_mode else
                              story_actions.status if kiosk_run is not None else None)
             if kiosk_run is not None and story_actions.stage != "kiosk":
                 action_status = kiosk_run.status
-            if post_snapshot is not None:
+            if reg_completed:
+                action_status = "Сюжет пройден · получено 20 000 ₽"
+            elif post_snapshot is not None:
                 action_status = post_snapshot.get("status")
             elif archive and (archive.state["stage"] > 1 or archive.state["paused"]):
                 action_status = archive.status
@@ -1505,11 +1513,15 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                        "failure": last_failure, "spawn_options": spawn_options,
                        "tutorial_task": tutorial_task if tutorial or normalize(tutorial_task) == APPROACH_TASK else None,
                        "story_progress": story_progress,
-                       "story_chain": post_snapshot,
+                       "story_chain": post_snapshot if post_snapshot is not None else (
+                           {"completed": True, "step": "intro_reward", "status": action_status,
+                            "amount": 20_000} if reg_completed else None),
                        "story_chain_completed": full_completed,
+                       "story_completed": full_completed,
                        "story_source": bool(archive),
-                       # Keep the intro reward as diagnostics, but never use
-                       # it as the full-chain completion signal.
+                       # For new accounts the intro reward is only diagnostics
+                       # until the post-story chain completes.  For SLAVA REG
+                       # it is the terminal signal published above.
                        "story_initial_reward": initial_reward,
                        "story_reward": initial_reward if full_completed else None,
                        "spawn_approach": approach_status,
@@ -2422,6 +2434,17 @@ def worker(profile, mode, *, engine, source_story=None, handle=None, proxy=None)
                 intro_complete = ((archive is not None and archive.verified_reward())
                                   or (archive is None and story_guard is not None and story_guard.completed))
                 if intro_complete and post_quests is None:
+                    if slava_reg:
+                        # SLAVA REG (existing accounts) ends as it originally
+                        # did: as soon as the server-verified 20 000 reward is
+                        # in, report the terminal status and exit.  Returning
+                        # from the worker closes the client socket, i.e. the
+                        # bot disconnects from the server; main.py then sends
+                        # account.json and launches the next queued account.
+                        # No bank/post-story quests are started here.
+                        tutorial_trace.append("Дядя Слава · сервер подтвердил выплату 20 000 ₽, отключаюсь от сервера")
+                        report("stopped")
+                        return 0
                     tutorial_trace.append("Дядя Слава · вводное обучение завершено; продолжаем постсюжетные задания")
                     activate_post_quests()
                 report(auth_state)

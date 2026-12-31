@@ -687,8 +687,8 @@ async def taken_nick_retries():
     """«Ник занят» on the server — the bot takes another free RP name instead of failing."""
     root = pathlib.Path(tempfile.mkdtemp())
     joins = []
-    scripted = iter(["Ivan_Smirnov", "Ivan_Sidorov"])
-    taken = {"ivan_petrov", "ivan_smirnov"}
+    scripted = iter(["Leonid_Perevragin", "Sasha_Regehenov"])
+    taken = {"ivan_petrov", "leonid_perevragin"}
 
     def fake_launch(ip, port, nick, mode, password, proxy, tutorial, **kwargs):
         joins.append(nick)
@@ -726,9 +726,9 @@ async def taken_nick_retries():
 
 joins, entry, frames = asyncio.run(taken_nick_retries())
 check("a nickname taken on the server is retried with another RP name",
-      joins == ["Ivan_Petrov", "Ivan_Smirnov", "Ivan_Sidorov"], joins)
+      joins == ["Ivan_Petrov", "Leonid_Perevragin", "Sasha_Regehenov"], joins)
 check("the promo bot finally enters under the free nickname",
-      entry["nick"] == "Ivan_Sidorov" and entry.get("entered") is True
+      entry["nick"] == "Sasha_Regehenov" and entry.get("entered") is True
       and entry.get("promo_original_nick") == "Ivan_Petrov",
       (entry["nick"], entry.get("entered"), entry.get("promo_original_nick")))
 check("the chat explains that the nickname was taken on the server",

@@ -1206,6 +1206,8 @@ _FIRST_NAMES = (
     "Egor", "Evgeniy", "Ivan", "Igor", "Ilya", "Kirill", "Konstantin", "Lev",
     "Leonid", "Maksim", "Matvey", "Mikhail", "Nikita", "Nikolay", "Oleg", "Pavel",
     "Petr", "Roman", "Ruslan", "Sergey", "Stepan", "Timofey", "Fedor", "Yuriy", "Yaroslav",
+    "Sasha", "Misha", "Dima", "Vanya", "Kolya", "Zhenya", "Lesha", "Gosha", "Grisha", "Fedya",
+    "Petya", "Tolya",
 )
 _SURNAMES = (
     "Abramov", "Avdeev", "Alekseev", "Andreev", "Antonov", "Afanasyev", "Baranov",
@@ -1223,28 +1225,13 @@ _SURNAMES = (
     "Tikhonov", "Tkachev", "Titov", "Fedorov", "Filippov", "Frolov", "Kharitonov",
     "Khromov", "Tsvetkov", "Chernov", "Shestakov", "Shirokov", "Shubin", "Yakovlev",
 )
-
-
-def random_nick(ip, port, used, *, busy=None):
-    """Random RP `Name_Surname` free locally; `busy` (players online) are skipped too."""
-    online = {str(nick).casefold() for nick in (busy or ()) if nick}
-    batch = {str(nick).casefold() for nick in used if nick}
-    surnames = len(_SURNAMES)
-    total = len(_FIRST_NAMES) * surnames
-    start = secrets.randbelow(total)
-    for ignore_online in (False, True):
-        for offset in range(total):
-            first, last = divmod((start + offset) % total, surnames)
-            nick = f"{_FIRST_NAMES[first]}_{_SURNAMES[last]}"
-            key = nick.casefold()
-            if key in batch or profile_path(ip, port, nick).exists():
-                continue
-            if not ignore_online and key in online:
-                continue
-            return nick
-    raise ValueError("Все сочетания имён и фамилий для этого сервера уже заняты")
-
-
+# Less common RP surnames used by the nickname generator.  They sit alongside
+# the familiar list so regenerated nicks do not collapse into Ivan_Petrov /
+# Ivan_Ivanov-style repeats.
+_EXTRA_SURNAMES = (
+    "Perevragin", "Regehenov", "Peregudov", "Perevalov", "Perezhogin", "Pereverzin",
+    "Regentov", "Regalov", "Reginov", "Rehkov",
+)
 _STORY_SURNAME_ROOTS = (
     "Al", "Bel", "Bor", "Dar", "Dor", "Gor", "Kar", "Kor", "Lar", "Lis", "Mel", "Mir",
     "Mor", "Nov", "Or", "Rad", "Ros", "Sav", "Ser", "Siv", "Sol", "Tor", "Vel", "Vor",
@@ -1254,6 +1241,45 @@ _STORY_SURNAME_LINKS = (
     "ila", "ina", "ira", "iva", "oba", "oda", "ola", "ona", "ora", "uda", "ula", "una",
 )
 _STORY_SURNAME_ENDS = ("nov", "mov", "rov", "kov", "lin", "nin", "rin", "tin")
+
+
+def _surname_pool():
+    """All surnames available to the RP nickname generators.
+
+    The pool combines the familiar surnames, the extra uncommon surnames above
+    (for example ``Perevragin`` and ``Regehenov``) and the generated
+    root+link+ending combinations used for story nicks.  Keeping one pool for
+    every generator makes regeneration produce genuinely fresh
+    ``Name_Surname`` pairs instead of walking only the short classic list.
+    """
+    generated = (
+        root + link + ending
+        for root in _STORY_SURNAME_ROOTS
+        for link in _STORY_SURNAME_LINKS
+        for ending in _STORY_SURNAME_ENDS
+    )
+    return tuple(dict.fromkeys((*_SURNAMES, *_EXTRA_SURNAMES, *generated)))
+
+
+def random_nick(ip, port, used, *, busy=None):
+    """Random RP `Name_Surname` free locally; `busy` (players online) are skipped too."""
+    online = {str(nick).casefold() for nick in (busy or ()) if nick}
+    batch = {str(nick).casefold() for nick in used if nick}
+    surnames = _surname_pool()
+    surname_count = len(surnames)
+    total = len(_FIRST_NAMES) * surname_count
+    start = secrets.randbelow(total)
+    for ignore_online in (False, True):
+        for offset in range(total):
+            first, last = divmod((start + offset) % total, surname_count)
+            nick = f"{_FIRST_NAMES[first]}_{surnames[last]}"
+            key = nick.casefold()
+            if key in batch or profile_path(ip, port, nick).exists():
+                continue
+            if not ignore_online and key in online:
+                continue
+            return nick
+    raise ValueError("Все сочетания имён и фамилий для этого сервера уже заняты")
 
 
 def random_story_nick(ip, port, used, *, first_name=None):
@@ -1268,14 +1294,14 @@ def random_story_nick(ip, port, used, *, first_name=None):
     first = first_name or secrets.choice(_FIRST_NAMES)
     if first not in _FIRST_NAMES:
         raise ValueError("Некорректное имя для автоматического запуска сюжета")
-    links = len(_STORY_SURNAME_LINKS)
-    endings = len(_STORY_SURNAME_ENDS)
-    total = len(_STORY_SURNAME_ROOTS) * links * endings
-    start = secrets.randbelow(total)
-    for offset in range(total):
-        root, rest = divmod((start + offset) % total, links * endings)
-        link, end = divmod(rest, endings)
-        surname = _STORY_SURNAME_ROOTS[root] + _STORY_SURNAME_LINKS[link] + _STORY_SURNAME_ENDS[end]
+    # Story nicks use only the uncommon/generated part of the pool (the
+    # extra surnames plus root+link+ending combinations), never the short
+    # classic list that produced Ivan_Petrov/Ivan_Ivanov repeats.
+    classic = {surname.casefold() for surname in _SURNAMES}
+    surnames = tuple(surname for surname in _surname_pool() if surname.casefold() not in classic)
+    start = secrets.randbelow(len(surnames))
+    for offset in range(len(surnames)):
+        surname = surnames[(start + offset) % len(surnames)]
         if surname.casefold() not in excluded:
             return f"{first}_{surname}"
     raise ValueError("На данном сервере исчерпаны фамилии для автоматического запуска сюжета")
@@ -1353,20 +1379,24 @@ def server_online_nicks(ip, port, timeout=SAMP_QUERY_TIMEOUT):
 def random_rp_nick(ip, port, used, *, first_name=None, busy=None):
     """A random free RP nickname `Name_Surname` — real RP names, never a taken one.
 
-    Both parts come from the RP lists (`_FIRST_NAMES` / `_SURNAMES`), the walk starts at a
-    `secrets`-shuffled position, so two batches never try the same order. Skipped: nicks of
-    the current batch, profiles saved for this endpoint and the online players reported by
-    the server. If the whole pool looks busy locally, a random combination is still returned
-    and the caller retries on the server's «Ник уже занят».
+    The first name comes from `_FIRST_NAMES`; the surname comes from
+    `_surname_pool()` — the classic list plus uncommon and generated surnames
+    such as ``Perevragin``/``Regehenov``.  The walk starts at a
+    `secrets`-shuffled position, so two batches never try the same order.
+    Skipped: nicks of the current batch, profiles saved for this endpoint and
+    the online players reported by the server. If the whole pool looks busy
+    locally, a random combination is still returned and the caller retries on
+    the server's «Ник уже занят».
     """
     if first_name is not None and first_name not in _FIRST_NAMES:
         raise ValueError("Некорректное имя для автоматического RP-ника")
     firsts = (first_name,) if first_name else _FIRST_NAMES
+    surnames = _surname_pool()
     batch = {nick.casefold() for nick in used}
     online = {nick.casefold() for nick in (busy or ()) if nick}
     saved = saved_rp_nicks(ip, port)
     taken_surnames = {nick.partition("_")[2].casefold() for nick in saved | batch}
-    total = len(firsts) * len(_SURNAMES)
+    total = len(firsts) * len(surnames)
     start = secrets.randbelow(total)
     # 1 — strictly free: nobody online, never registered here, even the surname is new;
     # 2 — online players still avoided, a repeated surname is fine;
@@ -1374,7 +1404,7 @@ def random_rp_nick(ip, port, used, *, first_name=None, busy=None):
     for stage in (1, 2, 3):
         for offset in range(total):
             index = (start + offset) % total
-            nick = f"{firsts[index // len(_SURNAMES)]}_{_SURNAMES[index % len(_SURNAMES)]}"
+            nick = f"{firsts[index // len(surnames)]}_{surnames[index % len(surnames)]}"
             key = nick.casefold()
             if key in batch or key in saved:
                 continue
