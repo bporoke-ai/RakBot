@@ -56,7 +56,7 @@ with TemporaryDirectory() as folder, patch.object(rakbot, "DATA", pathlib.Path(f
         nick = rakbot.random_nick("127.0.0.1", 5125, nicks)
         nicks.add(nick.casefold())
         first, last = nick.split("_")
-        assert first in rakbot._FIRST_NAMES and last in rakbot._SURNAMES
+        assert first in rakbot._FIRST_NAMES and last in rakbot._surname_pool()
         assert main.parse_nick_lines(nick) == ([nick], None)
     check("generated batch has 150 valid unique names", len(nicks) == 150)
 
@@ -89,8 +89,11 @@ with TemporaryDirectory() as folder:
               [nick for nick in nicks if not RP.fullmatch(nick)][:3])
         check("rp nick fits the 32 char limit", all(len(nick) <= 32 for nick in nicks))
         check("rp nick parts come from the RP name lists",
-              all(nick.split("_")[0] in rakbot._FIRST_NAMES and nick.split("_")[1] in rakbot._SURNAMES
+              all(nick.split("_")[0] in rakbot._FIRST_NAMES and nick.split("_")[1] in rakbot._surname_pool()
                   for nick in nicks))
+        check("rp pools include diminutive names and uncommon surnames",
+              "Sasha" in rakbot._FIRST_NAMES and "Leonid" in rakbot._FIRST_NAMES
+              and "Perevragin" in rakbot._surname_pool() and "Regehenov" in rakbot._surname_pool())
         check("rp nicks are random, not a walk down the list", len(set(nicks)) > 40, len(set(nicks)))
 
         batch, used = [], set()
@@ -128,7 +131,8 @@ with TemporaryDirectory() as folder:
         except ValueError:
             check("rp nick rejects a non RP first name", True)
 
-    with patch.object(rakbot, "_FIRST_NAMES", ("Ivan",)), patch.object(rakbot, "_SURNAMES", ("Petrov",)):
+    with patch.object(rakbot, "_FIRST_NAMES", ("Ivan",)), patch.object(rakbot, "_SURNAMES", ("Petrov",)), \
+            patch.object(rakbot, "_surname_pool", lambda: ("Petrov",)):
         try:
             rakbot.random_rp_nick("127.0.0.1", 5125, {"ivan_petrov"}, busy={"Ivan_Petrov"})
             check("rp nick raises when every name is taken", False, "no error")

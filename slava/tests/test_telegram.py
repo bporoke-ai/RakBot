@@ -34,9 +34,34 @@ class StoryCompletionReport(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data["filename"], "account.json")
             self.assertTrue(data["protect_content"])
             document = json.load(data["document"])
-            self.assertEqual(set(document), {"ip", "port", "nick", "password"})
+            self.assertEqual(set(document), {"ip", "ip_port", "port", "nick", "password", "story_completed"})
+            self.assertEqual(document["ip_port"], f"{document['ip']}:{document['port']}")
+            self.assertTrue(document["story_completed"])
             self.assertIn(document["nick"], {"Story_Done", "Other_Done"})
             self.assertNotIn("amount", document)
+
+    async def test_record_mirrors_story_result_into_local_profile(self):
+        with TemporaryDirectory() as folder:
+            status = Path(folder) / "status.json"
+            profile = Path(folder) / "account.json"
+            profile.write_text(json.dumps(
+                {"ip": "192.0.2.1", "port": 5125, "nick": "Story_Done", "password": "444444",
+                 "device_seed": "seed"}))
+            process = SimpleNamespace(status_snapshot={"story_chain_completed": True})
+            entry = {"nick": "Story_Done", "status": status, "process": process}
+            account = main._record_story_account_result(entry, "192.0.2.1", 5125)
+            self.assertEqual(account["ip_port"], "192.0.2.1:5125")
+            self.assertTrue(account["story_completed"])
+            saved = json.loads(profile.read_text())
+            self.assertEqual(saved["device_seed"], "seed")
+            self.assertEqual(saved["ip_port"], "192.0.2.1:5125")
+            self.assertTrue(saved["story_completed"])
+
+            process.status_snapshot = {}
+            entry = {"nick": "Story_Done", "status": status, "process": process}
+            account = main._record_story_account_result(entry, "192.0.2.1", 5125)
+            self.assertFalse(account["story_completed"])
+            self.assertFalse(json.loads(profile.read_text())["story_completed"])
 
     async def test_failed_delivery_is_not_retried_blindly(self):
         process = SimpleNamespace(
@@ -146,7 +171,7 @@ class Launch(unittest.IsolatedAsyncioTestCase):
 
 
 class StoryNickRetry(unittest.IsolatedAsyncioTestCase):
-    async def test_conflict_replaces_only_surname_in_the_same_slot(self):
+    async def test_conflict_regenerates_full_nick_in_the_same_slot(self):
         for streams in (1, 2):
             with self.subTest(streams=streams):
                 await self.run_conflict(streams)
@@ -172,6 +197,7 @@ class StoryNickRetry(unittest.IsolatedAsyncioTestCase):
             entry["process"].state = "stopped"
 
         with TemporaryDirectory() as folder, patch.object(main.rakbot, "DATA", Path(folder)), \
+                patch.object(main.rakbot, "random_story_nick", return_value="Sasha_Regehenov") as story_nick, \
                 patch.object(main.rakbot, "launch", side_effect=fake_launch), \
                 patch.object(main, "read_state_info", side_effect=read_state_info), \
                 patch.object(main, "stop_process", side_effect=stop), \
@@ -186,7 +212,10 @@ class StoryNickRetry(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(attempts), 2)
         self.assertNotEqual(attempts[0], attempts[1])
-        self.assertTrue(attempts[1].startswith("Ivan_"))
+        # Regeneration is a completely new Name_Surname, not the same first
+        # name with another surname (no Ivan_Petrov -> Ivan_Ivanov repeats).
+        self.assertEqual(attempts[1], "Sasha_Regehenov")
+        self.assertNotIn("first_name", story_nick.call_args.kwargs)
         self.assertEqual(list(shared["bots"]), [1])
         self.assertEqual(shared["bots"][1]["nick"], attempts[1])
         self.assertTrue(shared["bots"][1]["account_ready"])

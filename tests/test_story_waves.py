@@ -1,4 +1,4 @@
-"""Offline regressions for parallel five-account Story waves."""
+"""Offline regressions for the SLAVA REG rolling five-account window."""
 import asyncio
 import json
 import os
@@ -105,8 +105,14 @@ class StoryWaveTests(unittest.IsolatedAsyncioTestCase):
     def complete(self, nick, kind="chain"):
         proc = self.procs[nick]
         if kind == "intro":
+            # The SLAVA REG worker's terminal signal: verified 20 000 reward,
+            # published as a completed story_chain before it disconnects.
             proc.status_snapshot["tutorial"] = "completed"
+            proc.status_snapshot["story_initial_reward"] = {"amount": 20000}
             proc.status_snapshot["story_reward"] = {"amount": 20000}
+            proc.status_snapshot["story_chain"] = {"completed": True, "step": "intro_reward"}
+            proc.status_snapshot["story_chain_completed"] = True
+            proc.status_snapshot["story_completed"] = True
         elif kind == "chain":
             proc.status_snapshot["story_chain"] = {"completed": True, "completed_at": 123.0}
             proc.status_snapshot["story_chain_completed"] = True
@@ -120,33 +126,31 @@ class StoryWaveTests(unittest.IsolatedAsyncioTestCase):
         proc.returncode = returncode
         proc.state_snapshot = {"state": "stopped"}
 
-    async def test_next_wave_waits_for_all_five_full_chain_and_clean_exit(self):
+    async def test_next_account_replaces_finished_member_after_intro_reward_and_clean_exit(self):
         shared, task = self.start(6)
         await self.wait_until(lambda: len(self.launched()) == 5)
         await asyncio.sleep(0.05)
         self.assertEqual(self.launched(), [f"Bot{i}_Test" for i in range(1, 6)])
 
-        # The intro reward is not enough to release the wave.
+        # The verified 20 000 reward alone is not enough while the client is
+        # still connected: the slot is freed only by the clean exit.
         self.complete("Bot1_Test", kind="intro")
         await asyncio.sleep(0.05)
         self.assertEqual(len(self.launched()), 5)
+        self.assertTrue(self.procs["Bot1_Test"].alive)
 
-        # Full chain is not enough while a process is still alive.
-        for i in range(1, 6):
-            self.complete(f"Bot{i}_Test")
-        await asyncio.sleep(0.05)
-        self.assertEqual(len(self.launched()), 5)
-        self.assertTrue(all(self.procs[f"Bot{i}_Test"].alive for i in range(1, 6)))
-
-        for i in range(1, 5):
-            self.finish(f"Bot{i}_Test")
-        await asyncio.sleep(0.05)
-        self.assertEqual(len(self.launched()), 5, "one live member must hold the barrier")
-
-        self.finish("Bot5_Test")
+        # Bot1 disconnects after the reward: Bot6 immediately takes its slot
+        # even though Bot2..Bot5 are still in game (rolling window, no barrier).
+        self.finish("Bot1_Test")
         await self.wait_until(lambda: len(self.launched()) == 6)
-        self.complete("Bot6_Test")
+        self.assertEqual(self.launched()[5], "Bot6_Test")
+        self.assertTrue(all(self.procs[f"Bot{i}_Test"].alive for i in range(2, 6)))
+
+        self.complete("Bot6_Test", kind="intro")
         self.finish("Bot6_Test")
+        for i in range(2, 6):
+            self.complete(f"Bot{i}_Test", kind="intro")
+            self.finish(f"Bot{i}_Test")
         result = await asyncio.wait_for(task, 2)
         self.assertTrue(result)
 
@@ -162,9 +166,18 @@ class StoryWaveTests(unittest.IsolatedAsyncioTestCase):
             {f"Bot{i}_Test" for i in range(1, 7)},
         )
         for payload in payloads:
-            self.assertEqual(set(payload), {"ip", "port", "nick", "password"})
+            self.assertEqual(
+                set(payload),
+                {"ip", "ip_port", "port", "nick", "password", "story_completed"},
+            )
+            self.assertEqual(payload["ip"], "80.66.82.51")
+            self.assertEqual(payload["ip_port"], "80.66.82.51:5125")
+            self.assertEqual(payload["port"], 5125)
+            self.assertTrue(payload["story_completed"])
+            number = int(payload["nick"].removeprefix("Bot").split("_")[0])
+            self.assertEqual(payload["password"], f"pass{number}")
 
-    async def test_failed_member_never_releases_next_wave(self):
+    async def test_failed_member_never_releases_next_account(self):
         shared, task = self.start(6)
         await self.wait_until(lambda: len(self.launched()) == 5)
         self.finish("Bot1_Test", returncode=1)
@@ -176,7 +189,7 @@ class StoryWaveTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(shared["batch_queue_settled"])
         self.assertTrue(all(not self.procs[f"Bot{i}_Test"].alive for i in range(1, 6)))
 
-    async def test_clean_exit_without_full_chain_never_releases_next_wave(self):
+    async def test_clean_exit_without_story_never_releases_next_account(self):
         shared, task = self.start(6)
         await self.wait_until(lambda: len(self.launched()) == 5)
         for i in range(1, 6):
