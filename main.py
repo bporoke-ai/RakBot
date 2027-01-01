@@ -20,6 +20,8 @@ from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import rakbot
+from hacking import (HACKING_MAX_NICKS, HACKING_PASSWORDS, HACKING_WAVE_SIZE,
+                     parse_hacking_nicks, run_hacking)
 from promo import CODE as PROMO_CODE
 from slava.routes import progress_text
 from story_log import format_story_log
@@ -1662,6 +1664,7 @@ def menu():
     return keyboard([
         [("👴 Квесты Дяди Славы", "mode:slava")],
         [("🔑 SLAVA REG · свои аккаунты", "mode:slava_reg")],
+        [("🔓 HACKING · подбор пароля", "mode:hacking")],
         [("👤 Аккаунты", "section:accounts"), ("🧪 Тесты", "section:tests")],
         [("📊 Статус", "status"), ("⏹ Остановить всех", "stop")],
         [("Промо-М67", "promo"), ("♾ Безлимит", "unlimited")],
@@ -1713,6 +1716,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                               "👤 Аккаунты — вход и новые аккаунты\n"
                               "👴 Квесты Дяди Славы — новые аккаунты волнами по 5 после сюжета\n"
                               "🔑 SLAVA REG — список своих аккаунтов одним сообщением: Name_Surname: пароль\n"
+                              "🔓 HACKING — до 50 ников волнами по 5, пароли 123123 / 123456 / qwerty\n"
                               "🧪 Тесты — проверочные запуски\n"
                               "Промо-М67 — награды по промокоду за одну партию\n"
                               "♾ Безлимит — те же награды партиями по 5, пока не нажмёшь «Стоп»\n"
@@ -1745,6 +1749,18 @@ async def begin_mode(update, context, mode):
                           "После входа бот определит спавн, подойдёт к Дяде Славе и начнёт сюжет. "
                           "В игре одновременно до 5 аккаунтов в порядке списка: как только бот получит "
                           "20 000 ₽ за сюжет, он отключится от сервера, и сразу зайдёт следующий.",
+                          reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+        return
+    if mode == "hacking":
+        context.user_data.update(step="hacking_endpoint", mode=mode, nicks=[])
+        await show_screen(update,
+                          "🔓 HACKING\n\n"
+                          "1) Отправьте IP:порт сервера (например, 80.66.82.19:7030).\n"
+                          f"2) Затем до {HACKING_MAX_NICKS} ников (Nick_Name) — одним сообщением по одному "
+                          "в строке или по одному с кнопкой «▶ Запустить».\n\n"
+                          f"Для каждого ника бот пробует пароли {', '.join(HACKING_PASSWORDS)} по порядку. "
+                          f"Ники заходят волнами по {HACKING_WAVE_SIZE}; если бот сумел войти, "
+                          "он пишет в чат, что бот в игре.",
                           reply_markup=keyboard([[("↩ Отмена", "menu")]]))
         return
     if mode == "promo":
@@ -1974,6 +1990,157 @@ def parse_server_endpoint(value):
     return str(ip), int(port_text)
 
 
+def hacking_nicks_keyboard(count):
+    rows = []
+    if count:
+        rows.append([("▶ Запустить", "hacking:start")])
+    rows.append([("↩ Отмена", "menu")])
+    return keyboard(rows)
+
+
+async def receive_hacking_endpoint(update, context, value):
+    """HACKING step 1: public IPv4 and port in one message."""
+    data = context.user_data
+    back = keyboard([[("↩ Отмена", "menu")]])
+    try:
+        ip, port = parse_server_endpoint(value)
+    except AddressValueError:
+        await show_screen(update,
+                          "Нужен публичный IPv4 и порт в формате IP:порт (например, 80.66.82.19:7030).",
+                          reply_markup=back)
+        return
+    except ValueError:
+        await show_screen(update, "Порт должен быть от 1 до 65535. Формат: IP:порт.", reply_markup=back)
+        return
+    if port is None:
+        await show_screen(update,
+                          "Укажите IP и порт одним сообщением через двоеточие, например 80.66.82.19:7030.",
+                          reply_markup=back)
+        return
+    data.update(ip=ip, port=port, step="hacking_nicks", nicks=[])
+    await show_screen(update,
+                      f"🔓 HACKING · сервер {ip}:{port}\n\n"
+                      f"2) Отправьте до {HACKING_MAX_NICKS} ников одним сообщением "
+                      "(по одному в строке) или добавляйте по одному и нажмите «▶ Запустить».\n"
+                      f"Пароли по порядку: {', '.join(HACKING_PASSWORDS)}. Волны по {HACKING_WAVE_SIZE}.",
+                      reply_markup=hacking_nicks_keyboard(0))
+
+
+async def receive_hacking_nicks(update, context, raw):
+    """HACKING step 2: list of nicks at once, or one nick at a time."""
+    data = context.user_data
+    nicks, error = parse_hacking_nicks(raw)
+    if error:
+        await show_screen(update, "🔓 HACKING\n" + error + "\nОтправьте список заново.",
+                          reply_markup=hacking_nicks_keyboard(len(data.get("nicks", []))))
+        return
+    if len(nicks) > 1:
+        await launch_hacking(update, context, nicks)
+        return
+    existing = data.setdefault("nicks", [])
+    nick = nicks[0]
+    if nick.casefold() in {item.casefold() for item in existing}:
+        await show_screen(update,
+                          f"Ник {nick} уже есть в списке. Добавьте другой или нажмите «▶ Запустить».",
+                          reply_markup=hacking_nicks_keyboard(len(existing)))
+        return
+    if len(existing) >= HACKING_MAX_NICKS:
+        await show_screen(update,
+                          f"Достигнут лимит {HACKING_MAX_NICKS} ников. Нажмите «▶ Запустить».",
+                          reply_markup=hacking_nicks_keyboard(len(existing)))
+        return
+    existing.append(nick)
+    if len(existing) >= HACKING_MAX_NICKS:
+        await launch_hacking(update, context, list(existing))
+        return
+    await show_screen(update,
+                      f"🔓 HACKING · сервер {data['ip']}:{data['port']}\n"
+                      f"Ников в списке: {len(existing)}/{HACKING_MAX_NICKS}. Последний: {nick}\n"
+                      "Пришлите ещё ник или нажмите «▶ Запустить».",
+                      reply_markup=hacking_nicks_keyboard(len(existing)))
+
+
+async def launch_hacking(update, context, nicks):
+    """Start the HACKING runner in the shared launch_task slot."""
+    data = context.user_data
+    ip, port = data["ip"], data["port"]
+    if running(context):
+        data.clear()
+        await show_screen(update, "Сначала остановите запущенные RakBot.", reply_markup=menu())
+        return
+    shared = context.bot_data
+    stop_messages(shared)
+    shared.setdefault("bots", {}).clear()
+    shared["batch"] = secrets.token_hex(4)
+    shared.update(
+        batch_total=len(nicks),
+        batch_attempted=0,
+        batch_pending_count=len(nicks),
+        batch_connecting_count=0,
+        batch_queue_settled=False,
+        stop_launch=False,
+        auto_proxy_refreshes=0,
+        story_wave_mode=False,
+    )
+    data.clear()
+    names = "\n".join(f"{i}. {nick}" for i, nick in enumerate(nicks, 1))
+    await show_screen(update,
+                      f"🔓 HACKING · {ip}:{port}\n"
+                      f"В очереди {len(nicks)} ников, волнами по {HACKING_WAVE_SIZE}.\n"
+                      f"Пароли: {', '.join(HACKING_PASSWORDS)}. "
+                      "При успешном входе напишу в этот чат, что бот в игре.\n\n"
+                      f"{names}",
+                      reply_markup=menu())
+    progress = await update.effective_chat.send_message(
+        "📡 HACKING · Статус подключений\n\nПодготовка запуска\n\n" + batch_summary(shared)
+    )
+
+    async def publish(header, *, force=True):
+        text = "📡 HACKING · Статус подключений\n\n" + header + "\n\n" + batch_summary(shared)
+        try:
+            await progress.edit_text(text)
+        except RetryAfter as exc:
+            await asyncio.sleep(min(30.0, max(1.0, float(getattr(exc, "retry_after", 3.0) or 3.0))))
+        except TelegramError:
+            pass
+
+    proxy_lock = asyncio.Lock()
+    failed_proxies = set()
+
+    async def resolve_proxy():
+        if brversion.is_direct_only_endpoint(ip, port) or not proxy_enabled():
+            return {"address": None, "slot": 0, "label": "напрямую"}
+        async with proxy_lock:
+            for _ in range(5):
+                slot = pick_proxy(shared, exclude=failed_proxies)
+                if slot is None:
+                    return None
+                address = slot["address"]
+                if address is None:
+                    return {"address": None, "slot": slot["index"], "label": "напрямую"}
+                ok = False
+                for _ in (1, 2):
+                    results = await asyncio.to_thread(configured_test, address)
+                    if len(results) == 4 and all(line.startswith("✅") for line in results):
+                        ok = True
+                        break
+                if ok:
+                    return {"address": address, "slot": slot["index"],
+                            "label": slot.get("label", "напрямую")}
+                failed_proxies.add(address)
+        return None
+
+    def resource_ok():
+        snapshot = resource_snapshot(shared)
+        return snapshot is None or snapshot[-1] != 0
+
+    shared["launch_task"] = asyncio.create_task(run_hacking(
+        shared=shared, chat=update.effective_chat, nicks=nicks, ip=ip, port=port,
+        publish=publish, launch=rakbot.launch, read_state_info=read_state_info,
+        stop_process=stop_process, resolve_proxy=resolve_proxy, resource_ok=resource_ok,
+    ))
+
+
 async def advance_after_port(update, context):
     data = context.user_data
     if data["mode"] == "unlimited":
@@ -2032,6 +2199,10 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await receive_slava(update, context, value)
     elif data.get("step") in SLAVA_REG_STEPS:
         await receive_slava_reg(update, context, value, update.effective_message.text)
+    elif data.get("step") == "hacking_endpoint":
+        await receive_hacking_endpoint(update, context, value)
+    elif data.get("step") == "hacking_nicks":
+        await receive_hacking_nicks(update, context, update.effective_message.text)
     elif data.get("step") == "proxy_count":
         if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 200:
             await show_screen(update, "Введи целое число от 1 до 200:")
@@ -5137,8 +5308,15 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif action in ("section:accounts", "section:tests"):
         await show_section(update, context, action.split(":")[1])
-    elif action in ("mode:existing", "mode:auto", "mode:slava", "mode:slava_reg"):
+    elif action in ("mode:existing", "mode:auto", "mode:slava", "mode:slava_reg", "mode:hacking"):
         await begin_mode(update, context, action.split(":")[1])
+    elif action == "hacking:start":
+        data = context.user_data
+        if (data.get("mode") == "hacking" and data.get("step") == "hacking_nicks"
+                and data.get("nicks")):
+            await launch_hacking(update, context, list(data["nicks"]))
+        else:
+            await query.answer("Список ников устарел. Откройте /start.", show_alert=True)
     elif action.startswith("count:"):
         await set_count(update, context, action.split(":", 1)[1])
 
