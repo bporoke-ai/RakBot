@@ -837,7 +837,7 @@ class StoryActions:
         elif self.sent & {"food_hint", "food_hint_draw"} and now < run.next_try:
             self.status = "Киоск · жду меню после подсказки"
         else:
-            self.status = run.approach(api, icons, labels, checkpoint, ready, now, draws=draws)
+            self.status = run.approach(api, icons, labels, checkpoint, ready, now, draws=draws, current=current)
         if self.sent & {"food_hint", "food_hint_draw"} and run.hint_at is None:
             run.hint_at = now
             run.next_try = max(run.next_try, now + 3)
