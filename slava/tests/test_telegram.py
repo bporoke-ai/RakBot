@@ -10,28 +10,86 @@ import main
 
 
 class StoryCompletionReport(unittest.IsolatedAsyncioTestCase):
-    async def test_report_contains_only_verified_accounts_and_goes_to_private_chat(self):
-        def entry(nick, reward):
+    async def test_report_sends_individual_account_files_only_for_full_chain(self):
+        def entry(nick, completed):
             return {"nick": nick, "process": SimpleNamespace(
-                status_snapshot={"story_reward": reward},
+                status_snapshot={
+                    "story_chain": {"completed": completed},
+                    "story_chain_completed": completed,
+                    "story_reward": {"amount": 20_000} if completed else None,
+                },
                 account_snapshot={"nick": nick, "password": "444444"},
             )}
 
-        reward = {"amount": 20_000, "balance_after": 20_200}
-        entries = {1: entry("Story_Done", reward), 2: entry("Story_Waiting", None),
-                   3: entry("Story_Done", reward)}
+        entries = {1: entry("Story_Done", True), 2: entry("Story_Waiting", False),
+                   3: entry("Other_Done", True), 4: entry("story_done", True)}
         progress = SimpleNamespace(chat=SimpleNamespace(type="group"), reply_document=AsyncMock())
         await main.send_story_batch_report(progress, entries, "192.0.2.1", 5125)
         progress.reply_document.assert_not_awaited()
         progress.chat.type = "private"
         await main.send_story_batch_report(progress, entries, "192.0.2.1", 5125)
+        self.assertEqual(progress.reply_document.await_count, 2)
+        for call in progress.reply_document.await_args_list:
+            data = call.kwargs
+            self.assertEqual(data["filename"], "account.json")
+            self.assertTrue(data["protect_content"])
+            document = json.load(data["document"])
+            self.assertEqual(set(document), {"ip", "ip_port", "port", "nick", "password", "story_completed"})
+            self.assertEqual(document["ip_port"], f"{document['ip']}:{document['port']}")
+            self.assertTrue(document["story_completed"])
+            self.assertIn(document["nick"], {"Story_Done", "Other_Done"})
+            self.assertNotIn("amount", document)
+
+    async def test_record_mirrors_story_result_into_local_profile(self):
+        with TemporaryDirectory() as folder:
+            status = Path(folder) / "status.json"
+            profile = Path(folder) / "account.json"
+            profile.write_text(json.dumps(
+                {"ip": "192.0.2.1", "port": 5125, "nick": "Story_Done", "password": "444444",
+                 "device_seed": "seed"}))
+            process = SimpleNamespace(status_snapshot={"story_chain_completed": True})
+            entry = {"nick": "Story_Done", "status": status, "process": process}
+            account = main._record_story_account_result(entry, "192.0.2.1", 5125)
+            self.assertEqual(account["ip_port"], "192.0.2.1:5125")
+            self.assertTrue(account["story_completed"])
+            saved = json.loads(profile.read_text())
+            self.assertEqual(saved["device_seed"], "seed")
+            self.assertEqual(saved["ip_port"], "192.0.2.1:5125")
+            self.assertTrue(saved["story_completed"])
+
+            process.status_snapshot = {}
+            entry = {"nick": "Story_Done", "status": status, "process": process}
+            account = main._record_story_account_result(entry, "192.0.2.1", 5125)
+            self.assertFalse(account["story_completed"])
+            self.assertFalse(json.loads(profile.read_text())["story_completed"])
+
+    async def test_failed_delivery_is_not_retried_blindly(self):
+        process = SimpleNamespace(
+            status_snapshot={"story_chain_completed": True},
+            account_snapshot={"nick": "Story_Done", "password": "444444"},
+        )
+        entries = {1: {"nick": "Story_Done", "process": process}}
+        progress = SimpleNamespace(chat=SimpleNamespace(type="private"),
+                                   reply_document=AsyncMock(side_effect=RuntimeError("offline")))
+        await main.send_story_batch_report(progress, entries, "192.0.2.1", 5125)
+        await main.send_story_batch_report(progress, entries, "192.0.2.1", 5125)
+        self.assertEqual(progress.reply_document.await_count, 1)
+        self.assertEqual(entries[1]["account_delivery"], "failed")
+
+    async def test_batch_fallback_waits_for_clean_process_exit(self):
+        process = SimpleNamespace(
+            poll=lambda: None,
+            status_snapshot={"story_chain_completed": True, "story_chain": {"completed": True}},
+            account_snapshot={"nick": "Story_Done", "password": "444444"},
+        )
+        entries = {1: {"nick": "Story_Done", "process": process}}
+        progress = SimpleNamespace(chat=SimpleNamespace(type="private"), reply_document=AsyncMock())
+        await main.send_story_batch_report(progress, entries, "192.0.2.1", 5125)
+        progress.reply_document.assert_not_awaited()
+        process.poll = lambda: 0
+        await main.send_story_batch_report(progress, entries, "192.0.2.1", 5125)
         progress.reply_document.assert_awaited_once()
-        data = progress.reply_document.await_args.kwargs
-        self.assertEqual(data["filename"], "slava_completed.json")
-        self.assertTrue(data["protect_content"])
-        self.assertEqual(json.load(data["document"]), [
-            {"ip": "192.0.2.1", "port": 5125, "nick": "Story_Done", "password": "444444", **reward},
-        ])
+        self.assertEqual(progress.reply_document.await_args.kwargs["filename"], "account.json")
 
 
 class Launch(unittest.IsolatedAsyncioTestCase):
@@ -63,6 +121,9 @@ class Launch(unittest.IsolatedAsyncioTestCase):
         await main.receive_text(self.update, self.ctx)
 
     async def test_wizard(self):
+        # Keep this validation case bounded; unlimited-count behavior is
+        # covered separately by the story-sequence tests.
+        os.environ["BOT_MAX"] = "5"
         buttons = {b.callback_data: b.text for row in main.menu().inline_keyboard for b in row}
         self.assertIn("Квесты Дяди Славы", buttons["mode:slava"])
         for bad in ("8.8.8.8", "host:7777", "8.8.8.8:0", "8.8.8.8:65536", "127.0.0.1:7777"):
@@ -100,7 +161,7 @@ class Launch(unittest.IsolatedAsyncioTestCase):
         self.batch.assert_not_called()
 
     async def test_one(self):
-        os.environ["BOT_MAX"] = "100"
+        os.environ["BOT_MAX"] = "1"
         await self.enter("8.8.8.8:65535")
         await self.enter("6")
         self.batch.assert_not_called()
@@ -110,7 +171,7 @@ class Launch(unittest.IsolatedAsyncioTestCase):
 
 
 class StoryNickRetry(unittest.IsolatedAsyncioTestCase):
-    async def test_conflict_replaces_only_surname_in_the_same_slot(self):
+    async def test_conflict_regenerates_full_nick_in_the_same_slot(self):
         for streams in (1, 2):
             with self.subTest(streams=streams):
                 await self.run_conflict(streams)
@@ -136,6 +197,7 @@ class StoryNickRetry(unittest.IsolatedAsyncioTestCase):
             entry["process"].state = "stopped"
 
         with TemporaryDirectory() as folder, patch.object(main.rakbot, "DATA", Path(folder)), \
+                patch.object(main.rakbot, "random_story_nick", return_value="Sasha_Regehenov") as story_nick, \
                 patch.object(main.rakbot, "launch", side_effect=fake_launch), \
                 patch.object(main, "read_state_info", side_effect=read_state_info), \
                 patch.object(main, "stop_process", side_effect=stop), \
@@ -150,7 +212,10 @@ class StoryNickRetry(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(attempts), 2)
         self.assertNotEqual(attempts[0], attempts[1])
-        self.assertTrue(attempts[1].startswith("Ivan_"))
+        # Regeneration is a completely new Name_Surname, not the same first
+        # name with another surname (no Ivan_Petrov -> Ivan_Ivanov repeats).
+        self.assertEqual(attempts[1], "Sasha_Regehenov")
+        self.assertNotIn("first_name", story_nick.call_args.kwargs)
         self.assertEqual(list(shared["bots"]), [1])
         self.assertEqual(shared["bots"][1]["nick"], attempts[1])
         self.assertTrue(shared["bots"][1]["account_ready"])
