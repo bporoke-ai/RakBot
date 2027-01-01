@@ -203,6 +203,82 @@ class KioskTests(unittest.TestCase):
                          [(2049,), (18,)])
         self.api.SendPickup.assert_called_once_with(2049)
 
+    def test_marker_disappears_after_first_request_context_button_once(self):
+        pos = (10, 5, 0)
+        checkpoint = (*pos, 2)
+        self.api.getbotposition.return_value = pos
+        self.api.getallpickups.return_value = {2049: dict(
+            x=10, y=5, z=0, model_id=19132, spawn_type=23)}
+        for now in (1, 2):
+            self.run_state.approach(self.api, {}, [], checkpoint, True, now)
+        self.api.getallpickups.return_value = {}
+        self.run_state.approach(self.api, {}, [], None, True, 5)
+        self.api.pickup_interact.assert_called_once_with(2049)
+        for now in (6, 10, 14):
+            self.run_state.approach(self.api, {}, [], None, True, now)
+        self.assertEqual([call.args for call in self.api.pickup_interact.call_args_list],
+                         [(2049,), (18,)])
+        self.api.SendPickup.assert_not_called()
+        self.api.MoveToCoord.assert_not_called()
+        self.api.setbotfood.assert_not_called()
+
+    def test_disappeared_marker_fallback_requires_original_position_and_current_stage(self):
+        pos = (10, 5, 0)
+        for blocker in ("distance", "movement", "packet", "stage"):
+            with self.subTest(blocker=blocker):
+                self.setUp()
+                self.api.getbotposition.return_value = pos
+                self.api.getallpickups.return_value = {2049: dict(
+                    x=10, y=5, z=0, model_id=19132, spawn_type=23)}
+                for now in (1, 2):
+                    self.run_state.approach(self.api, {}, [], (*pos, 2), True, now)
+                self.api.getallpickups.return_value = {}
+                if blocker == "distance":
+                    self.api.getbotposition.return_value = (11, 5, 0)
+                if blocker == "movement":
+                    self.api.getbottargetposition.return_value = (11, 5, 0)
+                if blocker == "packet":
+                    self.run_state.menu_packets += 1
+                self.run_state.approach(self.api, {}, [], None, True, 6,
+                                        current=lambda: blocker != "stage")
+                self.api.pickup_interact.assert_called_once_with(2049)
+                self.api.SendPickup.assert_not_called()
+
+    def test_recorded_food_menu_marker_recognized_only_after_interaction(self):
+        self.run_state.receive({"m": 100000})
+        self.assertFalse(self.run_state.open)
+        self.run_state.requests.add(("interact", 18))
+        with patch("time.monotonic", return_value=2):
+            self.run_state.receive({"m": 100000})
+            self.tick()
+        self.assertTrue(self.run_state.open)
+        self.assertTrue(self.run_state.plain)
+        self.api.setbotfood.assert_not_called()
+        with patch("time.monotonic", return_value=6):
+            self.run_state.receive({"items": FOOD})
+            self.run_state.receive({"m": 100000})
+            self.tick()
+        self.api.setbotfood.assert_called_once_with(42)
+        self.run_state.receive({"c": 1})
+        self.run_state.receive({"m": 100000})
+        self.assertTrue(self.run_state.closed)
+        self.assertFalse(self.run_state.open)
+
+    def test_recorded_menu_without_rows_uses_existing_config_after_wait(self):
+        self.run_state.requests.add(("interact", 18))
+        with patch("time.monotonic", return_value=2):
+            self.run_state.receive({"m": 100000, "o": 0})
+            self.run_state.receive({"m": 42})
+            self.assertFalse(self.run_state.open)
+            self.run_state.receive({"m": 100000, "currency": "RUB_GAME"})
+            self.tick()
+        self.api.setbotfood.assert_not_called()
+        with patch("time.monotonic", return_value=6):
+            self.run_state.receive({"m": 100000})
+            self.tick()
+            self.tick()
+        self.api.setbotfood.assert_called_once_with(8)
+
     def test_food_hint_as_notification_before_menu(self):
         self.run_state.receive_notification(dict(o=1, i="Еда и голод. Следи за голодом через инвентарь",
                                                  t=3, s=141, k="Понятно", b=2))

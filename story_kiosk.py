@@ -244,6 +244,9 @@ class KioskRun:
         self.requests = set()
         self.last_request = None
         self.last_pickup = None
+        self.pickup_press_position = None
+        self.pickup_press_packets = None
+        self.pickup_press_generation = None
         self.last_button = None
         self.menu_packets = 0
         self.packets_before_guide = 0
@@ -301,14 +304,23 @@ class KioskRun:
         if data.get("currency", "RUB_GAME") != "RUB_GAME" or data.get("premium") or data.get("donate"):
             self.unsafe = True
         rows = [] if self.unsafe else menu_rows(data)
-        if data.get("o") == 1:
+        # The recorded kiosk interface also opens with a menu marker, without
+        # an "o" field or server-provided food rows. Accept that actual reply
+        # only after interacting with the kiosk, not after an explicit close.
+        recorded_open = (type(data.get("m")) is int and data["m"] == 100000
+                         and ("o" not in data or data.get("o") == 1)
+                         and bool(self.requests) and not self.closed)
+        bare_open = set(data) == {"o"} or (recorded_open and rows is None)
+        if data.get("o") == 1 or recorded_open:
             if not self.open:
                 self.opened_at = time.monotonic()
-            if self.open and set(data) == {"o"}:
+            if self.open and bare_open:
+                if recorded_open and self.rows is None:
+                    self.plain = True
                 return
             self.open, self.closed = True, False
             self.rows = rows
-            self.plain = set(data) == {"o"}
+            self.plain = bare_open
         elif not self.closed and (self.open or rows is not None):
             if not self.open:
                 self.opened_at = time.monotonic()
@@ -471,6 +483,10 @@ class KioskRun:
         self.requests.add((action, pickup_id))
         if pickup is not None:
             self.last_pickup = pickup
+            if action == "interact" and pickup_id == pickup:
+                self.pickup_press_position = point(pos)
+                self.pickup_press_packets = self.menu_packets
+                self.pickup_press_generation = self.generation
         self.next_try = now + MENU_TIMEOUT
         label = {"interact": "взаимодействие", "pickup": "вход в точку",
                  "interact_after_guide": "повторное взаимодействие после подсказки"}[action]
@@ -521,7 +537,7 @@ class KioskRun:
         self.remaining, self.last_progress = left, now
         return f"Бегу к киоску · {source}, {left:.1f} м"
 
-    def approach(self, api, icons, labels, checkpoint, ready, now, draws=None):
+    def approach(self, api, icons, labels, checkpoint, ready, now, draws=None, current=None):
         pos = point(api.getbotposition())
         if not ready or not pos or api.getbotinterior() != 0 or api.getbotsyncstate() != "onfoot":
             self.stop(api)
@@ -544,6 +560,24 @@ class KioskRun:
             return self.status
         if pickup is None and self.last_pickup is not None:
             self.stop(api)
+            # A request can remove the kiosk marker before the UI arrives.
+            # Keep the original position and try the normal context button
+            # once, but never re-send an ID for a vanished pickup or move to
+            # stale coordinates. An incoming UI event always takes priority.
+            origin = self.pickup_press_position
+            if (origin is not None and math.dist(pos, origin) <= 0.5
+                    and api.getbottargetposition() is None
+                    and api.getbotinterior() == 0 and api.getbotsyncstate() == "onfoot"
+                    and ("interact", self.last_pickup) in self.requests
+                    and ("interact", CONTEXT_INTERACTION) not in self.requests
+                    and len(self.requests) < MAX_REQUESTS
+                    and not (self.open or self.closed or self.unsafe or self.guide_open or self.food_hint)
+                    and self.food_notice_at is None
+                    and self.menu_packets == self.pickup_press_packets
+                    and self.generation == self.pickup_press_generation
+                    and (current is None or current())):
+                self.before_guide = frozenset(draws or ())
+                return self.request(api, "interact", CONTEXT_INTERACTION, pos, now)
             self.standing_at = None
             if ("interact_after_guide", CONTEXT_INTERACTION) in self.requests:
                 return "Киоск · после повторного нажатия игра не прислала меню"
